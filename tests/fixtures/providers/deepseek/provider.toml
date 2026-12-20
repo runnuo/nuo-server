@@ -1,0 +1,215 @@
+schema_version = 1
+id = "deepseek"
+name = "DeepSeek"
+version = "0.0.1"
+description = "DeepSeek platform: Responses wire, effort-object catalog, balance quota"
+
+model_namespace = "deepseek"
+root_url = "https://api.deepseek.com/v1"
+default_protocol = "openai-responses"
+dialect = "replayed-reasoning"
+display_policy = "native"
+responses_state = "stateless"
+retry_profile = "standard"
+
+models = ["deepseek-flash", "deepseek-v4-pro"]
+
+# The two wire ids `api.deepseek.com` serves. The retired V4 Flash generation is
+# still accepted upstream and stays registered as a baseline, but it is not
+# seeded for new connections.
+[[baselines]]
+id = "deepseek-flash"
+family = "deepseek"
+context_window = 1_000_000
+max_output_tokens = 65536
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+
+[[baselines]]
+id = "deepseek-v4-pro"
+family = "deepseek"
+context_window = 1_000_000
+max_output_tokens = 65536
+reasoning = "reasoning_content"
+tool_call = true
+vision = false
+effort_levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+
+[[baselines]]
+id = "deepseek-v4-flash"
+family = "deepseek"
+context_window = 1_000_000
+max_output_tokens = 65536
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+
+[[baselines]]
+id = "deepseek-v4-flash-vision-exp"
+family = "deepseek"
+context_window = 1_000_000
+max_output_tokens = 65536
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+
+# `/models` carries an `effort` object per entry that no other surface publishes,
+# so discovery is this package's own hook rather than a shared parser.
+# Published rate cards. A price is transcribed once, next to the ids it
+# belongs to; `matches` globs keep a relay spelling or a future sibling id
+# on the vendor's family card instead of resolving unpriced.
+[[pricing]]
+# DeepSeek V4.1 Flash — peak $0.30/$1.20, off-peak halves every factor
+models = ["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "deepseek-v4.1-flash", "deepseek-v4-flash-fast", "deepseek-v4.1-flash-fast"]
+[pricing.card]
+currency = "USD"
+[[pricing.card.tiers]]
+input_standard_nano_per_m = 300000000
+cache_read_nano_per_m = 6000000
+cache_write_nano_per_m = 0
+output_standard_nano_per_m = 1200000000
+[pricing.card.off_peak]
+[[pricing.card.off_peak.tiers]]
+input_standard_nano_per_m = 150000000
+cache_read_nano_per_m = 3000000
+cache_write_nano_per_m = 0
+output_standard_nano_per_m = 600000000
+[pricing.card.off_peak.schedule]
+anchor_offset_minutes = 480
+[[pricing.card.off_peak.schedule.peak_windows]]
+# MON_TO_FRI
+days = 31
+start_minute = 540
+end_minute = 720
+[[pricing.card.off_peak.schedule.peak_windows]]
+# MON_TO_FRI
+days = 31
+start_minute = 840
+end_minute = 1080
+holidays_covered_until = { year = 2026, month = 12, day = 31 }
+[[pricing.card.off_peak.schedule.holidays]]
+# 元旦
+from = { year = 2026, month = 1, day = 1 }
+through = { year = 2026, month = 1, day = 3 }
+[[pricing.card.off_peak.schedule.holidays]]
+# 春节
+from = { year = 2026, month = 2, day = 15 }
+through = { year = 2026, month = 2, day = 23 }
+[[pricing.card.off_peak.schedule.holidays]]
+# 清明节
+from = { year = 2026, month = 4, day = 4 }
+through = { year = 2026, month = 4, day = 6 }
+[[pricing.card.off_peak.schedule.holidays]]
+# 劳动节
+from = { year = 2026, month = 5, day = 1 }
+through = { year = 2026, month = 5, day = 5 }
+[[pricing.card.off_peak.schedule.holidays]]
+# 端午节
+from = { year = 2026, month = 6, day = 19 }
+through = { year = 2026, month = 6, day = 21 }
+[[pricing.card.off_peak.schedule.holidays]]
+# 中秋节
+from = { year = 2026, month = 9, day = 25 }
+through = { year = 2026, month = 9, day = 27 }
+[[pricing.card.off_peak.schedule.holidays]]
+# 国庆节
+from = { year = 2026, month = 10, day = 1 }
+through = { year = 2026, month = 10, day = 7 }
+
+[[pricing]]
+# DeepSeek V4 Pro — peak $1.32/$3.96
+models = ["deepseek-v4-pro"]
+[pricing.card]
+currency = "USD"
+[[pricing.card.tiers]]
+input_standard_nano_per_m = 1320000000
+cache_read_nano_per_m = 44000000
+cache_write_nano_per_m = 0
+output_standard_nano_per_m = 3960000000
+[pricing.card.off_peak]
+[[pricing.card.off_peak.tiers]]
+input_standard_nano_per_m = 660000000
+cache_read_nano_per_m = 22000000
+cache_write_nano_per_m = 0
+output_standard_nano_per_m = 1980000000
+[pricing.card.off_peak.schedule]
+anchor_offset_minutes = 480
+[[pricing.card.off_peak.schedule.peak_windows]]
+# MON_TO_FRI
+days = 31
+start_minute = 540
+end_minute = 720
+[[pricing.card.off_peak.schedule.peak_windows]]
+# MON_TO_FRI
+days = 31
+start_minute = 840
+end_minute = 1080
+holidays_covered_until = { year = 2026, month = 12, day = 31 }
+[[pricing.card.off_peak.schedule.holidays]]
+# 元旦
+from = { year = 2026, month = 1, day = 1 }
+through = { year = 2026, month = 1, day = 3 }
+[[pricing.card.off_peak.schedule.holidays]]
+# 春节
+from = { year = 2026, month = 2, day = 15 }
+through = { year = 2026, month = 2, day = 23 }
+[[pricing.card.off_peak.schedule.holidays]]
+# 清明节
+from = { year = 2026, month = 4, day = 4 }
+through = { year = 2026, month = 4, day = 6 }
+[[pricing.card.off_peak.schedule.holidays]]
+# 劳动节
+from = { year = 2026, month = 5, day = 1 }
+through = { year = 2026, month = 5, day = 5 }
+[[pricing.card.off_peak.schedule.holidays]]
+# 端午节
+from = { year = 2026, month = 6, day = 19 }
+through = { year = 2026, month = 6, day = 21 }
+[[pricing.card.off_peak.schedule.holidays]]
+# 中秋节
+from = { year = 2026, month = 9, day = 25 }
+through = { year = 2026, month = 9, day = 27 }
+[[pricing.card.off_peak.schedule.holidays]]
+# 国庆节
+from = { year = 2026, month = 10, day = 1 }
+through = { year = 2026, month = 10, day = 7 }
+
+[[pricing]]
+# DeepSeek Chat (V3) — legacy, single window
+models = ["deepseek-chat", "deepseek-v3"]
+[pricing.card]
+currency = "USD"
+[[pricing.card.tiers]]
+input_standard_nano_per_m = 140000000
+cache_read_nano_per_m = 14000000
+cache_write_nano_per_m = 0
+output_standard_nano_per_m = 280000000
+
+[[pricing]]
+# DeepSeek Reasoner (R1) — legacy, single window
+matches = ["*reasoner*", "*-r1"]
+[pricing.card]
+currency = "USD"
+[[pricing.card.tiers]]
+input_standard_nano_per_m = 550000000
+cache_read_nano_per_m = 140000000
+cache_write_nano_per_m = 0
+output_standard_nano_per_m = 2190000000
+
+[catalog]
+source = "wasm"
+
+[wasm]
+module = "plugin.wasm"
+hooks = ["fetch_catalog", "fetch_usage"]
+timeout_ms = 15000
+
+[permissions]
+allow_domains = ["api.deepseek.com"]
+
+[auth]
+api_key_env = "DEEPSEEK_API_KEY"

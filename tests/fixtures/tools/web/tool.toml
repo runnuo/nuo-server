@@ -1,0 +1,15 @@
+schema_version = 1
+id = "web"
+name = "Web"
+version = "0.0.1"
+description = "SSRF-safe URL reader and web search tools"
+runtime = "stdio"
+command = ["bin/nuo-tool-web"]
+
+[permissions]
+confined = true
+network = true
+web_config = true
+
+[provides]
+tools = ["read_url", "search_web"]

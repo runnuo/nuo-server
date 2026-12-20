@@ -1,0 +1,47 @@
+[Unit]
+Description=Nuo Headless Agent Runtime Server
+Documentation=https://github.com/runnuo/nuo-server
+# The socket unit owns the local control plane and starts this service on the
+# first connection. Starting the service directly starts the socket too, so
+# both launch paths hand the same descriptors to the server.
+Requires=nuo-server.socket
+After=nuo-server.socket
+
+[Service]
+Type=notify
+ExecStart=%h/.local/bin/nuo-server
+NotifyAccess=main
+Restart=on-failure
+RestartSec=2
+TimeoutStartSec=300
+TimeoutStopSec=30
+KillSignal=SIGTERM
+Environment=RUST_LOG=info
+# An agent runtime hosts many sessions, tool pipes, and provider sockets; the
+# default 1024-descriptor limit is too small for a busy instance.
+LimitNOFILE=65536
+
+# The server is an agent runtime: it needs to read and write the operator's
+# workspace, so it must run as that user. These directives bound what a
+# compromised tool call can do beyond the user's own authority.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/systemd/nuo-server.{socket,service} ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now nuo-server.socket
+#
+# `nuo-server service install` renders this unit with an absolute executable path.
+
+[Install]
+WantedBy=default.target

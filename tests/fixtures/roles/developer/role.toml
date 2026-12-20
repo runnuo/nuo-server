@@ -1,0 +1,49 @@
+schema_version = 4
+id = "developer"
+name = "Software Developer"
+version = "0.0.1"
+description = "Software engineering, debugging, code review & repository workflows"
+prompt_file = "prompt.md"
+workspace = "bound"
+
+[dependencies]
+tools = ["filesystem", "shell", "web", "code-query"]
+
+[capabilities]
+tools = [
+  "execute_command",
+  "read",
+  "edit_text",
+  "write_file",
+  "find_files",
+  "search_text",
+  "code_query",
+  "read_url",
+  "search_web",
+  "spawn_agent",
+  "recall_memory",
+  "todo",
+  "ask_user",
+  "use_skill",
+  "list_skills",
+  "tool_search",
+]
+
+[permissions]
+confined = true
+
+[memory]
+scope = "project"
+write = "turn"
+strategy = "hybrid"
+
+[retrieval]
+auto = false
+producers = ["memory"]
+
+[entry]
+tagline = "Software engineering in your repository"
+accent = "focus"
+
+[entry.tui]
+wordmark_file = "wordmark.txt"

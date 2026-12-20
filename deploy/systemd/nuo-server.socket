@@ -1,0 +1,20 @@
+[Unit]
+Description=Nuo headless agent runtime socket
+Documentation=https://github.com/runnuo/nuo-server
+
+[Socket]
+# Single-instance service: the listening sockets are passed to one
+# `nuo-server.service` process, never one process per connection.
+Accept=no
+# The local control plane. TCP is the activation trigger clients can find
+# without a discovery record; the Unix socket is the preferred transport once
+# the server has published one.
+ListenStream=127.0.0.1:9800
+ListenStream=%t/nuo/server.sock
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+Backlog=128
+
+[Install]
+WantedBy=sockets.target

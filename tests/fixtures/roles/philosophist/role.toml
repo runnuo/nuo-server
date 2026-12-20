@@ -1,0 +1,35 @@
+schema_version = 4
+id = "philosophist"
+name = "Philosophist"
+version = "0.0.1"
+description = "Philosophical inquiry & reflection"
+prompt_file = "prompt.md"
+workspace = "unbound"
+
+[dependencies]
+tools = ["web"]
+
+[capabilities]
+tools = ["read_url", "search_web", "recall_memory", "ask_user"]
+
+[permissions]
+confined = true
+
+[memory]
+scope = "role"
+write = "turn"
+strategy = "hybrid"
+
+[retrieval]
+auto = true
+producers = ["memory"]
+top_k = 6
+budget_tokens = 800
+max_latency_ms = 800
+
+[entry]
+tagline = "Philosophical inquiry with long-term memory"
+accent = "calm"
+
+[entry.tui]
+wordmark_file = "wordmark.txt"

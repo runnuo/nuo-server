@@ -1,0 +1,34 @@
+schema_version = 1
+id = "codebuddy-global"
+name = "Tencent CodeBuddy Global"
+version = "0.0.1"
+description = "Tencent AI CodeBuddy international channel (www.codebuddy.ai/v2)"
+
+root_url = "https://www.codebuddy.ai/v2"
+default_protocol = "openai-chat-completions"
+dialect = "standard"
+user_agent = "CLI/2.172.1 CodeBuddy/2.172.1"
+display_policy = "native"
+responses_state = "stateless"
+retry_profile = "relay"
+
+models = [
+    "gpt-5.6-sol",
+    "default",
+]
+
+[headers]
+X-Domain = "www.codebuddy.ai"
+X-Product = "SaaS"
+X-IDE-Type = "CLI"
+X-IDE-Name = "CodeBuddy"
+X-IDE-Version = "2.172.1"
+
+# The gateway routes on the account realm, which is the host this request
+# is sent to. Declaring it makes the header incapable of disagreeing
+# with that host.
+[realm_headers]
+"X-Domain" = "{ingress_host}"
+
+[catalog]
+source = "none"

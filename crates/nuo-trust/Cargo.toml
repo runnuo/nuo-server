@@ -1,0 +1,11 @@
+[package]
+name = "nuo-trust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Content-bound server trust decisions and lease policy"
+
+[lints]
+workspace = true

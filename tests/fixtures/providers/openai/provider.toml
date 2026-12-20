@@ -1,0 +1,226 @@
+schema_version = 1
+id = "openai"
+name = "OpenAI Platform"
+version = "0.0.1"
+description = "OpenAI's official chat-completions and Responses APIs, one key"
+
+root_url = "https://api.openai.com/v1"
+default_protocol = "openai-chat-completions"
+dialect = "standard"
+display_policy = "native"
+# The Responses API persists response state, so `previous_response_id` is a real
+# continuation rather than a replay.
+responses_state = "stored"
+retry_profile = "standard"
+
+models = [
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+    "gpt-5.5",
+    "gpt-5.4",
+    "gpt-5.4-mini",
+]
+
+[[protocol_roots]]
+protocol = "openai-responses"
+root_url = "https://api.openai.com/v1/responses"
+
+[[baselines]]
+id = "gpt-6-astra"
+family = "gpt"
+context_window = 872000
+reasoning = "reasoning_summary"
+tool_call = true
+vision = true
+effort_levels = ["low", "medium", "high", "xhigh", "max", "ultra"]
+
+[[baselines]]
+id = "gpt-5.6"
+family = "gpt"
+context_window = 1050000
+reasoning = "reasoning_summary"
+tool_call = true
+vision = true
+effort_levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+[[baselines]]
+id = "gpt-5.6-sol"
+family = "gpt"
+context_window = 1050000
+reasoning = "reasoning_summary"
+tool_call = true
+vision = true
+effort_levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+[[baselines]]
+id = "gpt-5.6-terra"
+family = "gpt"
+context_window = 1050000
+reasoning = "reasoning_summary"
+tool_call = true
+vision = true
+effort_levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+[[baselines]]
+id = "gpt-5.6-luna"
+family = "gpt"
+context_window = 1050000
+reasoning = "reasoning_summary"
+tool_call = true
+vision = true
+effort_levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+[[baselines]]
+id = "gpt-5.5"
+family = "gpt"
+context_window = 1000000
+reasoning = "reasoning_summary"
+tool_call = true
+vision = true
+effort_levels = ["none", "minimal", "low", "medium", "high", "xhigh"]
+
+[[baselines]]
+id = "gpt-5.4"
+family = "gpt"
+context_window = 1000000
+reasoning = "reasoning_summary"
+tool_call = true
+vision = true
+effort_levels = ["none", "minimal", "low", "medium", "high", "xhigh"]
+
+[[baselines]]
+id = "gpt-5.4-mini"
+family = "gpt"
+context_window = 400000
+reasoning = "reasoning_summary"
+tool_call = true
+vision = true
+effort_levels = ["none", "minimal", "low", "medium", "high", "xhigh"]
+
+[[baselines]]
+id = "gpt-4o"
+family = "gpt"
+context_window = 128000
+tool_call = true
+vision = true
+
+[[baselines]]
+id = "gpt-4o-mini"
+family = "gpt"
+context_window = 128000
+tool_call = true
+vision = true
+
+[[baselines]]
+id = "gpt-5.3-codex-spark"
+family = "gpt"
+context_window = 128000
+reasoning = "reasoning_summary"
+tool_call = true
+vision = false
+effort_levels = ["none", "minimal", "low", "medium", "high", "xhigh"]
+
+[[baselines]]
+id = "gpt-5.2"
+family = "gpt"
+context_window = 0
+reasoning = "reasoning_summary"
+tool_call = true
+vision = true
+effort_levels = ["none", "minimal", "low", "medium", "high", "xhigh"]
+
+[[baselines]]
+id = "gpt-5.2-chat-latest"
+family = "gpt"
+context_window = 0
+reasoning = "reasoning_summary"
+tool_call = true
+vision = true
+effort_levels = ["none", "minimal", "low", "medium", "high", "xhigh"]
+
+[[baselines]]
+id = "gpt-5.2-pro"
+family = "gpt"
+context_window = 0
+reasoning = "reasoning_summary"
+tool_call = true
+vision = true
+effort_levels = ["none", "minimal", "low", "medium", "high", "xhigh"]
+
+[prompt_cache.default]
+modes = ["implicit"]
+default_mode = "implicit"
+supported_retentions = []
+disable_supported = false
+routing_key_supported = true
+reports_reads = true
+reports_writes = false
+reports_misses = false
+
+[prompt_cache.models."gpt-5.6"]
+modes = ["implicit", "explicit"]
+default_mode = "implicit"
+supported_retentions = ["thirty_minutes"]
+default_retention = "thirty_minutes"
+disable_supported = false
+routing_key_supported = true
+max_breakpoints = 4
+min_cacheable_tokens = 1024
+reports_reads = true
+reports_writes = true
+reports_misses = false
+
+[prompt_cache.models."gpt-5.5"]
+modes = ["implicit"]
+default_mode = "implicit"
+supported_retentions = ["twenty_four_hours"]
+disable_supported = false
+routing_key_supported = true
+min_cacheable_tokens = 2048
+reports_reads = true
+reports_writes = false
+reports_misses = false
+
+[prompt_cache.models."gpt-5.4"]
+modes = ["implicit"]
+default_mode = "implicit"
+supported_retentions = ["in_memory", "twenty_four_hours"]
+disable_supported = false
+routing_key_supported = true
+min_cacheable_tokens = 2048
+reports_reads = true
+reports_writes = false
+reports_misses = false
+
+# Published rate cards. A price is transcribed once, next to the ids it
+# belongs to; `matches` globs keep a relay spelling or a future sibling id
+# on the vendor's family card instead of resolving unpriced.
+[[pricing]]
+# GPT-4o mini — $0.15 in / $0.60 out
+matches = ["*mini*"]
+[pricing.card]
+currency = "USD"
+[[pricing.card.tiers]]
+input_standard_nano_per_m = 150000000
+cache_read_nano_per_m = 75000000
+cache_write_nano_per_m = 0
+output_standard_nano_per_m = 600000000
+
+[[pricing]]
+# GPT-4o — $2.50 in / $10.00 out
+matches = ["*4o*"]
+[pricing.card]
+currency = "USD"
+[[pricing.card.tiers]]
+input_standard_nano_per_m = 2500000000
+cache_read_nano_per_m = 1250000000
+cache_write_nano_per_m = 0
+output_standard_nano_per_m = 10000000000
+
+[catalog]
+source = "endpoint"
+shape = "openai"
+
+[auth]
+api_key_env = "OPENAI_API_KEY"

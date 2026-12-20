@@ -1,0 +1,16 @@
+[package]
+name = "nuo-sessions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nuo-protocol = { workspace = true, features = ["wire"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

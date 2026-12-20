@@ -1,0 +1,17 @@
+//! Build for wasm32-unknown-unknown and copy the module to ../plugin.wasm.
+use nuo_provider_sdk::{abi::provider::UsageInput, balance, export_provider, Value};
+
+fn usage(_input: UsageInput) -> Result<Value, String> {
+    // Replace this offline example with your provider's usage response.
+    Ok(balance("USD", 4.5))
+}
+
+export_provider! {
+    FetchUsage => usage,
+}
+
+#[test]
+fn offline_balance() {
+    let value = handle("fetch_usage", nuo_provider_sdk::json!({"base_url":"https://api.example.com/v1"})).unwrap();
+    assert_eq!(value["quota"]["total_balance"], 4.5);
+}

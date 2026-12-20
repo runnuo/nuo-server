@@ -1,0 +1,33 @@
+schema_version = 1
+id = "opendesign-go"
+name = "OpenDesign Go"
+version = "0.0.1"
+description = "OpenDesign Cloud API gateway (amr-link.open-design.ai/v1)"
+
+root_url = "https://amr-link.open-design.ai/v1"
+default_protocol = "openai-chat-completions"
+dialect = "standard"
+display_policy = "native"
+responses_state = "stateless"
+retry_profile = "relay"
+
+models = [
+    "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-eco",
+    "deepseek-v4-flash",
+    "deepseek-v4-flash-vision-exp",
+    "deepseek-v4-pro",
+    "claude-haiku-5.5",
+    "gpt-6-luna",
+    "glm-5.3-flash",
+    "glm-5.3-flashx",
+    "kimi-k2.7-code",
+    "mimo-v2.6-flash",
+    "mimo-v2.6-pro",
+    "minimax-m3.1-flash",
+    "hy4-preview",
+]
+
+[catalog]
+source = "endpoint"
+shape = "openai"

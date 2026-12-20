@@ -1,0 +1,39 @@
+schema_version = 1
+id = "openrouter"
+name = "OpenRouter"
+version = "0.0.1"
+description = "OpenRouter multi-vendor gateway with normalized reasoning and key quota"
+
+root_url = "https://openrouter.ai/api/v1"
+default_protocol = "openai-chat-completions"
+dialect = "normalized-reasoning"
+display_policy = "structural"
+responses_state = "stateless"
+retry_profile = "relay"
+
+models = ["nex-agi/nex-n2.5-pro:free"]
+
+[[baselines]]
+id = "nex-agi/nex-n2.5-pro:free"
+family = "nex"
+context_window = 262_144
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["low", "medium", "high"]
+
+[catalog]
+source = "endpoint"
+shape = "openai"
+
+# `GET /auth/key` reports the key's spend and limit.
+[wasm]
+module = "plugin.wasm"
+hooks = ["fetch_usage"]
+timeout_ms = 15000
+
+[permissions]
+allow_domains = ["openrouter.ai"]
+
+[auth]
+api_key_env = "OPENROUTER_API_KEY"

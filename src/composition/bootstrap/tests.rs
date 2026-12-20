@@ -1,0 +1,797 @@
+use super::*;
+use std::time::Duration;
+use tempfile::tempdir;
+
+/// Own the **ambient paths** for the test's lifetime.
+///
+/// `assemble` resolves configuration through `nuo_host::paths::get()`, which is
+/// process-global. A test that assembles a real session without installing a
+/// sandbox therefore reads — and writes — whatever directory some *other*
+/// concurrently running test happens to have installed. That is not a race in
+/// the subject; it is a test wearing a process-wide fact without owning it
+/// ( `[INV-TEST-10]`). [`nuo_host::paths::TestDirsGuard`] both claims the
+/// process and installs the sandbox, so one call states both halves.
+fn sandbox_paths() -> (tempfile::TempDir, nuo_host::paths::TestDirsGuard) {
+    let dir = tempdir().expect("tempdir");
+    let dirs = nuo_host::paths::Dirs {
+        config_dir: dir.path().join("config"),
+        data_dir: dir.path().join("data"),
+        state_dir: dir.path().join("state"),
+        cache_dir: dir.path().join("cache"),
+        runtime_dir: None,
+    };
+    let guard = nuo_host::paths::TestDirsGuard::install(dirs);
+    (dir, guard)
+}
+
+/// How long a *teardown* is allowed to take before it counts as a leak.
+///
+/// Generous on purpose. Teardown rides cancellation tokens and background
+/// tasks, so the honest claim is "released without leaking", not "released
+/// within a stopwatch reading that happens to hold on an idle machine"
+///. Ten seconds still fails a genuine leak, and cannot be made to
+/// fail by a loaded CI box.
+const RELEASE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The hub's refcount once it has stopped moving.
+///
+/// "Stopped moving" is two consecutive identical readings, which is the only
+/// way to observe a value that asynchronous subscribers are still adding to.
+/// Returns the last reading when the deadline passes, so a genuine leak still
+/// fails the caller's assertion instead of hanging.
+async fn settled_refs(hub: &nuo_host::FsWatcher) -> usize {
+    let deadline = tokio::time::Instant::now() + RELEASE_DEADLINE;
+    let mut previous = hub.total_ref_count();
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return previous;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let current = hub.total_ref_count();
+        if current == previous {
+            return current;
+        }
+        previous = current;
+    }
+}
+
+/// Poll `probe` until it yields `Some`, or give up after `timeout`.
+///
+/// `async` on purpose: the thing being awaited is a *task* on this very runtime
+/// (the reactive watcher's cancellation branch), and a blocking sleep would hold
+/// the runtime thread that has to run it. A blocking wait here does not time out
+/// slowly — it deadlocks the release it is waiting for, which is exactly how this
+/// test first failed.
+async fn eventually<T>(timeout: Duration, mut probe: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(value) = probe() {
+            return Some(value);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn test_mcp_watcher_ignores_non_mcp_workspace_config() {
+    let tmp = tempdir().unwrap();
+    let ws_root = tmp
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| tmp.path().to_path_buf());
+    let dot_nuo = ws_root.join(".nuo");
+    std::fs::create_dir_all(&dot_nuo).unwrap();
+
+    let cfg_file = dot_nuo.join("config.toml");
+    std::fs::write(&cfg_file, "[workspace]\nadditional_roots = [\"../foo\"]\n").unwrap();
+
+    let sec_file = tmp.path().join("workspace_security.json");
+    let security = Arc::new(WorkspaceSecurityStore::load_from(sec_file));
+
+    let agent = Arc::new(Agent::new(
+        Arc::new(nuo_protocol::unavailable::NoProvider),
+        vec![],
+        nuo_protocol::AgentIdentity::default(),
+    ));
+    let mcp = Arc::new(McpRuntime::start_background(
+        Default::default(),
+        agent.dynamic_tool_sink(),
+        Arc::clone(&security),
+    ));
+
+    let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
+    let hub = nuo_host::FsWatcher::new(Duration::from_millis(50)).unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let watcher_task = spawn_mcp_config_watcher(
+        mcp,
+        Some(ws_root.clone()),
+        security,
+        resp_tx,
+        "test-session".to_string(),
+        &hub,
+        cancel.clone(),
+    );
+
+    // Give watcher thread a moment to initialize inotify
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Modify .nuo/config.toml with non-MCP content
+    std::fs::write(&cfg_file, "[workspace]\nadditional_roots = [\"../bar\"]\n").unwrap();
+
+    // Wait for debounce window (500ms + margin)
+    let notice = tokio::time::timeout(Duration::from_millis(800), resp_rx.recv()).await;
+
+    // Should NOT receive any TrustChanged warning
+    if let Ok(Some(AgentResponse::Round {
+        scope:
+            nuo_protocol::RoundScope::Session {
+                event: RoundEvent::Notice(n),
+            },
+        ..
+    })) = notice
+    {
+        panic!(
+            "Unexpected notice for non-MCP config modification: {:?}",
+            n.title
+        );
+    }
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), watcher_task)
+        .await
+        .expect("mcp watcher must exit on cancel")
+        .expect("mcp watcher must not panic");
+    assert_eq!(hub.watched_path_count(), 0);
+}
+
+#[tokio::test]
+async fn test_mcp_watcher_warns_on_untrusted_workspace_mcp() {
+    let tmp = tempdir().unwrap();
+    let ws_root = tmp
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| tmp.path().to_path_buf());
+    let dot_nuo = ws_root.join(".nuo");
+    std::fs::create_dir_all(&dot_nuo).unwrap();
+
+    let sec_file = tmp.path().join("workspace_security.json");
+    let security = Arc::new(WorkspaceSecurityStore::load_from(sec_file));
+
+    let agent = Arc::new(Agent::new(
+        Arc::new(nuo_protocol::unavailable::NoProvider),
+        vec![],
+        nuo_protocol::AgentIdentity::default(),
+    ));
+    let mcp = Arc::new(McpRuntime::start_background(
+        Default::default(),
+        agent.dynamic_tool_sink(),
+        Arc::clone(&security),
+    ));
+
+    let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
+    let hub = nuo_host::FsWatcher::new(Duration::from_millis(50)).unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let watcher_task = spawn_mcp_config_watcher(
+        mcp,
+        Some(ws_root.clone()),
+        security,
+        resp_tx,
+        "test-session".to_string(),
+        &hub,
+        cancel.clone(),
+    );
+
+    // Give watcher thread a moment to initialize
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    // Write an MCP server into .nuo/mcp.json
+    let mcp_json = dot_nuo.join("mcp.json");
+    std::fs::write(
+        &mcp_json,
+        r#"{"mcpServers": {"test": {"command": "echo", "args": ["hello"]}}}"#,
+    )
+    .unwrap();
+
+    // Should receive TrustChanged warning
+    let mut got_warning = false;
+    while let Ok(Some(resp)) =
+        tokio::time::timeout(Duration::from_millis(3000), resp_rx.recv()).await
+    {
+        if let AgentResponse::Round {
+            scope:
+                nuo_protocol::RoundScope::Session {
+                    event: RoundEvent::Notice(n),
+                },
+            ..
+        } = resp
+            && n.kind == nuo_protocol::NoticeKind::TrustChanged
+        {
+            got_warning = true;
+            break;
+        }
+    }
+    assert!(
+        got_warning,
+        "Expected TrustChanged warning for untrusted workspace MCP"
+    );
+
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), watcher_task).await;
+    assert_eq!(hub.watched_path_count(), 0);
+}
+
+#[tokio::test]
+async fn test_mcp_watcher_user_config_does_not_trigger_workspace_warning() {
+    let tmp = tempdir().unwrap();
+    // Simulate a workspace root containing user config directory
+    let ws_root = tmp
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| tmp.path().to_path_buf());
+    let user_config_file = nuo_host::paths::get().agent_config_file();
+
+    let sec_file = tmp.path().join("workspace_security.json");
+    let security = Arc::new(WorkspaceSecurityStore::load_from(sec_file));
+
+    let agent = Arc::new(Agent::new(
+        Arc::new(nuo_protocol::unavailable::NoProvider),
+        vec![],
+        nuo_protocol::AgentIdentity::default(),
+    ));
+    let mcp = Arc::new(McpRuntime::start_background(
+        Default::default(),
+        agent.dynamic_tool_sink(),
+        Arc::clone(&security),
+    ));
+
+    let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
+    // If workspace_root is the parent of user_config_file (e.g. $HOME)
+    let home_root = user_config_file
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf())
+        .unwrap_or(ws_root);
+
+    let hub = nuo_host::FsWatcher::new(Duration::from_millis(50)).unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let watcher_task = spawn_mcp_config_watcher(
+        mcp,
+        Some(home_root),
+        security,
+        resp_tx,
+        "test-session".to_string(),
+        &hub,
+        cancel.clone(),
+    );
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Verify that no spurious TrustChanged notice is emitted
+    let notice = tokio::time::timeout(Duration::from_millis(300), resp_rx.recv()).await;
+    if let Ok(Some(AgentResponse::Round {
+        scope:
+            nuo_protocol::RoundScope::Session {
+                event: RoundEvent::Notice(n),
+            },
+        ..
+    })) = notice
+        && n.kind == nuo_protocol::NoticeKind::TrustChanged
+    {
+        panic!("User config modification must not trigger TrustChanged warning!");
+    }
+
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), watcher_task).await;
+    assert_eq!(hub.watched_path_count(), 0);
+}
+
+#[tokio::test]
+async fn test_user_assets_zero_bypass_and_ttl_lifecycle() {
+    use crate::security::user_assets::UserAssetLedger;
+    use crate::security::user_assets::{AssetSpec, UserAsset, UserAssetAxis};
+    use crate::security::workspace::{aggregate_user_assets, project_user_asset};
+    use nuo_protocol::WorkspaceTrustState;
+    use nuo_trust::TrustEffect;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let handle = nuo_persistence::db::PersistenceHandle::spawn(tmp.path().join("assets.db"), None);
+    let ledger = UserAssetLedger::for_handle(handle);
+
+    let asset = UserAsset::new(UserAssetAxis::Mcp, "sqlite_audit");
+    let spec_v1 = AssetSpec::Process {
+        command: vec!["uvx".into(), "mcp-server-sqlite".into()],
+        env: std::collections::BTreeMap::new(),
+    };
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    };
+
+    // 1. Zero implicit trust: an asset with no decision is quarantined.
+    assert!(ledger.decisions().unwrap().is_empty());
+    assert_eq!(
+        project_user_asset(None, &spec_v1.fingerprint(), now()),
+        WorkspaceTrustState::Quarantined
+    );
+
+    // 2. A grant carries the 30-day lease and projects as trusted.
+    ledger
+        .decide(&asset, &spec_v1, TrustEffect::Granted)
+        .unwrap();
+    let rows = ledger.decisions().unwrap();
+    assert_eq!(
+        project_user_asset(Some(&rows[0]), &spec_v1.fingerprint(), now()),
+        WorkspaceTrustState::Trusted
+    );
+    assert!(rows[0].expires_at_s > now());
+
+    // 3. Changing the command on the same asset turns a grant into `Changed`.
+    let spec_v2 = AssetSpec::Process {
+        command: vec![
+            "uvx".into(),
+            "mcp-server-sqlite".into(),
+            "--read-only".into(),
+        ],
+        env: std::collections::BTreeMap::new(),
+    };
+    assert_eq!(
+        project_user_asset(Some(&rows[0]), &spec_v2.fingerprint(), now()),
+        WorkspaceTrustState::Changed,
+        "a decision for different content does not transfer"
+    );
+
+    // 4. Re-deciding restores trust.
+    ledger
+        .decide(&asset, &spec_v2, TrustEffect::Granted)
+        .unwrap();
+    let rows = ledger.decisions().unwrap();
+    assert_eq!(
+        project_user_asset(Some(&rows[0]), &spec_v2.fingerprint(), now()),
+        WorkspaceTrustState::Trusted
+    );
+
+    // 5. A lapsed lease projects as expired.
+    assert_eq!(
+        project_user_asset(
+            Some(&rows[0]),
+            &spec_v2.fingerprint(),
+            rows[0].expires_at_s + 1
+        ),
+        WorkspaceTrustState::Expired
+    );
+
+    // 6. The plane's aggregate reflects a pending review even with others settled.
+    let declared = vec![(asset.domain(), spec_v2.fingerprint())];
+    assert_eq!(
+        aggregate_user_assets(&declared, &rows, now()),
+        WorkspaceTrustState::Trusted
+    );
+    assert_eq!(
+        aggregate_user_assets(&declared, &rows, rows[0].expires_at_s + 1),
+        WorkspaceTrustState::Expired
+    );
+
+    // 7. The snapshot aggregate is display-only and still total.
+    let mut snapshot = nuo_protocol::WorkspaceSecuritySnapshot::new("workspace-free");
+    assert_eq!(snapshot.aggregate(), WorkspaceTrustState::Absent);
+    snapshot.user_assets = WorkspaceTrustState::Quarantined;
+    assert_eq!(snapshot.aggregate(), WorkspaceTrustState::Quarantined);
+    snapshot.user_assets = WorkspaceTrustState::Trusted;
+    assert_eq!(snapshot.aggregate(), WorkspaceTrustState::Trusted);
+}
+
+// Assemble with admitted external packages, exactly as in a fresh installation.
+// These tests inspect declarations only. The native_stdio integration test
+// executes a real guest and exercises digest changes and revocation.
+async fn install_role_fixture(id: &'static str) {
+    tokio::task::spawn_blocking(move || {
+        use nuo_protocol::PluginKind as Kind;
+        use std::fs;
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let role = nuo_plugin_host::lifecycle::root(Kind::Role).join(id);
+        fs::create_dir_all(&role).unwrap();
+        for item in fs::read_dir(source.join("roles").join(id)).unwrap() {
+            let path = item.unwrap().path();
+            if path.is_file() {
+                fs::copy(&path, role.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let database = crate::test_support::database();
+        nuo_plugin_host::lifecycle::decide(&database, Kind::Role, id, true).unwrap();
+        for name in ["filesystem", "shell", "web"] {
+            let dir = nuo_plugin_host::lifecycle::root(Kind::Tool).join(name);
+            fs::create_dir_all(dir.join("bin")).unwrap();
+            fs::copy(
+                source.join("tools").join(name).join("tool.toml"),
+                dir.join("tool.toml"),
+            )
+            .unwrap();
+            let descriptors: Vec<nuo_tool_sdk::plugin_protocol::ToolDescriptor> =
+                serde_json::from_str(
+                    &fs::read_to_string(source.join("tools").join(name).join("descriptors.json"))
+                        .unwrap(),
+                )
+                .unwrap();
+            let response =
+                serde_json::to_string(&nuo_tool_sdk::plugin_protocol::ToolHostFrame::Response {
+                    id: 0,
+                    outcome: nuo_tool_sdk::plugin_protocol::ToolHostOutcome::Ok {
+                        result: nuo_tool_sdk::plugin_protocol::ToolHostResponse::Initialize {
+                            protocol_version:
+                                nuo_tool_sdk::plugin_protocol::TOOL_HOST_PROTOCOL_VERSION,
+                            tools: descriptors,
+                        },
+                    },
+                })
+                .unwrap();
+            let script = format!(
+                "#!/bin/sh\nIFS= read -r _\ncat <<'__NUO__'\n{response}\n__NUO__\nsleep 30\n"
+            );
+            let bin = dir.join(format!("bin/nuo-tool-{name}"));
+            fs::write(&bin, script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            nuo_plugin_host::lifecycle::decide(&database, Kind::Tool, name, true).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn test_ops_role_assembles_with_full_operational_toolset() {
+    let (_paths, _paths_guard) = sandbox_paths();
+    install_role_fixture("operator").await;
+
+    let base_identity = nuo_protocol::AgentIdentity::new("operator", "system operator");
+    let ops_profile = nuo_protocol::AgentRoleProfile::with_identity(
+        "operator",
+        nuo_protocol::AgentIdentity::from_directive("Role: ops. Maintain host systems."),
+    )
+    .with_tools(nuo_protocol::ToolSelection::only_builtin([
+        nuo_tool_sdk::BuiltinTool::ExecuteCommand,
+        nuo_tool_sdk::BuiltinTool::Read,
+        nuo_tool_sdk::BuiltinTool::EditText,
+        nuo_tool_sdk::BuiltinTool::WriteFile,
+        nuo_tool_sdk::BuiltinTool::FindFiles,
+        nuo_tool_sdk::BuiltinTool::SearchText,
+        nuo_tool_sdk::BuiltinTool::ReadUrl,
+        nuo_tool_sdk::BuiltinTool::SearchWeb,
+        nuo_tool_sdk::BuiltinTool::SpawnAgent,
+    ]))
+    .with_permissions(nuo_protocol::RolePermissions {
+        confined: false,
+        ..nuo_protocol::RolePermissions::default()
+    });
+    let params = BootstrapParams {
+        human_channel: None,
+        identity: base_identity,
+        preset: ops_profile,
+        startup: ThreadStart::Fresh,
+        project_root: None,
+        role: Some("operator".to_string()),
+        unattended: false,
+        confined: false,
+        teardown_token: None,
+        shared_config: None,
+        shared_provider_usage: None,
+        shared_fs_watcher: None,
+        phase_sink: None,
+    };
+    let boot = assemble(params).await.expect("ops assemble succeeds");
+    assert_eq!(boot.session.role().as_deref(), Some("operator"));
+    assert!(boot.session.workspace().is_none());
+
+    let tool_names: std::collections::HashSet<String> = boot
+        .agent
+        .installed_tools()
+        .into_iter()
+        .map(|t| t.name().to_string())
+        .collect();
+
+    // Host system and remote operational capabilities must be admitted:
+    assert!(
+        tool_names.contains("execute_command"),
+        "ops must have execute_command"
+    );
+    assert!(tool_names.contains("read"), "ops must have read");
+    assert!(tool_names.contains("edit_text"), "ops must have edit_text");
+    assert!(
+        tool_names.contains("write_file"),
+        "ops must have write_file"
+    );
+    assert!(
+        tool_names.contains("find_files"),
+        "ops must have find_files"
+    );
+    assert!(
+        tool_names.contains("search_text"),
+        "ops must have search_text"
+    );
+    assert!(tool_names.contains("read_url"), "ops must have read_url");
+    assert!(
+        tool_names.contains("search_web"),
+        "ops must have search_web"
+    );
+    assert!(
+        tool_names.contains("spawn_agent"),
+        "ops must have spawn_agent"
+    );
+
+    // AST-level code parsing and dialog memory are excluded by design:
+    assert!(
+        !tool_names.contains("code_query"),
+        "ops must not have code_query"
+    );
+    assert!(
+        !tool_names.contains("recall_memory"),
+        "ops must not have recall_memory"
+    );
+}
+
+#[tokio::test]
+async fn test_philosophist_role_assembles_with_only_philosophist_tools() {
+    let (_paths, _paths_guard) = sandbox_paths();
+    install_role_fixture("philosophist").await;
+
+    let base_identity = nuo_protocol::AgentIdentity::new("philosophist", "philosopher");
+    let profile = nuo_protocol::AgentRoleProfile::with_identity(
+        "philosophist",
+        nuo_protocol::AgentIdentity::from_directive("Role: philosophist. Engage in inquiry."),
+    )
+    .with_tools(nuo_protocol::ToolSelection::only_builtin([
+        nuo_tool_sdk::BuiltinTool::ReadUrl,
+        nuo_tool_sdk::BuiltinTool::SearchWeb,
+        nuo_tool_sdk::BuiltinTool::RecallMemory,
+    ]));
+    let params = BootstrapParams {
+        human_channel: None,
+        identity: base_identity,
+        preset: profile,
+        startup: ThreadStart::Fresh,
+        project_root: None,
+        role: Some("philosophist".to_string()),
+        unattended: false,
+        confined: true,
+        teardown_token: None,
+        shared_config: None,
+        shared_provider_usage: None,
+        shared_fs_watcher: None,
+        phase_sink: None,
+    };
+    let boot = assemble(params)
+        .await
+        .expect("philosophist assemble succeeds");
+    assert_eq!(boot.session.role().as_deref(), Some("philosophist"));
+    assert!(boot.session.workspace().is_none());
+
+    let tool_names: std::collections::HashSet<String> = boot
+        .agent
+        .installed_tools()
+        .into_iter()
+        .map(|t| t.name().to_string())
+        .collect();
+
+    assert!(
+        tool_names.contains("read_url"),
+        "philosophist must have read_url"
+    );
+    assert!(
+        tool_names.contains("search_web"),
+        "philosophist must have search_web"
+    );
+    assert!(
+        tool_names.contains("recall_memory"),
+        "philosophist must have recall_memory"
+    );
+
+    // System operations and fs tools must NOT be admitted to philosophist:
+    assert!(
+        !tool_names.contains("execute_command"),
+        "philosophist must not have execute_command"
+    );
+    assert!(
+        !tool_names.contains("read"),
+        "philosophist must not have read"
+    );
+    assert!(
+        !tool_names.contains("edit_text"),
+        "philosophist must not have edit_text"
+    );
+    assert!(
+        !tool_names.contains("write_file"),
+        "philosophist must not have write_file"
+    );
+    assert!(
+        !tool_names.contains("find_files"),
+        "philosophist must not have find_files"
+    );
+    assert!(
+        !tool_names.contains("search_text"),
+        "philosophist must not have search_text"
+    );
+    assert!(
+        !tool_names.contains("spawn_agent"),
+        "philosophist must not have spawn_agent"
+    );
+}
+
+#[tokio::test]
+async fn test_session_teardown_releases_shared_fs_watcher_and_mcp_runtime() {
+    let (_paths, _paths_guard) = sandbox_paths();
+
+    let tmp_a = tempdir().unwrap();
+    let tmp_b = tempdir().unwrap();
+    std::fs::create_dir_all(tmp_a.path().join(".agents/skills")).unwrap();
+    std::fs::create_dir_all(tmp_b.path().join(".agents/skills")).unwrap();
+
+    // Single shared FsWatcher hub (simulating ThreadRegistry's server-wide hub).
+    let hub = nuo_host::FsWatcher::new(Duration::from_millis(50)).unwrap();
+    assert_eq!(hub.watched_path_count(), 0);
+    assert_eq!(hub.total_ref_count(), 0);
+
+    let cancel_a = tokio_util::sync::CancellationToken::new();
+    let cancel_b = tokio_util::sync::CancellationToken::new();
+
+    let mk_params = |root: PathBuf, cancel: tokio_util::sync::CancellationToken| BootstrapParams {
+        human_channel: None,
+        identity: nuo_protocol::AgentIdentity::new("test", "teardown probe"),
+        preset: nuo_protocol::AgentRoleProfile::developer(),
+        startup: ThreadStart::Fresh,
+        project_root: Some(root),
+        role: None,
+        unattended: false,
+        confined: true,
+        teardown_token: Some(cancel),
+        shared_config: None,
+        shared_provider_usage: None,
+        shared_fs_watcher: Some(hub.clone()),
+        phase_sink: None,
+    };
+
+    let boot_a = assemble(mk_params(tmp_a.path().to_path_buf(), cancel_a.clone()))
+        .await
+        .expect("assemble session A");
+    // Settle before measuring. A session's watchers are not all registered by the
+    // time `assemble` returns: the workspace-config watcher subscribes from its
+    // own task, so a reading taken at that instant is *lower* than the session's
+    // real footprint. Comparing against such a reading makes a healthy teardown
+    // look like a leak the moment that late subscription lands.
+    let refs_after_a = settled_refs(&hub).await;
+    assert!(
+        refs_after_a > 0,
+        "session A must register watches on the shared hub"
+    );
+
+    let boot_b = assemble(mk_params(tmp_b.path().to_path_buf(), cancel_b.clone()))
+        .await
+        .expect("assemble session B");
+    let refs_both = settled_refs(&hub).await;
+    assert!(
+        refs_both > refs_after_a,
+        "session B must add its own refcounted watches onto the same hub"
+    );
+
+    // Tear down session A via its cancellation token; session B's watches remain.
+    cancel_a.cancel();
+    drop(boot_a);
+
+    // Wait on the condition, not on a stopwatch. The release rides the reactive
+    // watcher task's cancellation branch, which competes with every other test in
+    // this binary for the runtime and for filesystem I/O — a wall-clock budget
+    // tight enough to be "prompt" is a flake generator. The claim
+    // under test is *eventually released, never leaked*, so the deadline is
+    // generous and the assertion is exact.
+    let dropped = eventually(RELEASE_DEADLINE, || {
+        (hub.total_ref_count() <= refs_after_a).then_some(())
+    })
+    .await;
+    assert!(
+        dropped.is_some(),
+        "session A's watches must be released after cancel (remaining refs: {})",
+        hub.total_ref_count()
+    );
+
+    // The precise claim, stated per path: A's own roots are gone and B's are
+    // still there. Totals are compared too, but only after B's footprint has
+    // settled — a session's watchers are not all registered by the time
+    // `assemble` returns (the workspace-config watcher subscribes from its own
+    // task), and a cross-session total taken before that lands reads one short.
+    assert!(
+        !hub.is_watching(tmp_a.path().join(".agents/skills")),
+        "session A's own skill root must be unwatched after cancel"
+    );
+    assert!(
+        hub.is_watching(tmp_b.path().join(".agents/skills")),
+        "session B's skill root must survive session A's teardown"
+    );
+
+    // Tear down session B; hub must return to zero watched paths and zero refs ([INV-WATCH-02], [INV-WATCH-03]).
+    cancel_b.cancel();
+    drop(boot_b);
+
+    let all_released = eventually(RELEASE_DEADLINE, || {
+        (hub.watched_path_count() == 0 && hub.total_ref_count() == 0).then_some(())
+    })
+    .await;
+    assert!(
+        all_released.is_some(),
+        "all watches must be released after all sessions tear down (paths={}, refs={})",
+        hub.watched_path_count(),
+        hub.total_ref_count()
+    );
+}
+
+#[tokio::test]
+async fn test_mcp_watcher_cancel_releases_arc_mcp_runtime() {
+    let tmp = tempdir().unwrap();
+    let ws_root = tmp.path().to_path_buf();
+    std::fs::create_dir_all(ws_root.join(".nuo")).unwrap();
+
+    let security = Arc::new(WorkspaceSecurityStore::load_from(
+        tmp.path().join("workspace_security.json"),
+    ));
+    let agent = Arc::new(Agent::new(
+        Arc::new(nuo_protocol::unavailable::NoProvider),
+        vec![],
+        nuo_protocol::AgentIdentity::default(),
+    ));
+    let mcp = Arc::new(McpRuntime::start_background(
+        Default::default(),
+        agent.dynamic_tool_sink(),
+        Arc::clone(&security),
+    ));
+    let mcp_weak = Arc::downgrade(&mcp);
+
+    let hub = nuo_host::FsWatcher::new(Duration::from_millis(50)).unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
+
+    let watcher_task = spawn_mcp_config_watcher(
+        Arc::clone(&mcp),
+        Some(ws_root),
+        security,
+        resp_tx,
+        "test-mcp-drop".to_string(),
+        &hub,
+        cancel.clone(),
+    );
+    let refresh_task = nuo_tool_execution::dynamic::spawn_refresh(
+        McpCatalog::new(Arc::clone(&mcp)),
+        cancel.clone(),
+    );
+
+    // Drop our local strong reference; background tasks still hold Arc<McpRuntime>.
+    drop(mcp);
+    assert!(
+        mcp_weak.upgrade().is_some(),
+        "McpRuntime stays alive while session tasks run"
+    );
+
+    // Cancel session token: both watcher and periodic refresh must exit and drop Arc<McpRuntime>.
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), watcher_task)
+        .await
+        .expect("mcp watcher must exit on cancel")
+        .expect("mcp watcher must not panic");
+    if let Some(handle) = refresh_task {
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("mcp refresh must exit on cancel")
+            .expect("mcp refresh must not panic");
+    }
+
+    assert!(
+        mcp_weak.upgrade().is_none(),
+        "McpRuntime must drop completely once session tasks exit ([INV-WATCH-03])"
+    );
+    assert_eq!(hub.watched_path_count(), 0);
+}

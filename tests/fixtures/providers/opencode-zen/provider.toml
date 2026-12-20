@@ -1,0 +1,37 @@
+schema_version = 1
+id = "opencode-zen"
+name = "OpenCode Zen"
+version = "0.0.1"
+description = "OpenCode Zen multi-protocol relay (opencode.ai/zen/v1)"
+
+root_url = "https://opencode.ai/zen/v1"
+default_protocol = "openai-chat-completions"
+dialect = "standard"
+user_agent = "opencode/2.0.32"
+display_policy = "structural"
+responses_state = "stateless"
+retry_profile = "relay"
+
+models = [
+    "deepseek-v4.1-flash",
+    "glm-5.3-flash",
+    "claude-sonnet-4-6",
+    "deepseek-v4.1-flash-free",
+    "glm-5.3-flash-free",
+]
+
+[model_protocols]
+"claude-sonnet-4-6" = "anthropic-messages"
+
+# Per-conversation stickiness for the Zen relay.
+[session_headers]
+"x-opencode-session" = "{session_id}"
+"x-opencode-client" = "cli"
+"x-opencode-request" = "req_{request_id}"
+
+[catalog]
+source = "endpoint"
+shape = "openai"
+
+[auth]
+api_key_env = "OPENCODE_API_KEY"

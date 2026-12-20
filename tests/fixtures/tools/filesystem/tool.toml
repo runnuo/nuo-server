@@ -1,0 +1,15 @@
+schema_version = 1
+id = "filesystem"
+name = "Filesystem"
+version = "0.0.1"
+description = "Read, write, edit, list, and search files in a workspace"
+runtime = "stdio"
+command = ["bin/nuo-tool-filesystem"]
+
+[permissions]
+confined = true
+fs_read = true
+fs_write = true
+
+[provides]
+tools = ["read", "write_file", "edit_text", "find_files", "search_text"]

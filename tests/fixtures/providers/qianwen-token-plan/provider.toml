@@ -1,0 +1,48 @@
+schema_version = 1
+id = "qianwen-token-plan"
+name = "QianwenAI Platform"
+version = "0.0.1"
+description = "Alibaba QianwenAI Platform Token Plan (Credits-billed key)"
+
+root_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+default_protocol = "openai-chat-completions"
+dialect = "standard"
+display_policy = "native"
+responses_state = "stateless"
+retry_profile = "standard"
+
+models = ["qwen3.8-max", "qwen3.8-flash", "qwen3.6-flash"]
+
+[[baselines]]
+id = "qwen3.8-max"
+family = "qwen"
+context_window = 1_000_000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["none", "low", "medium", "high", "xhigh", "max"]
+
+[[baselines]]
+id = "qwen3.8-flash"
+family = "qwen"
+context_window = 1_000_000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["none", "low", "medium", "high", "xhigh", "max"]
+
+[[baselines]]
+id = "qwen3.6-flash"
+family = "qwen"
+context_window = 1_000_000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["none", "low", "medium", "high", "xhigh", "max"]
+
+[catalog]
+source = "endpoint"
+shape = "openai"
+
+[auth]
+api_key_env = "QIANWEN_API_KEY"

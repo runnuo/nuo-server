@@ -1,0 +1,66 @@
+schema_version = 1
+id = "google-antigravity"
+name = "Google Antigravity"
+version = "0.0.1"
+description = "Google Cloud Code Assist / Antigravity OAuth surface with envelope, catalog, and quota WASM hooks"
+
+root_url = "https://daily-cloudcode-pa.googleapis.com"
+default_protocol = "google-generate-content"
+dialect = "standard"
+user_agent = "antigravity/cli/1.5.21"
+display_policy = "native"
+responses_state = "stateless"
+retry_profile = "conservative"
+
+models = [
+    "gemini-4-neon",
+    "gemini-4-argon",
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "gemini-3.8-flash",
+    "claude-sonnet-4-6",
+    "claude-opus-4-6",
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
+    "gpt-oss-120b-medium",
+    "gemini-3.5-flash-lite",
+]
+
+[catalog]
+# Entitlements are materialized after the OAuth exchange completes, so a sync at
+# connect time would only warn about a list this surface cannot answer yet.
+sync_on_connect = false
+source = "wasm"
+
+[transport]
+http_version = "auto"
+tls_profile = "antigravity-cli-stream"
+h1_profile = "antigravity-cli"
+
+[transport.unary]
+http_version = "http1-only"
+tls_profile = "antigravity-cli-unary"
+h1_profile = "antigravity-cli"
+
+[auth.oauth]
+flow = "pkce"
+client_id = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+authorize_url = "https://accounts.google.com/o/oauth2/v2/auth"
+token_url = "https://oauth2.googleapis.com/token"
+scopes = [
+    "https://www.googleapis.com/auth/cloud-platform",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/userinfo.profile",
+]
+
+[wasm]
+module = "plugin.wasm"
+# The Cloud Code envelope (`reshape_body`), its SSE unwrapping
+# (`transform_event`), its enveloped non-streaming body (`parse_response`), and
+# its in-envelope refusals (`map_error`) all run through the host pipeline on
+# this protocol.
+hooks = ["fetch_catalog", "reshape_body", "transform_event", "parse_response", "map_error"]
+timeout_ms = 15000
+
+[permissions]
+allow_domains = ["daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"]

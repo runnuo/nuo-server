@@ -1,0 +1,71 @@
+[
+  {
+    "name": "execute_command",
+    "aliases": [
+      "bash",
+      "shell",
+      "run_command",
+      "exec"
+    ],
+    "description": "Execute a shell command in the workspace environment.",
+    "parameters_schema": {
+      "additionalProperties": false,
+      "description": "Typed parameters for [`ExecuteCommandTool`].",
+      "properties": {
+        "command": {
+          "description": "Non-interactive, self-terminating shell command",
+          "type": "string"
+        },
+        "idle_timeout": {
+          "description": "Idle timeout in seconds with no stdout/stderr output",
+          "type": "integer"
+        },
+        "raw": {
+          "description": "Return raw output without semantic folding (default false)",
+          "type": "boolean"
+        },
+        "timeout": {
+          "description": "Wall-clock timeout in seconds (default 1800)",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
+    "risk_profile": "arbitrary_execution",
+    "effect_class": "opaque",
+    "scopes": [
+      "workspace"
+    ],
+    "exposure": "direct",
+    "capability_tags": [
+      "exec.shell"
+    ],
+    "presentation": {
+      "verb": "Run",
+      "summary_template": "$ {command}",
+      "primary_arg": "command",
+      "result_kind": "command",
+      "arg_layout": "command",
+      "default_expanded": false
+    },
+    "scope_rule": {
+      "kind": "command_arg",
+      "key": "command"
+    },
+    "path_bound": true,
+    "requires_user": false,
+    "requires_vision": false,
+    "spawns_subagent": false,
+    "affects_control_flow": false,
+    "supports_preview": false,
+    "supports_cancel": false,
+    "speculative_safe": false,
+    "availability": "always",
+    "timeout_rule": {
+      "kind": "fixed"
+    }
+  }
+]

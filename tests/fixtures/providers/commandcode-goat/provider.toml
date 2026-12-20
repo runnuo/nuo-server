@@ -1,0 +1,24 @@
+schema_version = 1
+id = "commandcode-goat"
+name = "CommandCode GOAT"
+version = "0.0.1"
+description = "Command Code Provider API (api.commandcode.ai/provider/v1) with credit usage hook"
+
+root_url = "https://api.commandcode.ai/provider/v1"
+default_protocol = "openai-responses"
+dialect = "standard"
+display_policy = "native"
+responses_state = "stateless"
+retry_profile = "relay"
+
+[catalog]
+source = "endpoint"
+shape = "openai"
+
+[wasm]
+module = "plugin.wasm"
+hooks = ["fetch_usage"]
+timeout_ms = 15000
+
+[permissions]
+allow_domains = ["api.commandcode.ai"]

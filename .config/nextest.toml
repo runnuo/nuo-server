@@ -1,0 +1,53 @@
+[experimental]
+# The E2E entry builds the sibling CLI and the server binary, then exports their
+# exact paths as NUO_TEST_BIN and NUO_TEST_SERVER_BIN.
+setup-scripts = true
+
+[scripts.setup.nuo-binary]
+command = [
+    "sh",
+    "-c",
+    '''set -eu
+exe=$(cargo build --locked --manifest-path ../nuo-cli/Cargo.toml --bin nuo --message-format=json \
+  | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1)
+server=$(cargo build --locked -p nuo-server --bin nuo-server --message-format=json \
+  | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1)
+test -x "$exe" && test -x "$server" || exit 1
+printf 'NUO_TEST_SERVER_BIN=%s\n' "$server" >> "$NEXTEST_ENV"
+printf 'NUO_TEST_BIN=%s\n' "$exe" >> "$NEXTEST_ENV"
+''',
+]
+slow-timeout = { period = "300s", terminate-after = 2 }
+capture-stdout = true
+capture-stderr = true
+
+[[profile.default.scripts]]
+filter = 'binary(e2e)'
+platform = { host = "cfg(unix)" }
+setup = 'nuo-binary'
+
+[profile.default]
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 2 }
+failure-output = "immediate-final"
+success-output = "never"
+
+[profile.unit]
+default-filter = "kind(lib) | kind(bin) | kind(proc-macro)"
+slow-timeout = { period = "30s", terminate-after = 2 }
+
+[profile.integration]
+default-filter = "kind(test) and not binary(e2e)"
+
+[profile.e2e]
+default-filter = "binary(e2e)"
+slow-timeout = { period = "180s", terminate-after = 2 }
+
+# E2E tests own sockets, process groups, and a sandbox root; run them one at a
+# time so a leaked process cannot collide with the next test's instance.
+[[profile.default.overrides]]
+filter = "binary(e2e)"
+test-group = "e2e-serial"
+
+[test-groups.e2e-serial]
+max-threads = 1

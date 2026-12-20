@@ -1,0 +1,59 @@
+//! A stdio Tool Plugin. The host launches `bin/@ID@` and speaks
+//! `nuo-tool-host-v2` (newline-delimited JSON) over its stdin and stdout.
+//!
+//! Build: `cargo build --release`, then copy `target/release/@ID@` to
+//! `bin/@ID@` next to `tool.toml`.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use nuo_tool_sdk::{Tool, ToolContext, ToolOutput};
+use serde_json::{Value, json};
+
+struct Echo;
+
+#[async_trait]
+impl Tool for Echo {
+    fn name(&self) -> &str {
+        "@NAME@"
+    }
+
+    fn description(&self) -> &str {
+        "Echo a message back"
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": { "message": { "type": "string" } },
+            "required": ["message"],
+            "additionalProperties": false
+        })
+    }
+
+    async fn execute(&self, _ctx: &ToolContext, arguments: Value) -> nuo_tool_sdk::Result<ToolOutput> {
+        let message = arguments["message"].as_str().unwrap_or_default();
+        Ok(ToolOutput::Text(format!("echo: {message}")))
+    }
+}
+
+fn main() -> std::io::Result<()> {
+    let metadata = json!([{
+        "name": Echo.name(), "description": Echo.description(), "aliases": [],
+        "parameters_schema": Echo.parameters_schema(), "risk_profile": Echo.risk_profile(),
+        "effect_class": Echo.effect_class(), "exposure": Echo.exposure(),
+        "scopes": Echo.scopes(),
+        "capability_tags": [], "scope_rule": {"kind":"none"}, "path_bound": false,
+        "requires_user": false, "requires_vision": false, "spawns_subagent": false,
+        "affects_control_flow": false, "supports_preview": false,
+        "supports_cancel": false, "speculative_safe": false,
+        "availability": "always", "timeout_rule": {"kind":"fixed"}
+    }]);
+    nuo_tool_sdk::plugin_runtime::run(&metadata.to_string(), |_,_,_| Ok(vec![Arc::new(Echo)]))
+}
+
+#[tokio::test]
+async fn echoes_messages() {
+    let output = Echo.execute_simple(json!({"message":"hello"})).await.unwrap();
+    assert!(matches!(output, ToolOutput::Text(text) if text == "echo: hello"));
+}

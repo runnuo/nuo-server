@@ -1,0 +1,55 @@
+schema_version = 1
+id = "kimi-code"
+name = "Kimi Code"
+version = "0.0.1"
+description = "Moonshot Kimi Code plan with balance quota"
+
+root_url = "https://api.kimi.com/coding/v1"
+default_protocol = "openai-chat-completions"
+dialect = "standard"
+user_agent = "opencode/2.0.32"
+display_policy = "native"
+responses_state = "stateless"
+retry_profile = "standard"
+
+models = ["k3", "kimi-k2.7-code"]
+
+[[baselines]]
+id = "kimi-k2.7-code"
+family = "kimi"
+context_window = 262_144
+reasoning = "reasoning_content"
+tool_call = true
+vision = false
+
+[[baselines]]
+id = "kimi-k2.6"
+family = "kimi"
+context_window = 262_144
+reasoning = "reasoning_content"
+tool_call = true
+vision = false
+
+[[baselines]]
+id = "kimi-k2.5"
+family = "kimi"
+context_window = 262_144
+reasoning = "reasoning_content"
+tool_call = true
+vision = false
+
+[catalog]
+source = "endpoint"
+shape = "openai"
+
+# `GET https://api.moonshot.cn/v1/users/me/balance` reports the plan balance.
+[wasm]
+module = "plugin.wasm"
+hooks = ["fetch_usage"]
+timeout_ms = 15000
+
+[permissions]
+allow_domains = ["api.moonshot.cn"]
+
+[auth]
+api_key_env = "KIMI_API_KEY"

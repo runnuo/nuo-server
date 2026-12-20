@@ -1,0 +1,22 @@
+[package]
+name = "@ID@-provider"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# cdylib is the artifact the host runs; rlib lets `tests/` link the hooks.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nuo-provider-sdk = { path = @SDK@ }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+
+[workspace]

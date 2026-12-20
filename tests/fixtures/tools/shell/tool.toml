@@ -1,0 +1,14 @@
+schema_version = 1
+id = "shell"
+name = "Shell"
+version = "0.0.1"
+description = "Execute shell commands inside the workspace environment"
+runtime = "stdio"
+command = ["bin/nuo-tool-shell"]
+
+[permissions]
+confined = false
+exec = true
+
+[provides]
+tools = ["execute_command"]

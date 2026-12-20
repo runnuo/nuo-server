@@ -1,0 +1,13 @@
+schema_version = 1
+id = "@ID@"
+name = "@ID@"
+version = "0.1.0"
+description = "A native tool served over stdio"
+runtime = "stdio"
+command = ["bin/@ID@"]
+
+[permissions]
+confined = true
+
+[provides]
+tools = ["@NAME@"]

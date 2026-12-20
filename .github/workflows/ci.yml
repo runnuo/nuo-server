@@ -1,0 +1,114 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+env:
+  RUSTDOCFLAGS: "-D warnings"
+  CARGO_INCREMENTAL: "0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        working-directory: nuo-server
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: nuo-server
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: runnuo/nuo-lib
+          ref: ${{ startsWith(github.ref, 'refs/tags/') && github.ref || 'refs/heads/main' }}
+          path: nuo-lib
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: runnuo/nuo-agent
+          ref: ${{ startsWith(github.ref, 'refs/tags/') && github.ref || 'refs/heads/main' }}
+          path: nuo-agent
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: runnuo/nuo-cli
+          ref: ${{ startsWith(github.ref, 'refs/tags/') && github.ref || 'refs/heads/main' }}
+          path: nuo-cli
+          persist-credentials: false
+      - name: Use the release commit timestamp for both builds
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - run: rustup show active-toolchain
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-machete,cargo-deny,cargo-nextest
+      - run: python3 scripts/check_architecture.py
+      - run: cargo deny check
+      - run: cargo machete
+      - run: cargo check --locked --lib -p nuo-model-routing
+      - run: cargo fmt --all --check
+      - run: rustup target add wasm32-unknown-unknown
+      - run: bash tests/fixtures/providers/build-wasm.sh
+      - run: cargo check --locked -p nuo-server --features collaboration
+      - run: cargo build --locked --manifest-path ../nuo-cli/Cargo.toml --bin nuo
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo nextest run --locked --workspace --profile unit
+      - run: cargo nextest run --locked --workspace --profile integration
+      - run: cargo nextest run --locked --workspace --profile e2e
+      - run: cargo test --locked --workspace --doc
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo build --locked --bin nuo-server
+      - run: python3 scripts/check_wire.py
+      - run: cargo nextest run --locked --workspace --run-ignored only -E 'binary(integration) | test(regression_guests_open_in_server_sandbox)'
+      - run: cargo doc --locked --workspace --no-deps
+      - run: cargo build --locked --release --bin nuo-server
+      - run: cargo build --locked --release --manifest-path ../nuo-cli/Cargo.toml --bin nuo
+      - run: |
+          export NUO_TEST_BIN="$PWD/../nuo-cli/target/release/nuo"
+          export NUO_TEST_SERVER_BIN="$PWD/target/release/nuo-server"
+          cargo test --locked --test e2e
+          python3 tests/activation.py "$NUO_TEST_SERVER_BIN"
+          tests/uninstall-server.sh "$NUO_TEST_SERVER_BIN"
+          tests/author.sh "$NUO_TEST_SERVER_BIN"
+          bash tests/upgrade.sh
+          timeout 90 python3 tests/upgrade_running.py "$NUO_TEST_SERVER_BIN"
+          python3 -B tests/recovery.py
+          python3 tests/qualification.py --workers 4 --rounds 300
+      - run: python3 scripts/release.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: nuo-server/dist/
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist
+      - name: Publish the tested pair
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes -- ./*

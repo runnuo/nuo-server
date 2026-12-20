@@ -1,0 +1,285 @@
+schema_version = 1
+id = "google"
+name = "Google AI Studio"
+version = "0.0.1"
+description = "Google's Generative Language API (generateContent), one key"
+
+root_url = "https://generativelanguage.googleapis.com/v1beta"
+default_protocol = "google-generate-content"
+dialect = "standard"
+display_policy = "native"
+responses_state = "stateless"
+retry_profile = "standard"
+
+models = [
+    "gemini-4-neon",
+    "gemini-4-argon",
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.5-flash",
+    "gemini-3-pro-preview",
+    "gemini-3-flash-preview",
+    "gemini-3.1-pro-preview",
+    "gemini-3.1-pro-preview-customtools",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+]
+
+# Two wires over the same catalogue: the OpenAI-compatible façade and the native
+# `generateContent` root. Both are protocol-level, not vendor identity.
+[[protocol_roots]]
+protocol = "openai-chat-completions"
+root_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+
+[[protocol_roots]]
+protocol = "google-interactions"
+root_url = "https://generativelanguage.googleapis.com/v1beta"
+
+[[baselines]]
+id = "gemini-4-neon"
+family = "google"
+context_window = 1000000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["minimal", "low", "medium", "high", "xhigh"]
+
+[[baselines]]
+id = "gemini-4-argon"
+family = "google"
+context_window = 1000000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["minimal", "low", "medium", "high"]
+
+[[baselines]]
+id = "gemini-4-hydrogen"
+family = "google"
+context_window = 1000000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["minimal", "low", "medium", "high", "xhigh"]
+
+[[baselines]]
+id = "gemini-4-carbon"
+family = "google"
+context_window = 1000000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["minimal", "low", "medium", "high"]
+
+[[baselines]]
+id = "gemini-3.8-flash"
+family = "google"
+context_window = 1000000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["minimal", "low", "medium", "high"]
+
+[[baselines]]
+id = "gemini-3.7-flash"
+family = "google"
+context_window = 1000000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["minimal", "low", "medium", "high"]
+
+[[baselines]]
+id = "gemini-3.5-flash"
+family = "google"
+context_window = 1000000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["minimal", "low", "medium", "high"]
+
+[[baselines]]
+id = "gemini-3-pro-preview"
+family = "google"
+context_window = 1000000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["minimal", "low", "medium", "high"]
+
+[[baselines]]
+id = "gemini-3-flash-preview"
+family = "google"
+context_window = 1000000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["minimal", "low", "medium", "high"]
+
+[[baselines]]
+id = "gemini-3.1-pro-preview"
+family = "google"
+context_window = 1000000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["minimal", "low", "medium", "high"]
+
+[[baselines]]
+id = "gemini-3.1-pro-preview-customtools"
+family = "google"
+context_window = 1000000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["minimal", "low", "medium", "high"]
+
+[[baselines]]
+id = "gemini-3.1-flash-lite"
+family = "google"
+context_window = 1000000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["minimal", "low", "medium", "high"]
+
+[[baselines]]
+id = "gemini-2.5-flash"
+family = "google"
+context_window = 1000000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["minimal", "low", "medium", "high", "max"]
+
+[[baselines]]
+id = "gemini-2.5-pro"
+family = "google"
+context_window = 1000000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["minimal", "low", "medium", "high", "max"]
+
+[[baselines]]
+id = "gemini-2.5-flash-lite"
+family = "google"
+context_window = 1000000
+tool_call = true
+vision = true
+
+[[baselines]]
+id = "gemini-2.0-flash"
+family = "google"
+context_window = 1000000
+tool_call = true
+vision = true
+
+# Implicit caching only: the public route exposes no breakpoint surface.
+[prompt_cache.default]
+modes = ["implicit"]
+default_mode = "implicit"
+supported_retentions = []
+disable_supported = false
+routing_key_supported = false
+reports_reads = true
+reports_writes = false
+reports_misses = false
+
+# Published rate cards. A price is transcribed once, next to the ids it
+# belongs to; `matches` globs keep a relay spelling or a future sibling id
+# on the vendor's family card instead of resolving unpriced.
+[[pricing]]
+# Gemini 4 Argon — $2.00 in / $10.00 out, $0.10 cached
+models = ["gemini-4-neon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-4-carbon"]
+matches = ["*gemini-4*"]
+[pricing.card]
+currency = "USD"
+[[pricing.card.tiers]]
+input_standard_nano_per_m = 2000000000
+cache_read_nano_per_m = 100000000
+cache_write_nano_per_m = 0
+output_standard_nano_per_m = 10000000000
+
+[[pricing]]
+# Gemini 3.x Flash — $0.75 in / $3.75 out
+models = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite"]
+matches = ["*gemini-3*"]
+[pricing.card]
+currency = "USD"
+[[pricing.card.tiers]]
+input_standard_nano_per_m = 750000000
+cache_read_nano_per_m = 75000000
+cache_write_nano_per_m = 0
+output_standard_nano_per_m = 3750000000
+
+[[pricing]]
+# Gemini 2.5 Pro — tiered at 200k
+models = ["gemini-2.5-pro"]
+matches = ["*2.5-pro*", "*2.5_pro*"]
+[pricing.card]
+currency = "USD"
+[[pricing.card.tiers]]
+context_threshold = 200000
+input_standard_nano_per_m = 2000000000
+cache_read_nano_per_m = 200000000
+cache_write_nano_per_m = 0
+output_standard_nano_per_m = 12000000000
+[[pricing.card.tiers]]
+input_standard_nano_per_m = 4000000000
+cache_read_nano_per_m = 400000000
+cache_write_nano_per_m = 0
+output_standard_nano_per_m = 18000000000
+
+[[pricing]]
+# Gemini 2.0 Flash-Lite — $0.075 in / $0.30 out
+models = ["gemini-2.5-flash-lite"]
+matches = ["*lite*"]
+[pricing.card]
+currency = "USD"
+[[pricing.card.tiers]]
+input_standard_nano_per_m = 75000000
+cache_read_nano_per_m = 25000000
+cache_write_nano_per_m = 0
+output_standard_nano_per_m = 300000000
+
+[[pricing]]
+# Gemini 1.5 Pro — tiered at 128k
+matches = ["*1.5-pro*", "*1.5_pro*"]
+[pricing.card]
+currency = "USD"
+[[pricing.card.tiers]]
+context_threshold = 128000
+input_standard_nano_per_m = 1250000000
+cache_read_nano_per_m = 312500000
+cache_write_nano_per_m = 0
+output_standard_nano_per_m = 5000000000
+[[pricing.card.tiers]]
+input_standard_nano_per_m = 2500000000
+cache_read_nano_per_m = 625000000
+cache_write_nano_per_m = 0
+output_standard_nano_per_m = 10000000000
+
+[[pricing]]
+# Gemini 2.0 Flash — $0.10 in / $0.40 out
+models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash"]
+matches = ["*2.0*", "*1.5-flash*"]
+[pricing.card]
+currency = "USD"
+[[pricing.card.tiers]]
+input_standard_nano_per_m = 100000000
+cache_read_nano_per_m = 25000000
+cache_write_nano_per_m = 0
+output_standard_nano_per_m = 400000000
+
+[catalog]
+source = "endpoint"
+shape = "google"
+
+[auth]
+api_key_env = "GOOGLE_API_KEY"

@@ -1,0 +1,414 @@
+[
+  {
+    "name": "read",
+    "aliases": [
+      "read_file",
+      "read_text",
+      "view"
+    ],
+    "description": "Read one file (UTF-8 text, image, or text-layer PDF) or a virtual path from truncated tool output. Text returns 1-based numbered lines (capped at 2000 lines / 50 KiB per call; lines >2000 chars clipped), a `version` token for edit_text/write_file `expected_version`, and the next `offset` when more remains. Images (PNG/JPEG/GIF/WebP) return as an image. PDFs return extracted text (no OCR). Not for directories (use find_files), content search (use search_text), or URLs (use read_url).",
+    "parameters_schema": {
+      "additionalProperties": false,
+      "description": "Typed parameters for [`ReadTool`].",
+      "properties": {
+        "limit": {
+          "description": "Max lines to return (default and max 2000; output is also capped at 50 KiB)",
+          "type": "integer"
+        },
+        "offset": {
+          "description": "1-based first line to read (default 1); negative N reads the last N lines. Text and PDF only",
+          "type": "integer"
+        },
+        "pages": {
+          "description": "PDF-only 1-based inclusive page range (e.g. '3', '1-5', '12-', '-5'); offset/limit then page within extracted text. Rejected for non-PDF files",
+          "type": "string"
+        },
+        "path": {
+          "description": "File path: workspace-relative, absolute within workspace, or a virtual path from earlier output",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "risk_profile": "read_only",
+    "effect_class": "none",
+    "scopes": [
+      "read_only",
+      "workspace"
+    ],
+    "exposure": "direct",
+    "capability_tags": [
+      "fs.read"
+    ],
+    "presentation": {
+      "verb": "Read",
+      "summary_template": "Read {path}",
+      "primary_arg": "path",
+      "result_kind": "auto",
+      "arg_layout": "none",
+      "default_expanded": false
+    },
+    "scope_rule": {
+      "kind": "path_arg",
+      "key": "path",
+      "operation": "read",
+      "recursive": false,
+      "scope_gated": false
+    },
+    "path_bound": false,
+    "requires_user": false,
+    "requires_vision": false,
+    "spawns_subagent": false,
+    "affects_control_flow": false,
+    "supports_preview": false,
+    "supports_cancel": false,
+    "timeout_ms": 30000,
+    "speculative_safe": true,
+    "availability": "always",
+    "timeout_rule": {
+      "kind": "fixed"
+    }
+  },
+  {
+    "name": "write_file",
+    "aliases": [
+      "write",
+      "create_file"
+    ],
+    "description": "Create a new file or overwrite an entire file. Prefer edit_text for localized edits to existing files.",
+    "parameters_schema": {
+      "additionalProperties": false,
+      "description": "Typed parameters for [`WriteFileTool`].",
+      "properties": {
+        "content": {
+          "description": "Complete file content (no truncation placeholders)",
+          "type": "string"
+        },
+        "expected_version": {
+          "description": "Version returned by read; refuses a write if the file changed since",
+          "type": "string"
+        },
+        "path": {
+          "description": "File path to create or overwrite (relative to workspace root)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "type": "object"
+    },
+    "risk_profile": "idempotent_mutation",
+    "effect_class": "file_bytes",
+    "scopes": [
+      "workspace"
+    ],
+    "exposure": "direct",
+    "capability_tags": [
+      "fs.write"
+    ],
+    "presentation": {
+      "verb": "Write",
+      "summary_template": "Write {path}",
+      "primary_arg": "path",
+      "result_kind": "diff",
+      "arg_layout": "none",
+      "default_expanded": false
+    },
+    "scope_rule": {
+      "kind": "path_arg",
+      "key": "path",
+      "operation": "write",
+      "recursive": false,
+      "scope_gated": true
+    },
+    "path_bound": false,
+    "requires_user": false,
+    "requires_vision": false,
+    "spawns_subagent": false,
+    "affects_control_flow": false,
+    "supports_preview": true,
+    "supports_cancel": false,
+    "timeout_ms": 30000,
+    "speculative_safe": false,
+    "availability": "always",
+    "timeout_rule": {
+      "kind": "fixed"
+    }
+  },
+  {
+    "name": "edit_text",
+    "aliases": [
+      "edit",
+      "str_replace",
+      "replace_text"
+    ],
+    "description": "Replace an exact text block in an existing file. Use write_file to create new files or overwrite whole files.",
+    "parameters_schema": {
+      "additionalProperties": false,
+      "description": "Typed parameters for [`EditTextTool`].",
+      "properties": {
+        "expected_version": {
+          "description": "Version returned by read; refuses the edit if the file changed since",
+          "type": "string"
+        },
+        "new_string": {
+          "description": "Replacement text",
+          "type": "string"
+        },
+        "old_string": {
+          "description": "Exact text block to replace (include surrounding lines to match uniquely)",
+          "type": "string"
+        },
+        "path": {
+          "description": "Existing file path (relative to workspace root)",
+          "type": "string"
+        },
+        "replace_all": {
+          "description": "Replace all occurrences instead of requiring a unique match (default false)",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "old_string",
+        "new_string"
+      ],
+      "type": "object"
+    },
+    "risk_profile": "idempotent_mutation",
+    "effect_class": "file_bytes",
+    "scopes": [
+      "workspace"
+    ],
+    "exposure": "direct",
+    "capability_tags": [
+      "fs.edit"
+    ],
+    "presentation": {
+      "verb": "Edit",
+      "summary_template": "Edit {path}",
+      "primary_arg": "path",
+      "result_kind": "diff",
+      "arg_layout": "none",
+      "default_expanded": false
+    },
+    "scope_rule": {
+      "kind": "path_arg",
+      "key": "path",
+      "operation": "readwrite",
+      "recursive": false,
+      "scope_gated": true
+    },
+    "path_bound": false,
+    "requires_user": false,
+    "requires_vision": false,
+    "spawns_subagent": false,
+    "affects_control_flow": false,
+    "supports_preview": true,
+    "supports_cancel": false,
+    "timeout_ms": 30000,
+    "speculative_safe": false,
+    "availability": "always",
+    "timeout_rule": {
+      "kind": "fixed"
+    }
+  },
+  {
+    "name": "find_files",
+    "aliases": [
+      "find",
+      "glob"
+    ],
+    "description": "List directories or find files by glob pattern and depth, respecting ignore rules. Use max_depth=1 to list a directory (instead of shell ls).",
+    "parameters_schema": {
+      "additionalProperties": false,
+      "description": "Typed parameters for [`FindFilesTool`].",
+      "properties": {
+        "exclude": {
+          "description": "Exclude glob patterns (e.g. ['**/fixtures/**'])",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "include_ignored": {
+          "description": "Include gitignored and default-ignored directories such as target/ or build/ (default false)",
+          "type": "boolean"
+        },
+        "kind": {
+          "description": "Entry types: 'files' (default for recursive), 'dirs', or 'all' (default when max_depth=1 without pattern)",
+          "enum": [
+            "files",
+            "dirs",
+            "all"
+          ],
+          "type": "string"
+        },
+        "limit": {
+          "description": "Max results to return (default 200, max 1000)",
+          "type": "integer"
+        },
+        "max_depth": {
+          "description": "Max directory depth relative to path (1 = immediate children like ls, 2 = tree; omit for recursive)",
+          "type": "integer"
+        },
+        "path": {
+          "description": "Directory to search (default '.')",
+          "type": "string"
+        },
+        "pattern": {
+          "description": "Glob pattern (supports '*.rs', '**/*.{ts,tsx}', 'src/**'); omit to list entries",
+          "type": "string"
+        },
+        "patterns": {
+          "description": "Multiple glob patterns to match",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sort": {
+          "description": "Sort order: 'mtime' (newest first, default for recursive) or 'path' (default when max_depth is set)",
+          "enum": [
+            "mtime",
+            "path"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "risk_profile": "read_only",
+    "effect_class": "none",
+    "scopes": [
+      "read_only",
+      "workspace"
+    ],
+    "exposure": "direct",
+    "capability_tags": [
+      "fs.list"
+    ],
+    "presentation": {
+      "verb": "List",
+      "summary_template": "Find {pattern} in {path}",
+      "primary_arg": "path",
+      "result_kind": "listing",
+      "arg_layout": "none",
+      "default_expanded": false
+    },
+    "scope_rule": {
+      "kind": "path_arg",
+      "key": "path",
+      "operation": "search",
+      "recursive": true,
+      "scope_gated": false
+    },
+    "path_bound": true,
+    "requires_user": false,
+    "requires_vision": false,
+    "spawns_subagent": false,
+    "affects_control_flow": false,
+    "supports_preview": false,
+    "supports_cancel": false,
+    "timeout_ms": 30000,
+    "speculative_safe": true,
+    "availability": "always",
+    "timeout_rule": {
+      "kind": "fixed"
+    }
+  },
+  {
+    "name": "search_text",
+    "aliases": [
+      "grep",
+      "rg",
+      "ripgrep"
+    ],
+    "description": "Search file contents recursively for text or regex, returning path:line:content matches.",
+    "parameters_schema": {
+      "additionalProperties": false,
+      "description": "Typed parameters for [`SearchTextTool`].",
+      "properties": {
+        "case_insensitive": {
+          "description": "Case-insensitive search (default false)",
+          "type": "boolean"
+        },
+        "context": {
+          "description": "Context lines around each match (default 0, max 5)",
+          "type": "integer"
+        },
+        "include": {
+          "description": "File glob filters (e.g. ['*.rs'])",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "limit": {
+          "description": "Max matching lines (default 200)",
+          "type": "integer"
+        },
+        "path": {
+          "description": "Directory or file to search (default '.')",
+          "type": "string"
+        },
+        "query": {
+          "description": "Literal text or regex pattern",
+          "type": "string"
+        },
+        "regex": {
+          "description": "Interpret query as regex (default false)",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "risk_profile": "read_only",
+    "effect_class": "none",
+    "scopes": [
+      "read_only",
+      "workspace"
+    ],
+    "exposure": "direct",
+    "capability_tags": [
+      "fs.search"
+    ],
+    "presentation": {
+      "verb": "Search",
+      "summary_template": "Search \"{query}\" in {path}",
+      "primary_arg": "query",
+      "result_kind": "matches",
+      "arg_layout": "none",
+      "default_expanded": false
+    },
+    "scope_rule": {
+      "kind": "path_arg",
+      "key": "path",
+      "operation": "search",
+      "recursive": true,
+      "scope_gated": false
+    },
+    "path_bound": true,
+    "requires_user": false,
+    "requires_vision": false,
+    "spawns_subagent": false,
+    "affects_control_flow": false,
+    "supports_preview": false,
+    "supports_cancel": false,
+    "timeout_ms": 30000,
+    "speculative_safe": true,
+    "availability": "always",
+    "timeout_rule": {
+      "kind": "fixed"
+    }
+  }
+]

@@ -1,0 +1,32 @@
+schema_version = 1
+id = "qoder"
+name = "Qoder"
+version = "0.0.1"
+description = "Qoder COSY-signed SSE surface with full ProviderPipeline, catalog, and usage WASM hooks"
+
+root_url = "https://api3.qoder.sh"
+default_protocol = "openai-chat-completions"
+dialect = "standard"
+display_policy = "native"
+responses_state = "stateless"
+retry_profile = "conservative"
+
+models = ["qmodel_38max", "qfmodel"]
+
+[headers]
+Accept = "text/event-stream"
+Cache-Control = "no-cache"
+Cosy-ClientType = "5"
+Cosy-MachineType = "5"
+
+[catalog]
+source = "wasm"
+
+[wasm]
+module = "plugin.wasm"
+hooks = ["fetch_catalog", "reshape_body", "encode_body", "sign_request", "transform_event"]
+timeout_ms = 15000
+
+[permissions]
+allow_domains = ["*.qoder.sh"]
+raw_credential = true

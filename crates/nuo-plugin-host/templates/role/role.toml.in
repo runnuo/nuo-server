@@ -1,0 +1,24 @@
+schema_version = 4
+id = "@ID@"
+name = "@ID@"
+version = "0.1.0"
+description = "A custom role"
+prompt_file = "prompt.md"
+workspace = "bound"
+
+# Tool Plugins this role needs installed.
+[dependencies]
+tools = ["filesystem"]
+
+# The tools this role selects ("*", exact name, or "prefix*"). User-configured
+# MCP tools are mounted independently; block one with [permissions].deny.
+[capabilities]
+tools = ["read", "find_files", "search_text", "todo", "ask_user"]
+
+[permissions]
+confined = true
+deny = []
+
+[entry]
+tagline = "A custom role"
+accent = "neutral"

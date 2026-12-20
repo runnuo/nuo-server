@@ -1,0 +1,197 @@
+# Standalone `nuo-server` daemon workspace.
+#
+# Contracts and host primitives live in ../nuo-lib. Agent execution lives
+# in ../nuo-agent. Runtime composition and persistence belong to this workspace.
+[workspace]
+members = ["crates/*"]
+exclude = ["tests/fixtures/providers"]
+resolver = "2"
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+
+[workspace.dependencies]
+nuo-trust = { path = "crates/nuo-trust" }
+nuo-agent-tools = { path = "../nuo-agent/crates/nuo-agent-tools" }
+nuo-skills = { path = "../nuo-agent/crates/nuo-skills" }
+nuo-tool-execution = { path = "../nuo-agent/crates/nuo-tool-execution" }
+nuo-context = { path = "../nuo-agent/crates/nuo-context" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1"
+futures = "0.3"
+async-trait = "0.1"
+tokio = { version = "1", default-features = false }
+tokio-util = { version = "0.7", features = ["codec"] }
+bytes = "1"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
+libc = "0.2"
+glob = "0.3"
+ignore = "0.4"
+uuid = { version = "1", features = ["v4", "serde"] }
+jiff = { version = "1.0", features = ["serde"] }
+sha2 = "0.10"
+tracing = "0.1"
+inventory = "0.3"
+base64 = "0.22"
+hex = "0.4"
+hmac = "0.12"
+thiserror = "2.0"
+netune = { git = "https://github.com/ming2k/netune.git", tag = "v0.1.4" }
+http = "1.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+mockito = "1"
+tempfile = "3"
+wasmi = { version = "2", default-features = false, features = ["std", "validate", "auto-dispatch"] }
+wat = "1"
+
+# Shared libraries from `../nuo-lib`
+nuo-protocol = { version = "0.0.1", path = "../nuo-lib/crates/nuo-protocol" }
+nuo-tool-sdk = { version = "0.0.1", path = "../nuo-lib/crates/nuo-tool-sdk" }
+nuo-host = { version = "0.0.1", path = "../nuo-lib/crates/nuo-host" }
+
+# Agent execution domain
+nuo-authorization = { version = "0.0.1", path = "../nuo-agent/crates/nuo-authorization" }
+nuo-model-routing = { path = "crates/nuo-model-routing" }
+nuo-model-wire = { path = "../nuo-lib/crates/nuo-model-wire" }
+nuo-workspace = { path = "../nuo-agent/crates/nuo-workspace", features = ["local"] }
+nuo-agent = { version = "0.0.1", path = "../nuo-agent/crates/nuo-agent" }
+
+# Server-owned crates
+nuo-persistence = { version = "0.0.1", path = "crates/nuo-persistence" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+print_stdout = "allow"
+print_stderr = "allow"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+invalid_html_tags = "deny"
+
+[package]
+autotests = false
+name = "nuo-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Standalone headless daemon binary host for Nuo"
+
+[[bin]]
+name = "nuo-server"
+path = "src/main.rs"
+
+[dependencies]
+nuo-trust.workspace = true
+toml.workspace = true
+nuo-plugin-host = { path = "crates/nuo-plugin-host" }
+nuo-wire-server = { path = "crates/nuo-wire-server" }
+nuo-sessions = { path = "crates/nuo-sessions" }
+nuo-agent-tools.workspace = true
+nuo-skills.workspace = true
+nuo-tool-execution.workspace = true
+nuo-context.workspace = true
+
+tempfile.workspace = true
+nuo-protocol = { workspace = true, features = ["wire"] }
+nuo-persistence = { workspace = true }
+nuo-host = { workspace = true, features = ["image", "fs-watcher"] }
+nuo-model-routing.workspace = true
+nuo-model-wire.workspace = true
+inventory = { workspace = true }
+nuo-workspace.workspace = true
+nuo-agent = { workspace = true }
+nuo-authorization = { workspace = true }
+nuo-tool-sdk = { workspace = true }
+http = { workspace = true }
+
+hmac = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+netune = { workspace = true }
+walkdir = "2"
+ignore = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { package = "yaml_serde", version = "0.10" }
+libc = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
+tracing-appender = { workspace = true }
+tracing-subscriber = { workspace = true }
+jiff = { workspace = true }
+
+[features]
+collaboration = []
+
+[lints]
+workspace = true
+
+[profile.dev]
+debug = 1
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 1
+
+[profile.test]
+debug = 1
+split-debuginfo = "unpacked"
+
+[profile.test.package."*"]
+opt-level = 1
+debug = false
+
+[profile.test.package.libsqlite3-sys]
+opt-level = 1
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
+[[test]]
+name = "e2e"
+path = "tests/e2e/main.rs"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+nuo-host = { workspace = true, features = ["test-path-override"] }
+
+http = { workspace = true }
+# The titler's end-to-end regression drives a real provider against a local
+# HTTP stub (a mocked `Provider` cannot catch wire-shape bugs).
+mockito = { workspace = true }

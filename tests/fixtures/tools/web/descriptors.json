@@ -1,0 +1,116 @@
+[
+  {
+    "name": "read_url",
+    "aliases": [
+      "fetch",
+      "webfetch",
+      "open_url"
+    ],
+    "description": "Fetch a URL and return its content as Markdown.",
+    "parameters_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "raw": {
+          "description": "Return raw content without HTML-to-Markdown conversion (default false)",
+          "type": "boolean"
+        },
+        "url": {
+          "description": "HTTP/HTTPS URL to fetch",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "risk_profile": "read_only",
+    "effect_class": "none",
+    "scopes": [
+      "read_only"
+    ],
+    "exposure": "direct",
+    "capability_tags": [
+      "web.read"
+    ],
+    "presentation": {
+      "verb": "Fetch",
+      "summary_template": "Fetch {url}",
+      "primary_arg": "url",
+      "result_kind": "web_article",
+      "arg_layout": "none",
+      "default_expanded": false
+    },
+    "scope_rule": {
+      "kind": "none"
+    },
+    "path_bound": false,
+    "requires_user": false,
+    "requires_vision": false,
+    "spawns_subagent": false,
+    "affects_control_flow": false,
+    "supports_preview": false,
+    "supports_cancel": false,
+    "timeout_ms": 50000,
+    "speculative_safe": true,
+    "availability": "web_reader",
+    "timeout_rule": {
+      "kind": "web_request",
+      "grace_ms": 30000
+    }
+  },
+  {
+    "name": "search_web",
+    "aliases": [
+      "web_search"
+    ],
+    "description": "Search the web for current information or documentation (current year: 2026).",
+    "parameters_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "query": {
+          "description": "Search query",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "risk_profile": "read_only",
+    "effect_class": "none",
+    "scopes": [
+      "read_only"
+    ],
+    "exposure": "direct",
+    "capability_tags": [
+      "web.search"
+    ],
+    "presentation": {
+      "verb": "WebSearch",
+      "summary_template": "Search web: {query}",
+      "primary_arg": "query",
+      "result_kind": "web_search",
+      "arg_layout": "none",
+      "default_expanded": false
+    },
+    "scope_rule": {
+      "kind": "none"
+    },
+    "path_bound": false,
+    "requires_user": false,
+    "requires_vision": false,
+    "spawns_subagent": false,
+    "affects_control_flow": false,
+    "supports_preview": false,
+    "supports_cancel": false,
+    "timeout_ms": 50000,
+    "speculative_safe": true,
+    "availability": "web_search",
+    "timeout_rule": {
+      "kind": "web_request",
+      "grace_ms": 30000
+    }
+  }
+]

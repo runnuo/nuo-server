@@ -1,0 +1,161 @@
+schema_version = 1
+id = "anthropic"
+name = "Anthropic"
+version = "0.0.1"
+description = "Anthropic's Messages API with explicit cache breakpoints, one key"
+
+root_url = "https://api.anthropic.com/v1"
+default_protocol = "anthropic-messages"
+dialect = "standard"
+display_policy = "native"
+responses_state = "stateless"
+retry_profile = "standard"
+
+models = [
+    "claude-fable-5",
+    "claude-sonnet-5",
+    "claude-opus-4-8",
+    "claude-sonnet-4-6",
+    "claude-haiku-4-5-20251001",
+]
+
+[[baselines]]
+id = "claude-opus-4-8"
+max_output_tokens = 128000
+family = "claude"
+context_window = 1000000
+reasoning = "adaptive"
+tool_call = true
+vision = true
+effort_levels = ["low", "medium", "high", "xhigh", "max"]
+
+[[baselines]]
+id = "claude-sonnet-4-6"
+max_output_tokens = 128000
+family = "claude"
+context_window = 1000000
+reasoning = "adaptive"
+tool_call = true
+vision = true
+effort_levels = ["low", "medium", "high", "max"]
+
+[[baselines]]
+id = "claude-fable-5"
+max_output_tokens = 128000
+family = "claude"
+context_window = 1000000
+reasoning = "adaptive_always_on"
+tool_call = true
+vision = true
+effort_levels = ["low", "medium", "high", "xhigh", "max"]
+
+[[baselines]]
+id = "claude-sonnet-5"
+max_output_tokens = 128000
+family = "claude"
+context_window = 1000000
+reasoning = "adaptive_on_by_default"
+tool_call = true
+vision = true
+effort_levels = ["low", "medium", "high", "xhigh", "max"]
+
+[[baselines]]
+id = "claude-haiku-4-5-20251001"
+max_output_tokens = 64000
+family = "claude"
+context_window = 200000
+reasoning = "manual"
+tool_call = true
+vision = true
+
+[prompt_cache.default]
+modes = ["automatic", "explicit"]
+default_mode = "automatic"
+supported_retentions = ["five_minutes", "one_hour"]
+default_retention = "five_minutes"
+disable_supported = true
+routing_key_supported = false
+max_breakpoints = 4
+reports_reads = true
+reports_writes = true
+reports_misses = false
+
+# Published rate cards. A price is transcribed once, next to the ids it
+# belongs to; `matches` globs keep a relay spelling or a future sibling id
+# on the vendor's family card instead of resolving unpriced.
+[[pricing]]
+# Claude Haiku — $0.80 in / $4.00 out
+models = ["claude-haiku-4-5-20251001"]
+matches = ["*haiku*"]
+[pricing.card]
+currency = "USD"
+[[pricing.card.tiers]]
+input_standard_nano_per_m = 800000000
+cache_read_nano_per_m = 80000000
+cache_write_nano_per_m = 1000000000
+output_standard_nano_per_m = 4000000000
+
+[[pricing]]
+# Claude Sonnet/Opus — $3.00 in / $15.00 out
+models = ["claude-fable-5", "claude-sonnet-5", "claude-opus-4-8", "claude-sonnet-4-6"]
+matches = ["*sonnet*", "*opus*"]
+[pricing.card]
+currency = "USD"
+[[pricing.card.tiers]]
+input_standard_nano_per_m = 3000000000
+cache_read_nano_per_m = 300000000
+cache_write_nano_per_m = 3750000000
+output_standard_nano_per_m = 15000000000
+
+[catalog]
+source = "endpoint"
+shape = "anthropic"
+
+[auth]
+api_key_env = "ANTHROPIC_API_KEY"
+
+# Models this surface serves over the Anthropic wire at a relay, with the
+# synchronous output limit their families support. They carry no capability
+# row of their own: the Anthropic format can address them, and only the limit
+# is the surface's to state.
+[[baselines]]
+id = "minimax-m3"
+family = "minimax"
+reasoning = "manual"
+max_output_tokens = 131072
+
+[[baselines]]
+id = "minimax-m2.7"
+family = "minimax"
+reasoning = "manual"
+max_output_tokens = 131072
+
+[[baselines]]
+id = "minimax-m2.5"
+family = "minimax"
+reasoning = "manual"
+max_output_tokens = 65536
+
+[[baselines]]
+id = "qwen3.7-max"
+family = "qwen"
+reasoning = "manual"
+max_output_tokens = 65536
+
+[[baselines]]
+id = "qwen3.7-plus"
+family = "qwen"
+reasoning = "manual"
+max_output_tokens = 65536
+
+[[baselines]]
+id = "qwen3.6-plus"
+family = "qwen"
+reasoning = "manual"
+max_output_tokens = 65536
+
+[[baselines]]
+id = "qwen3.5-plus"
+family = "qwen"
+reasoning = "manual"
+max_output_tokens = 65536

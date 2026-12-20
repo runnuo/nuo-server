@@ -1,0 +1,39 @@
+schema_version = 1
+id = "codebuddy-cn"
+name = "Tencent CodeBuddy CN"
+version = "0.0.1"
+description = "Tencent AI CodeBuddy domestic channel (copilot.tencent.com/v2)"
+
+root_url = "https://copilot.tencent.com/v2"
+default_protocol = "openai-chat-completions"
+dialect = "standard"
+user_agent = "CLI/2.172.1 CodeBuddy/2.172.1"
+display_policy = "native"
+responses_state = "stateless"
+retry_profile = "relay"
+
+models = [
+    "hy4-preview",
+    "deepseek-v4-flash",
+    "deepseek-v4-pro",
+    "kimi-k3-1",
+    "glm-5.3-flash",
+    "minimax-m2.5",
+    "default",
+]
+
+[headers]
+X-Domain = "copilot.tencent.com"
+X-Product = "SaaS"
+X-IDE-Type = "CLI"
+X-IDE-Name = "CodeBuddy"
+X-IDE-Version = "2.172.1"
+
+# The gateway routes on the account realm, which is the host this request
+# is sent to. Declaring it makes the header incapable of disagreeing
+# with that host.
+[realm_headers]
+"X-Domain" = "{ingress_host}"
+
+[catalog]
+source = "none"

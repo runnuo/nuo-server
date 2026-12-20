@@ -1,0 +1,42 @@
+schema_version = 4
+id = "operator"
+name = "Systems Operator"
+version = "0.0.1"
+description = "System administration, infrastructure maintenance & remote operations"
+prompt_file = "prompt.md"
+workspace = "unbound"
+
+[dependencies]
+tools = ["filesystem", "shell", "web"]
+
+[capabilities]
+tools = [
+  "execute_command",
+  "read",
+  "edit_text",
+  "write_file",
+  "find_files",
+  "search_text",
+  "read_url",
+  "search_web",
+  "spawn_agent",
+  "todo",
+  "ask_user",
+  "use_skill",
+  "list_skills",
+  "tool_search",
+]
+
+[permissions]
+confined = false
+
+[memory]
+scope = "none"
+write = "off"
+
+[entry]
+tagline = "Infrastructure, sysadmin & remote operations"
+accent = "alert"
+
+[entry.tui]
+wordmark_file = "wordmark.txt"

@@ -1,0 +1,851 @@
+//! Process bootstrap for the runtime: tracing init, the session-start
+//! vocabulary the harness assembles from, and the slash-command table that
+//! distinguishes built-in commands from user-defined ones.
+//!
+//! The *command-line parser* no longer lives here: parsing is a
+//! frontend concern and moved to the `nuo` binary's `cli`, which also owns help
+//! text and shell completions. What remains is what the session runtime
+//! itself needs to start a session and interpret slash commands.
+use tracing_appender::non_blocking::WorkerGuard;
+
+use crate::daemon::log_rotate::RetainedRollingFile;
+use nuo_host::paths;
+
+/// The CLI default control-plane port: fixed so clients without a discovery
+/// record have a well-known endpoint; the server falls back to an ephemeral
+/// port when it is taken. Defined once in [`nuo_host::DEFAULT_SERVER_PORT`].
+pub const DEFAULT_SERVE_PORT: u16 = nuo_host::DEFAULT_SERVER_PORT;
+
+/// The port a server binds when no `--port` was given, honouring `NUO_PORT`.
+/// Defined once in [`nuo_host::env_default_port`].
+pub use nuo_host::env_default_port;
+
+/// How a hosted session begins (the session-runtime half of what
+/// used to be the CLI's `StartupMode`). Only the shapes the harness can
+/// assemble exist here; one-shot CLI modes (`run`, `server`, `config`, …)
+/// are frontend concerns and never reach a session assembly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadStart {
+    /// A brand-new session.
+    Fresh,
+    /// A fresh session with the first prompt already queued.
+    FreshWithPrompt(String),
+    /// Resume a specific stored session.
+    Resume(String),
+    /// Open with the sessions picker over an empty carrier session.
+    Picker,
+}
+
+/// Category of a slash command for grouping and visual badging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandCategory {
+    Session,
+    Model,
+    Config,
+    Tools,
+    Agent,
+    Automation,
+    Project,
+    System,
+}
+
+impl CommandCategory {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Session => "Session",
+            Self::Model => "Model",
+            Self::Config => "Config",
+            Self::Tools => "Tools",
+            Self::Agent => "Agent",
+            Self::Automation => "Automation",
+            Self::Project => "Project",
+            Self::System => "System",
+        }
+    }
+}
+
+/// Rich metadata and specification for a built-in slash command.
+///
+/// Contains:
+/// - `name`: The canonical slash-prefixed name (e.g. `"/schedule"`)
+/// - `summary`: THE single prose introduction (<= 30-60 chars); used verbatim
+///   in compact lists, the inspector panel, and `/help`
+/// - `usage`: Syntax signatures and parameters
+/// - `examples`: Concrete practical invocations with inline explanations
+/// - `intent_keywords`: Synonyms and intent cues used to guess what command the user wants
+/// - `category`: Logical grouping
+/// - `effect`: Whether this command is an act (recorded) or a reading
+///   (ephemeral) — the argument-less invocation's class
+/// - `subcommands`: First-token verbs with their own introductions **and their
+///   own effects**, because a verb mutates or reads independently of its parent
+///   (`/jobs kill` is an act inside a reading command; `/trust status` is a
+///   reading inside an act)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub usage: &'static [&'static str],
+    pub examples: &'static [(&'static str, &'static str)],
+    pub intent_keywords: &'static [&'static str],
+    pub category: CommandCategory,
+    pub effect: nuo_protocol::CommandEffect,
+    pub verb_effect: nuo_protocol::CommandEffect,
+    pub subcommands: &'static [(&'static str, &'static str, nuo_protocol::CommandEffect)],
+}
+
+/// Single source of truth for the built-in slash-command vocabulary.
+///
+/// Each entry generates a [`BuiltinCmd`] enum variant, a row in [`BuiltinCmd::ALL`]
+/// and [`BuiltinCmd::SPECS`] (consumed by input completion, `/help`, inspector,
+/// and the custom-command filter), and an arm of [`BuiltinCmd::from_slash`].
+///
+/// The dispatch `match` in `main.rs` is over `Option<BuiltinCmd>` and is kept
+/// non-exhaustive (no `Some(_)` catch-all). Adding a variant here without a
+/// matching handler arm is therefore a **compile error**, so completion,
+/// `/help`, and dispatch can never drift — a command appears in all three or
+/// the build breaks.
+macro_rules! define_builtin_commands {
+    ( $(
+        $variant:ident = $name:literal : {
+            summary: $summary:literal,
+            usage: [ $( $usage:literal ),* $(,)? ],
+            examples: [ $( ($ex_cmd:literal, $ex_desc:literal) ),* $(,)? ],
+            intent_keywords: [ $( $kw:literal ),* $(,)? ],
+            effect: { bare: $bare:ident, verb: $verb_effect:ident },
+            category: $cat:ident,
+            $( subcommands: [ $( ($sub_name:literal, $sub_summary:literal, $sub_effect:ident) ),* $(,)? ] ,)?
+        }
+    ),+ $(,)? ) => {
+        /// The set of built-in slash commands. Generated from a single
+        /// declarative list — see `define_builtin_commands`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum BuiltinCmd {
+            $( $variant ),+
+        }
+
+        impl BuiltinCmd {
+            /// Every built-in command as `(slash_name, summary)`, in
+            /// declaration order.
+            pub const ALL: &[(&'static str, &'static str)] = &[ $( ($name, $summary) ),+ ];
+
+            /// Every built-in command specification with usage signatures,
+            /// examples, intent keywords, declared effects, and subcommands.
+            pub const SPECS: &'static [CommandSpec] = &[
+                $(
+                    CommandSpec {
+                        name: $name,
+                        summary: $summary,
+                        usage: &[ $( $usage ),* ],
+                        examples: &[ $( ($ex_cmd, $ex_desc) ),* ],
+                        intent_keywords: &[ $( $kw ),* ],
+                        category: CommandCategory::$cat,
+                        effect: nuo_protocol::CommandEffect::$bare,
+                        verb_effect: nuo_protocol::CommandEffect::$verb_effect,
+                        subcommands: &subcommands![ $($($sub_name, $sub_summary, $sub_effect),*)? ],
+                    }
+                ),+
+            ];
+
+            /// Get the full specification for this command.
+            pub fn spec(self) -> &'static CommandSpec {
+                match self {
+                    $( BuiltinCmd::$variant => Self::find_spec($name).expect("builtin spec exists"), )+
+                }
+            }
+
+            /// Canonical slash command name (e.g. "/models").
+            pub fn slash_name(self) -> &'static str {
+                match self {
+                    $( BuiltinCmd::$variant => $name, )+
+                }
+            }
+
+            /// Find the command specification by its canonical slash name.
+            pub fn find_spec(name: &str) -> Option<&'static CommandSpec> {
+                Self::SPECS.iter().find(|s| s.name == name)
+            }
+
+            /// Parse a `/<name>` token into a variant, or `None` when it is
+            /// not a built-in (i.e. a custom command).
+            pub fn from_slash(input: &str) -> Option<Self> {
+                $( if input == $name { return Some(BuiltinCmd::$variant); } )+
+                Self::from_alias(input)
+            }
+        }
+    };
+}
+
+/// Resolve the effect of a typed invocation.
+///
+/// This is **the only place a command's class is decided at runtime**, and it is
+/// the analogue of `RoundEvent::class`: one function, adjacent to the vocabulary,
+/// exhaustive over what the vocabulary can express.
+///
+/// - `parts[0]` is the command word *with* its leading slash; `parts[1]`, when
+///   present, is the first argument token (the verb). Aliases resolve here,
+///   because `from_slash` is the vocabulary's single owner.
+/// - A name outside the built-in vocabulary — an application-registered handler,
+///   a project command prompt, the retired `/btw` steering — is
+///   [`nuo_protocol::CommandEffect::Mutation`]. Extension code may have mutated anything, and a
+///   missing record is unrecoverable while a spurious one is only noisy.
+///
+/// `/role` is why `effect: { bare, verb }` has no default: the bare invocation
+/// lists roles (a reading), while a role id switches identity and capability
+/// in place (an act; pass `--new` to start a fresh thread) — and user role ids
+/// are dynamic, so no verb table can enumerate them.
+pub fn effect_for(parts: &[&str]) -> nuo_protocol::CommandEffect {
+    match parts.first().and_then(|name| BuiltinCmd::from_slash(name)) {
+        Some(cmd) => cmd.effect_for(parts.get(1).copied()),
+        None => nuo_protocol::CommandEffect::Mutation,
+    }
+}
+
+impl BuiltinCmd {
+    /// This command's declared effect for the argument-less invocation.
+    pub fn effect(self) -> nuo_protocol::CommandEffect {
+        self.spec().effect
+    }
+
+    /// This command's effect given the first argument token, if any.
+    ///
+    /// A declared verb uses its own declaration; an undeclared argument falls
+    /// back to the command's own `effect`, which states what the handler's `_`
+    /// arm does (`/jobs whatever` lists jobs, so `/jobs`'s `verb` is `Reading`
+    /// even though `kill` mutates).
+    pub fn effect_for(self, sub: Option<&str>) -> nuo_protocol::CommandEffect {
+        let spec = self.spec();
+        match sub {
+            Some(sub) => spec
+                .subcommands
+                .iter()
+                .find(|(name, _, _)| *name == sub)
+                .map_or(spec.verb_effect, |(_, _, effect)| *effect),
+            None => spec.effect,
+        }
+    }
+}
+
+/// Helper behind `define_builtin_commands!`: an omitted `subcommands: […]`
+/// entry becomes an empty slice instead of a macro syntax error.
+macro_rules! subcommands {
+    () => { &[] as &[(&'static str, &'static str, nuo_protocol::CommandEffect)] };
+    ( $($name:literal, $summary:literal, $effect:ident),* $(,)? ) => {
+        &( [ $( ($name, $summary, nuo_protocol::CommandEffect::$effect) ),* ] )
+            as &[(&'static str, &'static str, nuo_protocol::CommandEffect)]
+    };
+}
+
+define_builtin_commands! {
+    Models = "/models" : {
+        summary: "Switch the active model (context preserved)",
+        usage: ["/models"],
+        examples: [("/models", "Open model selector modal")],
+        intent_keywords: ["model", "llm", "switch", "provider", "gpt", "claude", "gemini", "deepseek", "change-model"],
+        effect: { bare: Mutation, verb: Mutation },
+        category: Model,
+    },
+    Tools = "/tools" : {
+        summary: "Manage session tools (enable/disable)",
+        usage: ["/tools"],
+        examples: [("/tools", "Open tool management overlay")],
+        intent_keywords: ["tools", "tool", "function", "bash", "toggle", "disable", "enable", "mcp-tools"],
+        effect: { bare: Mutation, verb: Mutation },
+        category: Tools,
+    },
+    Compact = "/compact" : {
+        summary: "Compact older rounds into durable context memory",
+        usage: ["/compact"],
+        examples: [("/compact", "Trigger immediate thread compaction")],
+        intent_keywords: ["compact", "compress", "summarize", "prune", "truncate", "shrink", "clean-context", "context"],
+        effect: { bare: Mutation, verb: Mutation },
+        category: Session,
+    },
+    Language = "/language" : {
+        summary: "Declare the language the agent answers in",
+        usage: ["/language", "/language <tag>", "/language off"],
+        examples: [
+            ("/language zh-CN", "Answer in Simplified Chinese for the rest of the session"),
+            ("/language", "Show the declared language"),
+            ("/language off", "Stop declaring one; the model follows its own judgement"),
+        ],
+        intent_keywords: ["language", "locale", "lingua", "chinese", "english", "japanese", "中文", "回答语言", "语言"],
+        effect: { bare: Reading, verb: Mutation },
+        category: Session,
+    },
+    Permissions = "/permissions" : {
+        summary: "Show or clear always-allowed tool rules",
+        usage: ["/permissions", "/permissions clear"],
+        examples: [("/permissions", "Show active permission rules"), ("/permissions clear", "Clear process-local auto-allow rules")],
+        intent_keywords: ["permission", "allow", "rule", "policy", "security", "approve", "always-allow", "grant"],
+        effect: { bare: Reading, verb: Reading },
+        category: Config,
+        subcommands: [
+            ("clear", "Clear all always-allowed tool rules", Mutation),
+        ],
+    },
+    AutoApprove = "/auto-approve" : {
+        summary: "Toggle auto-approve mode (skip interactive permission prompts)",
+        usage: ["/auto-approve", "/auto-approve on", "/auto-approve off"],
+        examples: [("/auto-approve on", "Enable auto-approve mode"), ("/auto-approve off", "Return to interactive confirmation mode")],
+        intent_keywords: ["auto-approve", "unattended", "auto", "autopilot", "yolo", "delegate", "autonomous", "headless", "skip-confirm", "bypass"],
+        effect: { bare: Mutation, verb: Mutation },
+        category: Automation,
+        subcommands: [
+            ("on", "Auto-approve tool permissions without prompting (not persisted to allowlist)", Mutation),
+            ("off", "Return to interactive confirmation mode", Mutation),
+        ],
+    },
+    Confinement = "/confinement" : {
+        summary: "Toggle workspace filesystem confinement (confine file tools to workspace)",
+        usage: ["/confinement", "/confinement on", "/confinement off"],
+        examples: [
+            ("/confinement on", "Enable workspace confinement (restrict file tools to workspace)"),
+            ("/confinement off", "Disable workspace confinement (allow full host filesystem access)"),
+        ],
+        intent_keywords: ["confinement", "confined", "unconfine", "unconfined", "jail", "escape", "sandbox"],
+        effect: { bare: Mutation, verb: Mutation },
+        category: Automation,
+        subcommands: [
+            ("on", "Enable workspace confinement (confine file tools to workspace)", Mutation),
+            ("off", "Disable confinement (allow full host filesystem access)", Mutation),
+        ],
+    },
+    Provider = "/provider" : {
+        summary: "Manage installed Provider Plugins and WASM admission",
+        usage: [
+            "/provider",
+            "/provider list",
+            "/provider approve <id>",
+            "/provider revoke <id>",
+            "/provider reload",
+        ],
+        examples: [
+            ("/provider list", "List built-in official providers and installed Provider Plugins"),
+            ("/provider approve opencode-go", "Approve a Provider Plugin's current SHA-256 content digest"),
+        ],
+        intent_keywords: [
+            "provider", "providers", "plugin", "wasm", "approve", "revoke", "reload",
+        ],
+        effect: { bare: Reading, verb: Mutation },
+        category: Agent,
+        subcommands: [
+            ("list", "list built-in providers and installed Provider Plugins", Reading),
+            ("approve", "approve an installed Provider Plugin's content digest", Mutation),
+            ("revoke", "revoke admission for an installed Provider Plugin", Mutation),
+            ("reload", "re-scan $XDG_CONFIG_HOME/nuo/providers/ and sync plugin specs", Mutation),
+        ],
+    },
+    Role = "/role" : {
+        summary: "Switch agent role in place (identity and capability)",
+        usage: [
+            "/role",
+            "/role <id>",
+            "/role <id> --new",
+            "/role approve <id>",
+            "/role revoke <id>",
+        ],
+        examples: [
+            ("/role developer", "Switch to the built-in developer role in place"),
+            ("/role <plugin-id> --new", "Start a fresh thread with an installed role plugin"),
+        ],
+        intent_keywords: [
+            "role", "preset", "mode", "identity", "developer", "plugin",
+            "switch", "switch-role", "approve", "revoke",
+        ],
+        effect: { bare: Reading, verb: Mutation },
+        category: Agent,
+        subcommands: [
+            ("developer", "the default developer role (full native engineering capabilities)", Mutation),
+            ("approve", "approve an installed role plugin's content digest", Mutation),
+            ("revoke", "revoke admission for an installed role plugin", Mutation),
+        ],
+    },
+    Search = "/search" : {
+        summary: "Semantic search over session history",
+        usage: ["/search <query>"],
+        examples: [("/search auth token handling", "Find past discussions on authentication")],
+        intent_keywords: ["search", "find", "query", "grep", "history", "lookup", "recall", "past-messages"],
+        effect: { bare: Reading, verb: Reading },
+        category: Session,
+    },
+    Threads = "/threads" : {
+        summary: "Browse or resume past threads",
+        usage: ["/threads", "/threads <id>"],
+        examples: [("/threads", "Open interactive thread picker"), ("/threads 0195", "Resume thread matching prefix")],
+        intent_keywords: ["threads", "thread", "sessions", "session", "resume", "continue", "history", "list", "reopen", "browse", "switch-thread"],
+        // Bare `/threads` is a listing; `/threads <id>` resumes — a topology change, so the
+        // verb class is `SessionControl`, not `Mutation`.
+        effect: { bare: Reading, verb: SessionControl },
+        category: Session,
+    },
+    Title = "/title" : {
+        summary: "Name this thread, or regenerate its title from the conversation",
+        usage: ["/title", "/title <text>"],
+        examples: [
+            ("/title", "Regenerate the title from what the thread became"),
+            ("/title Auth retry loop", "Name the thread yourself"),
+        ],
+        intent_keywords: ["title", "rename", "name", "headline", "retitle", "summarize-thread", "标题", "改名"],
+        // Both forms write the stored title. A regenerate also spends a model
+        // call, but the durable claim is the same one: this thread's name.
+        effect: { bare: Mutation, verb: Mutation },
+        category: Session,
+    },
+    Fork = "/fork" : {
+        summary: "Fork the active branch into a new cursor (round/turn granular)",
+        usage: ["/fork", "/fork <round>", "/fork <round>.<turn>"],
+        examples: [
+            ("/fork", "Branch at head and switch the current view to it"),
+            ("/fork 2", "Branch from the conclusion of Round 2"),
+            ("/fork 2.1", "Branch after Turn 1 of Round 2"),
+        ],
+        intent_keywords: ["fork", "branch", "clone", "duplicate", "split", "copy-thread", "aside", "side", "btw"],
+        // Inserts a branch cursor and switches the view to it: the same topology shape as a
+        // fresh thread, but with this thread's history as the subject.
+        // — an act for audit, never a row in the branch it creates.
+        effect: { bare: SessionControl, verb: SessionControl },
+        category: Session,
+    },
+    Tree = "/tree" : {
+        summary: "Visual DAG thread tree and branch navigation",
+        usage: ["/tree"],
+        examples: [("/tree", "Open interactive DAG thread tree")],
+        intent_keywords: ["tree", "dag", "branch", "branches", "lineage", "timeline", "history-tree", "checkout"],
+        effect: { bare: Reading, verb: Reading },
+        category: Session,
+    },
+    Diff = "/diff" : {
+        summary: "View what this thread changed, grouped by reversibility",
+        usage: ["/diff"],
+        examples: [("/diff", "Show reversible, irreversible, and unknown changes")],
+        intent_keywords: ["diff", "changes", "modified", "patch", "git-diff", "review-changes"],
+        effect: { bare: Reading, verb: Reading },
+        category: Session,
+    },
+    Undo = "/undo" : {
+        summary: "Undo the last round's reversible file changes",
+        usage: ["/undo"],
+        examples: [("/undo", "Restore files to their pre-round content")],
+        intent_keywords: ["undo", "revert", "rollback", "back", "pop", "discard-turn"],
+        effect: { bare: Mutation, verb: Mutation },
+        category: Session,
+    },
+    Stats = "/stats" : {
+        summary: "View context token accounting and thread stats",
+        usage: ["/stats"],
+        examples: [("/stats", "Open thread stats overlay")],
+        intent_keywords: ["stats", "tokens", "context", "thread-stats", "tps", "streaming-rate"],
+        effect: { bare: Reading, verb: Reading },
+        category: Session,
+    },
+    Context = "/context" : {
+        summary: "Show the measured context plan: every block, its cost, and prefix drift",
+        usage: ["/context", "/context --json", "/context rebase"],
+        examples: [
+            ("/context", "Show the context plan table"),
+            ("/context --json", "Emit the plan as JSON"),
+            ("/context rebase", "Adopt the current workspace files as the thread's next frozen context epoch"),
+        ],
+        intent_keywords: ["context", "prompt", "blocks", "tokens", "drift", "cache", "prefix", "instructions", "baseline", "rebase"],
+        effect: { bare: Reading, verb: Reading },
+        category: Session,
+        subcommands: [
+            ("rebase", "Adopt the current workspace files as the thread's next frozen context epoch", Mutation),
+        ],
+    },
+    Trace = "/trace" : {
+        summary: "Inspect session execution trace and latency waterfall",
+        usage: ["/trace"],
+        examples: [("/trace", "Open session execution trace overlay")],
+        intent_keywords: ["trace", "waterfall", "latency", "ttft", "tps", "profiler", "execution"],
+        effect: { bare: Reading, verb: Reading },
+        category: Session,
+    },
+    Jobs = "/jobs" : {
+        summary: "Inspect and manage background processes and sub-subagents",
+        usage: ["/jobs", "/jobs kill <id>", "/jobs logs <id>"],
+        examples: [
+            ("/jobs", "List all active and recent background jobs"),
+            ("/jobs kill job_01a2b3c4", "Terminate a running background job"),
+            ("/jobs logs job_01a2b3c4", "Show tail logs for a background job"),
+        ],
+        intent_keywords: ["jobs", "job", "background", "process", "task", "tasks", "running", "kill", "ps", "async"],
+        effect: { bare: Reading, verb: Reading },
+        category: Automation,
+        subcommands: [
+            ("kill", "Terminate an active background job", Mutation),
+            ("logs", "Show recent stdout/stderr output of a background job", Reading),
+        ],
+    },
+    Export = "/export" : {
+        summary: "Export thread to clipboard as Markdown",
+        usage: ["/export"],
+        examples: [("/export", "Copy thread markdown to clipboard")],
+        intent_keywords: ["export", "copy", "share", "clipboard", "markdown", "dump", "save"],
+        effect: { bare: Reading, verb: Reading },
+        category: Session,
+    },
+    Retry = "/retry" : {
+        summary: "Retry last failed model request",
+        usage: ["/retry"],
+        examples: [("/retry", "Retry last request")],
+        intent_keywords: ["retry", "again", "resend", "redo", "re-run"],
+        effect: { bare: Mutation, verb: Mutation },
+        category: Session,
+    },
+}
+
+impl BuiltinCmd {
+    /// Backward-compatible aliases for renamed commands. Unlike the legacy
+    /// behaviour, aliases are **first-class completion candidates** (see
+    /// `CommandAlias` in `nuo-protocol`): typing `/yolo` offers an
+    /// `auto-approve` row that commits `/auto-approve` — the alias is only
+    /// resolved to its target at dispatch time. They remain absent from
+    /// [`BuiltinCmd::ALL`], which lists canonical names only.
+    fn from_alias(input: &str) -> Option<Self> {
+        Self::ALIASES
+            .iter()
+            .find(|(alias, _)| *alias == input)
+            .map(|(_, cmd)| *cmd)
+    }
+
+    /// Every backward-compatible alias, in one table.
+    ///
+    /// The discovery catalog reads this table so an alias cannot be visible in
+    /// one surface and missing in another. Aliases are never canonical rows.
+    pub const ALIASES: &'static [(&'static str, BuiltinCmd)] = &[
+        // `/resume`, `/session`, and `/sessions` used to alias `/threads`. They are absent
+        // because the client refuses them with the chord that opens the picker (
+        // `[INV-CMD-14]`): an alias the dispatcher still admits would make the refusal a
+        // TUI-only opinion, and every other client would keep answering the retired name.
+        // `/unattended`, `/auto`, `/delegate`, `/autopilot`, `/yolo` map to `/auto-approve`.
+        ("/unattended", BuiltinCmd::AutoApprove),
+        ("/auto", BuiltinCmd::AutoApprove),
+        ("/delegate", BuiltinCmd::AutoApprove),
+        ("/autopilot", BuiltinCmd::AutoApprove),
+        ("/yolo", BuiltinCmd::AutoApprove),
+        // `/unconfine`, `/unconfined`, `/jail`, `/escape` map to `/confinement`.
+        ("/unconfine", BuiltinCmd::Confinement),
+        ("/unconfined", BuiltinCmd::Confinement),
+        ("/jail", BuiltinCmd::Confinement),
+        ("/escape", BuiltinCmd::Confinement),
+        // `/setup` used to alias `init`. retired both spellings: scaffolding
+        // `.nuo/` writes files, so it is the shell verb `nuo init [dir]`, not a sentence
+        // about a thread — a spelling the dispatcher must not admit.
+    ];
+}
+
+/// Trigger-word → command suggestions ("did you mean …"), the
+/// **presentation-only** counterpart of `BuiltinCmd::from_alias`.
+///
+/// Each row is `(trigger, target_slash, reason)`:
+///
+/// - `trigger` — a bare word the user might type after `/` (no slash, no
+///   arguments). It is **never parsed as a command**: unlike a `from_alias`
+///   alias it does not dispatch, does not accept arguments, and is invisible
+///   to every consumer of [`BuiltinCmd::ALL`] — it only produces a completion
+///   popup row pointing at the real command.
+/// - `target_slash` — the canonical built-in (leading slash) the suggestion
+///   accepts to; it must resolve through [`BuiltinCmd::from_slash`].
+/// - `reason` — the one-line hint shown next to the target in the popup.
+///
+/// This is the place to catch retired commands, common synonyms, and foreign
+/// idioms and steer them onto the supported vocabulary without growing the
+/// executable surface. Adding a row here is all it takes: completion reads
+/// the table through [`suggest_for_trigger`].
+pub const TRIGGER_WORD_SUGGESTIONS: &[(&str, &str, &str)] = &[
+    // `/clear` and `/reset` used to steer here from a retired `/clear`. Both
+    // named a *session lifecycle* gesture (`start a fresh thread`), and that
+    // gesture left the slash vocabulary entirely: a spelling may only
+    // be suggested when it names a command the dispatcher admits, and no
+    // command starts a thread any more. The steer now lives in the client's
+    // retired route (`nuo::shell::action_routes`), which points at the chord.
+    (
+        "continue",
+        "/threads",
+        "/threads picks the thread up where it left off",
+    ),
+    // `/btw` (aside) was retired in favour of causal session forks
+    //. Steer the habit onto `/fork`, which now subsumes it.
+    (
+        "btw",
+        "/fork",
+        "Side inquiries are now first-class session forks: /fork branches at head",
+    ),
+    (
+        "aside",
+        "/fork",
+        "/fork opens the old aside as a real, switchable session branch",
+    ),
+    (
+        "side",
+        "/fork",
+        "/fork opens the old side view as a real, switchable session branch",
+    ),
+];
+
+/// Resolve a bare word typed after `/` into a "did you mean" suggestion from
+/// [`TRIGGER_WORD_SUGGESTIONS`]. Returns `(target_slash, reason)` for an exact
+/// match, `None` otherwise. Exact-match only: a partial trigger (`/cle`) is
+/// still prose-in-progress, and a non-trigger word is an unknown command.
+pub fn suggest_for_trigger(word: &str) -> Option<(&'static str, &'static str)> {
+    TRIGGER_WORD_SUGGESTIONS
+        .iter()
+        .find(|(trigger, _, _)| *trigger == word)
+        .map(|(_, target, reason)| (*target, *reason))
+}
+
+/// Nearest built-in name for a mistyped `/<word>` — the "Did you mean …?" half
+/// of the unknown-command error.
+///
+/// This is **diagnostics, not dispatch**: nothing here is ever executed or
+/// offered in the completion popup. It exists because a `/`-prefixed draft is a
+/// command by definition (the client no longer downgrades one into a prompt), so
+/// a typo must come back as an error that names the intended command rather
+/// than as a bare rejection the user has to decode.
+///
+/// Two passes, cheapest first:
+///
+/// 1. **Prefix** — the typed stem is a prefix of a built-in (`/perm` →
+///    `/permissions`). This is what a truncated-at-Enter typo looks like.
+/// 2. **Edit budget** — a single edit for short names, two for longer ones, so
+///    transpositions (`/modles`) and dropped/extra letters (`/permisions`)
+///    still resolve. Ties break on the shorter name.
+pub fn suggest_command(typed: &str) -> Option<&'static str> {
+    let typed = typed.strip_prefix('/').unwrap_or(typed);
+    // One letter matches half the vocabulary; require a real stem.
+    if typed.len() < 3 {
+        return None;
+    }
+    if let Some(name) = BuiltinCmd::ALL
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| name.trim_start_matches('/').starts_with(typed))
+        .min_by_key(|name| name.len())
+    {
+        return Some(name);
+    }
+    let budget = if typed.len() <= 5 { 1 } else { 2 };
+    BuiltinCmd::ALL
+        .iter()
+        .map(|(name, _)| (edit_distance(typed, name.trim_start_matches('/')), *name))
+        .filter(|(distance, _)| *distance <= budget)
+        .min_by_key(|(distance, name)| (*distance, name.len()))
+        .map(|(_, name)| name)
+}
+
+/// Levenshtein distance over `char`s. Small strings only (command names), so the
+/// plain two-row DP is the right size of tool.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut current = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let substitution = prev[j] + usize::from(ca != cb);
+            // `current[j]` is already `distance(a[..=i], b[..=j])`'s delete term.
+            current[j + 1] = substitution.min(prev[j + 1] + 1).min(current[j] + 1);
+        }
+        std::mem::swap(&mut prev, &mut current);
+    }
+    prev[b.len()]
+}
+
+/// Build the frontend-neutral command catalog published by the server during
+/// attach. Built-ins, compatibility aliases, trigger steering, and trusted
+/// project commands all originate here so TUI and Web never maintain their
+/// own command vocabulary.
+pub fn command_catalog(custom: &[(String, String)]) -> nuo_protocol::CommandCatalog {
+    let mut commands = BuiltinCmd::SPECS
+        .iter()
+        .map(|spec| nuo_protocol::CommandSpec {
+            name: spec.name.to_string(),
+            summary: spec.summary.to_string(),
+            usage: spec
+                .usage
+                .iter()
+                .map(|usage| (*usage).to_string())
+                .collect(),
+            examples: spec
+                .examples
+                .iter()
+                .map(|(command, description)| nuo_protocol::CommandExample {
+                    command: (*command).to_string(),
+                    description: (*description).to_string(),
+                })
+                .collect(),
+            intent_keywords: spec
+                .intent_keywords
+                .iter()
+                .map(|keyword| (*keyword).to_string())
+                .collect(),
+            category: Some(spec.category.label().to_string()),
+            effect: spec.effect,
+            verb_effect: spec.verb_effect,
+            subcommands: {
+                let mut subs: Vec<nuo_protocol::CommandSubcommandSpec> = spec
+                    .subcommands
+                    .iter()
+                    .map(
+                        |(name, summary, effect)| nuo_protocol::CommandSubcommandSpec {
+                            name: (*name).to_string(),
+                            summary: (*summary).to_string(),
+                            effect: *effect,
+                        },
+                    )
+                    .collect();
+                if spec.name == "/role" {
+                    // A user role plugin id is an act, exactly like a built-in role id:
+                    // it switches identity, capability, and permissions.
+                    let registry = nuo_plugin_host::roles::RolePluginRegistry::load();
+                    for (id, plugin) in registry.plugins {
+                        if !subs.iter().any(|s| s.name == id) {
+                            let desc = plugin
+                                .manifest
+                                .description
+                                .as_deref()
+                                .unwrap_or(plugin.manifest.name.as_str());
+                            subs.push(nuo_protocol::CommandSubcommandSpec {
+                                name: id,
+                                summary: desc.to_string(),
+                                effect: BuiltinCmd::Role.effect_for(Some("")),
+                            });
+                        }
+                    }
+                    for (verb, summary) in [
+                        (
+                            "approve",
+                            "Approve a role plugin's current digest for unconfined admission",
+                        ),
+                        ("revoke", "Revoke a role plugin's admission grant"),
+                    ] {
+                        if !subs.iter().any(|s| s.name == verb) {
+                            subs.push(nuo_protocol::CommandSubcommandSpec {
+                                name: verb.to_string(),
+                                summary: summary.to_string(),
+                                effect: BuiltinCmd::Role.effect_for(Some("")),
+                            });
+                        }
+                    }
+                }
+                subs
+            },
+        })
+        .collect::<Vec<_>>();
+    commands.extend(
+        custom
+            .iter()
+            .map(|(name, summary)| nuo_protocol::CommandSpec {
+                name: name.clone(),
+                summary: summary.clone(),
+                usage: vec![name.clone()],
+                examples: Vec::new(),
+                intent_keywords: Vec::new(),
+                category: Some("Project".to_string()),
+                // A project command prompt dispatches a model turn: an act, the
+                // same over-recording default `effect_for` applies to any name
+                // outside the built-in vocabulary.
+                effect: nuo_protocol::CommandEffect::Mutation,
+                verb_effect: nuo_protocol::CommandEffect::Mutation,
+                subcommands: Vec::new(),
+            }),
+    );
+
+    nuo_protocol::CommandCatalog {
+        commands,
+        aliases: [
+            ("/unattended", "/auto-approve"),
+            ("/auto", "/auto-approve"),
+            ("/delegate", "/auto-approve"),
+            ("/autopilot", "/auto-approve"),
+            ("/yolo", "/auto-approve"),
+            ("/unconfine", "/confinement"),
+            ("/unconfined", "/confinement"),
+            ("/jail", "/confinement"),
+            ("/escape", "/confinement"),
+        ]
+        .into_iter()
+        .map(|(name, target)| nuo_protocol::CommandAlias {
+            name: name.to_string(),
+            target: target.to_string(),
+        })
+        .collect(),
+        suggestions: TRIGGER_WORD_SUGGESTIONS
+            .iter()
+            .map(
+                |(trigger, target, reason)| nuo_protocol::CommandSuggestion {
+                    trigger: (*trigger).to_string(),
+                    target: (*target).to_string(),
+                    reason: (*reason).to_string(),
+                },
+            )
+            .collect(),
+    }
+}
+
+/// Initialise file-based tracing for the process.
+///
+/// A TUI cannot log to stdout (it would corrupt the display), so tracing
+/// always writes to a **file** under the XDG state directory:
+/// `$XDG_STATE_HOME/nuo/log/nuo.log` (daily-rotated, so each calendar
+/// day rolls into its own file).
+///
+/// # Verbosity
+///
+/// `NUO_LOG` controls the level. Recognised values:
+/// - `off` — disable tracing entirely (no file, no guard).
+/// - `error` / `warn` / `info` / `debug` / `trace` — global level.
+/// - _unrecognised / unset_ — defaults to `info`.
+///
+/// `RUST_LOG` still takes precedence per-target when set (e.g.
+/// `RUST_LOG=nuo=debug,server=trace`), because
+/// `EnvFilter::try_from_default_env` is consulted first. This keeps the
+/// familiar `RUST_LOG` ergonomics for fine-grained filtering while giving a
+/// sane always-on default out of the box.
+///
+/// The returned guard flushes the non-blocking writer on drop and must live
+/// for the whole process (main binds it to a local).
+pub fn init_tracing() -> Option<WorkerGuard> {
+    // Level via NUO_LOG; "off" disables tracing entirely.
+    let level = std::env::var("NUO_LOG").unwrap_or_else(|_| String::from("info"));
+    if level.eq_ignore_ascii_case("off") {
+        return None;
+    }
+
+    // Resolve the XDG state log directory and create it lazily.
+    let dir = paths::get().log_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        // Last-resort: never block startup over logging. Drop to stderr-free
+        // no-op by returning None; diagnostics are impossible from a TUI anyway.
+        eprintln!("nuo: could not create log dir {}: {e}", dir.display());
+        return None;
+    }
+
+    let (writer, guard) = tracing_appender::non_blocking(RetainedRollingFile::new(
+        dir.clone(),
+        "nuo.log",
+        crate::daemon::log_rotate::retention_from_env(),
+    ));
+
+    // Per-target RUST_LOG wins; otherwise apply the NUO_LOG level to the
+    // nuo crates and keep everything else quiet.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        let l = level.to_ascii_lowercase();
+        let lvl = matches!(l.as_str(), "error" | "warn" | "info" | "debug" | "trace")
+            .then_some(l.as_str())
+            .unwrap_or("info");
+        tracing_subscriber::EnvFilter::new(format!("nuo={lvl},protocol={lvl},server={lvl}"))
+    });
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(writer)
+        .with_ansi(false)
+        .init();
+    tracing::info!(log_dir = %dir.display(), level = %level, "nuo tracing initialised");
+    Some(guard)
+}
+
+#[cfg(test)]
+mod tests;

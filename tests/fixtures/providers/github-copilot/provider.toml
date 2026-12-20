@@ -1,0 +1,37 @@
+schema_version = 1
+id = "github-copilot"
+name = "GitHub Copilot"
+version = "0.0.1"
+description = "GitHub Copilot subscription models with Device OAuth and catalog hook"
+
+root_url = "https://api.githubcopilot.com"
+default_protocol = "openai-chat-completions"
+dialect = "standard"
+display_policy = "native"
+responses_state = "stateless"
+retry_profile = "conservative"
+
+models = ["gpt-4o-mini"]
+
+[headers]
+Copilot-Integration-Id = "vscode-chat"
+Editor-Version = "vscode/1.99.0"
+Editor-Plugin-Version = "copilot-chat/0.26.0"
+
+[catalog]
+source = "wasm"
+
+[auth.oauth]
+flow = "device"
+client_id = "Iv1.b507a08c87ecfe98"
+device_url = "https://github.com/login/device/code"
+token_url = "https://github.com/login/oauth/access_token"
+scopes = ["read:user"]
+
+[wasm]
+module = "plugin.wasm"
+hooks = ["fetch_catalog"]
+timeout_ms = 15000
+
+[permissions]
+allow_domains = ["api.githubcopilot.com", "api.github.com"]

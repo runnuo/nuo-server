@@ -1,0 +1,2350 @@
+# OpenAPI 3.1 reference for the Google Antigravity (Cloud Code) v1internal surface,
+# reverse engineered from Google Antigravity CLI (`agy`) 1.5.12
+# (/home/ming/.local/bin/agy, stripped Go ELF, 269,443,784 bytes,
+# sha256 94104f028e6962fa2f71d393a7ae27d835ceba1c4898422a103e22c6a5fd6828)
+# and live-verified against a real consumer (Google One) account.
+#
+# 2026-11-19 (later, same day) DECRYPTED-MITM revision — supersedes the
+# transport-split claims below and every "stream lane rides h2" statement in
+# this file. A transparent MITM relay (CONNECT proxy + locally trusted CA +
+# live upstream forwarding) captured the full decrypted business flow of the
+# shipped 1.5.12: `agy models` and a complete `--print` inference turn.
+# Ground truth recorded:
+#   - EVERY Cloud Code call to daily-cloudcode-pa.googleapis.com — unary
+#     /v1internal:* JSON calls AND the model-streaming
+#     `v1internal:streamGenerateContent?alt=sse` — is HTTP/1.1 with the
+#     branded UA `antigravity/cli/1.5.12 (…)`. The streaming call carries
+#     `Transfer-Encoding: chunked` (already documented below) and the same
+#     four headers as the unary lane. The 1.5.9-era per-path split is gone
+#     in 1.5.12's observed behaviour: `stripHTTP2NextProto` present in the
+#     pclntab was a bundle fact, but the decrypted wire shows it applies to
+#     the streaming lane too.
+#   - h2 (with Go's stock UA `Go-http-client/2.0`) is negotiated ONLY by
+#     the Clearcut telemetry lane (play.googleapis.com /log, POST
+#     application/octet-stream) and the auto-updater
+#     (antigravity-cli-auto-updater-…run.app /manifests/linux_amd64.json).
+#     Their h2 framing matches `x-network-fingerprint.http2` exactly
+#     (re-verified: SETTINGS [(2,0),(4,4194304),(5,1048576),(6,10485760)],
+#     connection WINDOW_UPDATE 1073741824, no PRIORITY frames,
+#     pseudo-headers :authority,:method,:path,:scheme).
+#   - requestId/requestType ARE present on main agent turns (contradicting
+#     the earlier sampled-live note): `agent/{uuid-v4}/{epoch-ms}/{uuid-v4}/
+#     {counter}` and `requestType: "agent"`.
+#   - Unary HTTP/1.1 header order is deterministic (Go's Header.writeSubset
+#     sorts caller keys): Host, User-Agent, Content-Length (or
+#     Transfer-Encoding), then caller headers sorted, then the
+#     transport-stamped `Accept-Encoding: gzip` last. Host carries NO
+#     default port.
+#   - `signatureAlgorithmsCert` (below, tls section) ends with the SHA-1 tail
+#     `0x0201, 0x0203` — confirmed again on every lane.
+#   - New verbs observed live on the unary lane: `/v1internal:listExperiments`
+#     (POST `{}`), `/v1internal:fetchAdminControls`, `/v1internal:fetchUserInfo`,
+#     `/v1internal:recordTrajectoryAnalytics` (POST, large JSON), plus
+#     `aicode.googleapis.com/v1alpha:fetchConfig` (GET, already documented).
+#
+# 2026-12-01 revision (agy 1.5.20 -> 1.5.21, bundle re-extraction only — no
+# live MITM capture of this lineage): identity stamp refresh, no wire change.
+#   - identity: `agy --version` prints "1.5.21"; the UA `cl=` counter is now
+#     1033148117 (google3 build id, file:/google_src/files/1033148117; the
+#     image also carries the P4 line "changelist 1033148117 with baseline
+#     1033148117 in a mint client based on //depot/google3"). Binary is ELF
+#     283,603,680 bytes (sha256 e8f95b916fc56ee3f79a00c246532cd3
+#     8657735b1b7ae71a84a9933fbbc09813); the toolchain string is unchanged
+#     (go1.28-20261102-RC01 cl/1012564305 +298f53e483, X-flags
+#     "fieldtrack,boringcrypto,nogolistexportnewformat").
+#   - UA assembly (`codeassistclient.userAgent`): token set byte-identical to
+#     1.5.20/1.5.12 — brand token, mandatory detail list, optional tokens
+#     (`datacollection_opt_in=false`, `host_path=%s`, `proxy_client=%s`,
+#     `purpose=%s`), the `hub` three-segment variant, and the
+#     `--override_user_agent_name=` override all carry over. No new pclntab
+#     re-verification was run for 1.5.21; the 1.5.20 verified append order
+#     stands, and the default consumer path sets none of the optional
+#     tokens — the emulated header is unchanged.
+#   - oauth: all three client pairs are unchanged in 1.5.21 (client ids
+#     re-extracted byte-identical).
+#   - endpoints: the `/v1internal:*` verb table is unchanged on the core
+#     inference/quota surface (loadCodeAssist, fetchAvailableModels,
+#     streamGenerateContent + alt=sse, retrieveUserQuotaSummary, onboardUser…).
+#   - transport: NOT re-verified on the wire for 1.5.21 — the 2026-11-19
+#     1.5.12 live capture remains the authoritative transport observation.
+#
+# 2026-12-01 revision (agy 1.5.12 -> 1.5.20, bundle re-extraction only — no
+# live MITM capture of this lineage): identity stamp refresh. What changed and
+# what did not:
+#   - identity: `agy --version` prints "1.5.20"; the UA `cl=` counter is now
+#     1031873201 (the google3 build id, file:/google_src/files/1031873201;
+#     the image also carries the P4 line "changelist 1031873201 with baseline
+#     1031873201 in a mint client based on //depot/google3"). Binary is ELF
+#     281,662,176 bytes; toolchain string is unchanged
+#     (go1.28-20261102-RC01 cl/1012564305 +298f53e483, X-flags now
+#     "fieldtrack,boringcrypto,nogolistexportnewformat" — the recorded 1.5.12
+#     "simd" flag is absent from the 1.5.20 string).
+#   - UA assembly (`codeassistclient.userAgent`, pclntab-located and
+#     disassembled): shape-identical to 1.5.12 — brand token ("antigravity",
+#     overrideable via SetUserAgentNameOverride / --override_user_agent_name=),
+#     detail list `aidev_client; os_type=%s; arch=%s; cl=%d; auth_method=%s`
+#     joined with "; ", wrapped by "%s/%s (%s)". New in 1.5.20: optional
+#     tokens appended to the detail list after the mandatory five, each only
+#     when its condition holds and in this verified order —
+#     `datacollection_opt_in=false`, `host_path=%s`, `proxy_client=%s`,
+#     `purpose=%s` — plus a "%s/%s/%s" three-segment variant selected when
+#     the flavor string is "hub" and a version=="unknown" passthrough that
+#     skips the flavor segment. The default consumer path sets none of
+#     these, so the emulated header is unchanged.
+#   - oauth: all three client pairs and secrets are byte-identical in 1.5.20;
+#     scopes, authorize/token/device endpoints, and
+#     https://antigravity.google/oauth-callback are unchanged.
+#   - endpoints: daily-cloudcode-pa.googleapis.com and the /v1internal:* verb
+#     table (incl. streamGenerateContent + alt=sse, fetchAvailableModels,
+#     loadCodeAssist, onboardUser, retrieveUserQuotaSummary) are unchanged;
+#     additions only (battleMode*, mesh/signaling, plugins/marketplace lanes).
+#   - transport: NOT re-verified on the wire for 1.5.20 — the 2026-11-19
+#     1.5.12 live capture remains the authoritative transport observation.
+#
+# 2026-11-19 revision (agy 1.5.3 -> 1.5.12, bundle re-extraction): no request/
+# response schema on the documented core surface changed; what changed is the
+# transport identity and the build stamp. What this revision records:
+#   - identity: UA cl counter is now 1024904911 (the google3 build id of the
+#     1.5.12 bundle; the UA is assembled at runtime from "%s/%s (%s)" +
+#     "os_type=%s; arch=%s; cl=%d; auth_method=%s", so the counter exists in
+#     the image only as the build id, file:/google_src/files/1024904911).
+#     Toolchain is go1.28-20261102-RC01 (was RC00). `agy --version` prints
+#     "1.5.12".
+#   - transport split (measured live on the 1.5.9 lineage, netune ADR-0047;
+#     `codeassistclient.stripHTTP2NextProto` + `isHTTP2NextProto` confirmed
+#     present in the 1.5.12 pclntab): the single-h2 capture of 1.5.3 is
+#     superseded. The unary Cloud Code lane (/v1internal: JSON calls, incl.
+#     loadCodeAssist/fetchAvailableModels/quota) offers ALPN `http/1.1` only
+#     and brands `antigravity/cli/{version}`; the model-streaming lane keeps
+#     `h2, http/1.1` with Go's stock UA `Go-http-client/2.0` and go-nethttp
+#     framing. The header User-Agent is therefore per-path.
+#   - oauth: all three client pairs and secrets are byte-identical in 1.5.12;
+#     the candidate business/BAIC numeric prefix is 12 digits
+#     (1098991175725-…): an earlier transcription dropped the leading `1`.
+#     Scopes and endpoints are unchanged.
+#   - rpc table: every verb documented below is still present in the 1.5.12
+#     RPC table; the bundle adds lanes this file never documented (battle
+#     mode, mesh/signaling, registerInteraction, proxyCommand, upload
+#     performance profile, …). Additions only, no removals observed.
+#
+# 2026-11-07 revision (agy 1.5.2 -> 1.5.3): live capture of a full inference
+# turn under an intercepting HTTPS proxy (mitmproxy) plus TLS ClientHello and
+# HTTP/2 frame capture on the raw socket. What this revision adds:
+#   - identity: UA cl counter is now 1016078699 (was 999748552); release stamp
+#     1.5.3-6604829099950080; toolchain go1.28-20261102-RC00 cl/1012564305
+#     +298f53e483 X:fieldtrack,boringcrypto,simd,nogolistexportnewformat.
+#   - transport: every Cloud Code call was HTTP/2 (`h2` ALPN) on that build;
+#     the wire fingerprint (TLS ClientHello + h2 SETTINGS/WINDOW_UPDATE +
+#     pseudo-header order) is recorded under `x-network-fingerprint`; the
+#     matching implementation is netune's split presets (see the 2026-11-19
+#     note above: unary/stream have since diverged).
+#   - a third OAuth client pair exists in 1.5.x (business/BAIC lane); its role is
+#     inferential (`SetBusinessOAuthClientIDOverride`) and is marked as such.
+#   - risk control: this account was served `403 TOS_VIOLATION` at the inference
+#     verb while every account/catalog verb stayed 200. The exact rejection shape
+#     and the out-of-band telemetry channel are recorded under `x-risk-control`.
+#
+# 2026-10-23 revision: re-verified against the installed `agy` 1.3.6→1.4.0
+# lineage and a paid-pro consumer account (tier G1_PRO): the inference
+# `model` field routes by *registered PredictionService entities* —
+# `gemini-4-argon` (bare) is NOT a registered entity (404
+# `Requested entity was not found`); only its per-level variants
+# `gemini-4-argon-{low,medium,high}` resolve (200). The catalog exposes
+# per-level `tieredModelIds` entries for gemini-3.8/3.5 (canonical
+# `-tiered` entity takes `thinkingLevel` in-band) but exposes argon
+# solely as per-level ids + `defaultAgentModelId`, so argon's wire effort
+# surface is the entity suffix itself.
+#
+# Consumers: the implementer maintaining the `antigravity` channel in
+# Nuo (providers/google-antigravity package). This file never encodes code
+# decisions — it states the contract exactly as the endpoint enforces it.
+#
+# Method note: `agy` was run under an intercepting HTTPS proxy with a locally
+# trusted CA, capturing every Cloud Code request/response of a real inference
+# turn; identity fields were then rewritten per-request (differential probing)
+# to establish which header values the backend discriminates on. Provenance for
+# each fact is stamped `x-provenance: live` (observed on the wire) or
+# `x-provenance: bundle` (extracted from the binary image).
+#
+# Vendor extensions used (x-…):
+#   x-provenance          live | bundle (how the fact was established)
+#   x-admission-band      backend-admitted client identity values (live differential probe)
+openapi: 3.1.0
+info:
+  title: Google Antigravity (Cloud Code) Internal API
+  version: 1.5.12
+  summary: >-
+    The Cloud Code companion surface behind the `agy` CLI: an OAuth2 (Google
+    Cloud Platform scope set) authenticated envelope that wraps Google-native
+    `GenerateContent` semantics inside a `v1internal` request shell keyed by a
+    zero-config companion project (`aicode-consumers`).
+  description: |
+    Base URLs (bundle + live):
+
+    | Environment | Base URL | Note |
+    | --- | --- | --- |
+    | Production (daily) | `https://daily-cloudcode-pa.googleapis.com` | what the shipped CLI uses |
+    | Production (stable) | `https://cloudcode-pa.googleapis.com` | same backend family; appears in the bundle and in `CLOUD_CODE_URL` docs |
+    | Preprod | `https://preprod-daily-cloudcode-pa.sandbox.googleapis.com` | bundle-only staging host |
+
+    The Cloud Code URL is overridable at runtime: `CLOUD_CODE_URL` env var
+    (`Overriding CloudCodeServerURL via CLOUD_CODE_URL environment variable`),
+    and the client may also rewrite it dynamically (`Dynamically updating
+    CloudCodeServerURL`). A user-supplied project switches the surface to
+    Vertex-AI semantics on `aiplatform.googleapis.com` (`rawPredict`,
+    `{$api_version}/models/{model}:generateContent`), outside the envelope
+    documented here.
+
+    Envelope semantics (the defining fact of this surface): every endpoint is a
+    `POST` to `/{host}/v1internal:{verb}` with a JSON body. The two inference
+    verbs wrap a standard Google `GenerateContentRequest` under a `"request"`
+    key and add companion-project routing fields at the top level. Responses
+    wrap the Google-native body under a `"response"` key and carry a
+    `"traceId"`. SSE streams (`?alt=sse`) emit `data:` frames of exactly that
+    wrapped shape — `data: {"response": {…GenerateContentResponse…},
+    "traceId": "…", "metadata": {}}`.
+
+    Companion project: consumer (personal Google One) accounts do not provision
+    a GCP project; `loadCodeAssist` returns the fixed companion project
+    `aicode-consumers`, which the CLI stamps into every subsequent call's
+    `"project"` field. Requests without a project are still served but are the
+    documented trigger for HTTP 429 `RESOURCE_EXHAUSTED` under load.
+
+    Auth (wire truth, binary + live 2026-11-07): OAuth2 Authorization Code +
+    PKCE (S256). Authorize endpoint `https://accounts.google.com/o/oauth2/auth`
+    (exact string in the binary; the `/v2/` variant appears nowhere). The CLI's
+    login surface is **web-hosted, not loopback**: the flow completes at
+    `https://antigravity.google/oauth-callback` (the CLI prints a sign-in link
+    for the user — "Share this sign-in link with the user" — and polls for the
+    result; success page `https://antigravity.google/auth-success?app=…`). The
+    1.5.3 bundle adds a loopback bridge on the fixed port `127.0.0.1:4713`
+    (path `/auth/callback`, also the CLI's local RPC/agent bridge), but the
+    login redirect URI remains the web host. Token exchange at
+    `https://oauth2.googleapis.com/token`; the standard
+    `urn:ietf:params:oauth:grant-type:device_code` grant is also present in the
+    auth stack, and `code_challenge` / `code_challenge_method` confirm PKCE is
+    in the CLI's own authorize parameters. Scopes extracted from the binary:
+    `cloud-platform`, `userinfo.email`, `userinfo.profile`, `cclog`,
+    `experimentsandconfigs`, `aicode` (plus `offline_access` — present as a
+    string in 1.5.3 — and drive.* scopes used by auxiliary lanes). `openid` /
+    `access_type=offline` / `prompt=consent` / `include_granted_scopes` still
+    appear **nowhere** in the CLI's OAuth parameter strings — first-party
+    integrations that send them are client-side extensions, not wire truth.
+    Three client identities exist in the 1.5.3 bundle: the Cloud Code IDE pair,
+    the standalone CLI pair, and a business/BAIC pair discovered by the
+    `SetBusinessOAuthClientIDOverride` symbol (see `x-cli-constants`).
+
+    Client identity (the admission gate): the backend routes inference only for
+    requests whose `User-Agent` carries the `antigravity/cli/` brand on the
+    **unary** lane. The full observed form is
+    `antigravity/cli/{version} (aidev_client; os_type={os}; arch={arch}; cl={build}; auth_method={method})`
+    — bundle-extracted 1.5.20:
+    `antigravity/cli/1.5.20 (aidev_client; os_type=linux; arch=amd64; cl=1031873201; auth_method=consumer)`.
+    1.5.21 static re-extraction (2026-12-01): the UA token set in
+    `codeassistclient.userAgent` is byte-identical to 1.5.20/1.5.12 — brand token
+    (overrideable via `SetUserAgentNameOverride` / `--override_user_agent_name=`),
+    then the `"; "`-joined detail list, wrapped by `"%s/%s (%s)"`. The detail
+    list appends in one verified order: the mandatory
+    `aidev_client; os_type=…; arch=…; cl=…; auth_method=…` first, then the
+    optional tokens after it, each only when its condition holds and in this
+    order — `datacollection_opt_in=false`, `host_path=%s`, `proxy_client=%s`,
+    `purpose=%s` — plus a `"%s/%s/%s"` three-segment variant selected when
+    the flavor string is `hub` and a version=="unknown" passthrough that
+    skips the flavor segment; the emulated header is unchanged.
+    Since the decrypted 1.5.12 wire (2026-11-19) the CLI's Cloud Code
+    transport identity is one lane, not a per-path split: unary
+    `/v1internal:*` JSON calls AND the model-streaming call speak HTTP/1.1
+    (`http/1.1`-only ALPN) with the branded UA. The 1.5.9-era claim that
+    the streaming lane rode HTTP/2 (`h2, http/1.1`) with Go's stock UA
+    `Go-http-client/2.0` (netune ADR-0047) is superseded: the stock UA and
+    the h2 framing appear only on the telemetry lane
+    (`play.googleapis.com /log`, the auto-updater). The TLS ClientHello is
+    part of the observable identity on every lane (see
+    `x-network-fingerprint`). Differential
+    probing (live, on the unary lane) established:
+    - `cl=` is **not** discriminated (`cl=0` and the real build number are both admitted).
+    - `auth_method=consumer` matches subscription accounts; `business` exists in
+      the bundle for enterprise surfaces.
+    - The `cli` brand segment is load-bearing: the legacy `antigravity/{version}`
+      form (no brand) was rejected with `404 NOT_FOUND` before inference routing
+      in earlier backend generations. As of this capture both branded and
+      unbranded forms reach inference, but the brand remains the safe invariant.
+    - `x-goog-api-client` (`gl-go/1.23.2 gdcl/0.1`) is **not** sent by the
+      real CLI at all and is ignored by the backend. Nuo no longer stamps it —
+      marker parity with a header the real client never sends is
+      distinguishability debt, not fidelity.
+  x-provenance: live + bundle
+  x-cli-constants:
+    cliVersion: 1.5.21
+    # The `cl=` counter stamped into the User-Agent. Bundle-extracted
+    # 2026-12-01 from the 1.5.21 google3 build id (`--version` prints only
+    # "1.5.21"; the UA is runtime-assembled, so this counter exists in the
+    # image as the build id alone: file:/google_src/files/1033148117, plus
+    # the P4 line "changelist 1033148117 with baseline 1033148117 in a mint
+    # client based on //depot/google3").
+    cliBuildNumber: "1033148117"
+    # Release stamps of the 1.5.3 form (1.5.3-6604829099950080) appear nowhere
+    # in the 1.5.21 bundle; the version surfaces only via `agy --version`.
+    releaseStamp: none-in-bundle (observed via `agy --version` -> 1.5.21)
+    toolchain: go1.28-20261102-RC01 cl/1012564305 +298f53e483 X:fieldtrack,boringcrypto,nogolistexportnewformat
+    binarySizeBytes: 283603680
+    clientKind: aidev_client
+    authMethodConsumer: consumer
+    oauth:
+      authorizeUrl: https://accounts.google.com/o/oauth2/auth
+      tokenUrl: https://oauth2.googleapis.com/token
+      deviceAuthorizationUrl: https://oauth2.googleapis.com/device/code
+      redirectUris:
+        - https://antigravity.google/oauth-callback
+      redirectNote: >-
+        Web-hosted completion (antigravity.google), not a loopback redirect:
+        the CLI prints the sign-in link and polls for the result. 1.5.3 also
+        compiles a fixed loopback bridge at 127.0.0.1:4713 (path
+        /auth/callback) for its local RPC/agent surface, but the login redirect
+        URI remains https://antigravity.google/oauth-callback. The constant
+        51121 still appears nowhere (it was a nuo invention).
+      clientMetadataUrl: https://antigravity.google/oauth/client-metadata.json
+      # OAuth credentials are recorded as redacted placeholders, never literals:
+      # the live pair is embedded in the public CLI binary and mirrored by
+      # `the Google Antigravity Provider Plugin`. A repository
+      # does not need a second copy of a live credential, and copying one here
+      # trips secret-scanning push protection. What this file owns is provenance
+      # and shape, not the secret.
+      cloudCodeClientId: "<redacted: Google OAuth client id>"
+      cloudCodeClientSecret: "<redacted>"
+      cliClientId: "<redacted: Google OAuth client id>"
+      cliClientSecret: "<redacted>"
+      # Third pair, new in 1.5.x. Role is inferential, not proven: the client id
+      # sits in the auth/config string region next to "BAIC Telemetry Client" /
+      # "InferenceInteraction", and the bundle carries both
+      # SetOAuthClientIDOverride and SetBusinessOAuthClientIDOverride. The pair
+      # below is therefore recorded as the *candidate business/BAIC* pair, not
+      # as a consumer-flow fact.
+      # 2026-11-19: re-extracted from the 1.5.12 bundle — the numeric prefix
+      # is 12 digits and byte-identical across 1.5.3 and 1.5.12 (an earlier
+      # nuo transcription dropped the leading digit; oauth.rs is corrected in
+      # step). All three secrets are byte-identical in 1.5.12.
+      businessClientId:
+        value: "<redacted: Google OAuth client id>"
+        provenance: bundle
+        confidence: inferential
+      businessClientSecret:
+        value: "<redacted>"
+        provenance: bundle
+        confidence: inferential
+      scopes:
+        - https://www.googleapis.com/auth/cloud-platform
+        - https://www.googleapis.com/auth/userinfo.email
+        - https://www.googleapis.com/auth/userinfo.profile
+        - https://www.googleapis.com/auth/cclog
+        - https://www.googleapis.com/auth/experimentsandconfigs
+        - https://www.googleapis.com/auth/aicode
+      scopeNote: >-
+        Extracted from the binary's scope strings (live 2026-11-07); `openid`,
+        `access_type=offline`, `prompt=consent` and `include_granted_scopes`
+        appear nowhere in the CLI's OAuth parameter strings and are NOT part
+        of the observed request set. `offline_access` now exists as a string in
+        1.5.3, but the observed authorize parameter set is unchanged; PKCE
+        (`code_challenge`, `code_challenge_method`) is confirmed present.
+        First-party integrations that add the missing parameters are
+        client-side extensions, not wire truth.
+    companionProject: aicode-consumers
+    defaultTierId: free-tier
+    minAdmittedProductVersion: "1.2"
+    userAgents:
+      real1521: antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=amd64; cl=1033148117; auth_method=consumer)
+      nuoEmulated: antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=amd64; cl=1033148117; auth_method=consumer)
+      real1520Legacy: antigravity/cli/1.5.20 (aidev_client; os_type=linux; arch=amd64; cl=1031873201; auth_method=consumer)
+      streamLane1512: Go-http-client/2.0
+      streamLaneNote: >-
+        CORRECTED by the 2026-11-19 decrypted capture: `Go-http-client/2.0`
+        describes only the h2 telemetry lane (play.googleapis.com /log) and
+        the auto-updater. The model-streaming call
+        `v1internal:streamGenerateContent?alt=sse` is HTTP/1.1 with the
+        branded UA above. The 1.5.9-era per-path UA split no longer holds;
+        the constant is kept for the telemetry lane's identity.
+      real153Legacy: antigravity/cli/1.5.3 (aidev_client; os_type=linux; arch=amd64; cl=1016078699; auth_method=consumer)
+      real136Legacy: antigravity/cli/1.3.6 (aidev_client; os_type=linux; arch=amd64; cl=999748552; auth_method=consumer)
+    requestHeaders:
+      summary: >-
+        The shipped client sends exactly four request headers on every Cloud
+        Code call: Authorization, Content-Type, Accept-Encoding, User-Agent.
+        No `x-goog-api-client`, no other client-identity marker. Plus the
+        transport's implicit `Host`, the request line, and
+        `Content-Length` (or `Transfer-Encoding: chunked` on the streaming
+        call). On the decrypted 1.5.12 wire the order is deterministic:
+        `Host`, `User-Agent`, `Content-Length`/`Transfer-Encoding`, the
+        caller headers sorted by canonical key, `Accept-Encoding: gzip` last
+        (Go's `Header.writeSubset` sorts; the transport appends its own).
+        Host carries no scheme-default port. On the h2 telemetry lane the
+        four caller headers follow Go's map-iteration random order with the
+        transport-stamped tail (`content-length`, `accept-encoding`, default
+        `user-agent`) fixed after them (see
+        `x-network-fingerprint.headerOrder`).
+      transport:
+        unary: http/1.1
+        stream: http/1.1
+        telemetryH2: h2
+        note: >-
+          CORRECTED 2026-11-19 (decrypted capture): every Cloud Code lane —
+          unary and model-streaming — is HTTP/1.1 in the shipped 1.5.12; the
+          streaming call uploads chunked. h2 is the telemetry lane's
+          transport only. The earlier "stream: h2" claim came from the 1.5.9
+          lineage and from pclntab strings, and the decrypted 1.5.12 wire
+          supersedes it.
+    otherHosts:
+      aicode: https://aicode.googleapis.com
+      aicodeConfigVerb: https://aicode.googleapis.com/v1alpha:fetchConfig
+      businessAicode: businessaicode.googleapis.com
+      preprod: https://preprod-daily-cloudcode-pa.sandbox.googleapis.com
+      telemetry: https://play.googleapis.com/log
+      autoUpdater: https://antigravity-cli-auto-updater-974169037036.us-central1.run.app
+      pluginsMarketplace: https://www.gstatic.com/antigravity/plugins/marketplace.json
+  license:
+    name: Internal reference
+    url: https://antigravity.google/docs/cli/reference
+
+externalDocs:
+  description: Antigravity CLI reference
+  url: https://antigravity.google/docs/cli/reference
+
+servers:
+  - url: https://daily-cloudcode-pa.googleapis.com
+    description: Production (daily ring; the shipped CLI default)
+  - url: https://cloudcode-pa.googleapis.com
+    description: Production (stable ring)
+  - url: https://preprod-daily-cloudcode-pa.sandbox.googleapis.com
+    description: Pre-production (bundle-only)
+
+security:
+  - OAuthBearer: []
+
+tags:
+  - name: account
+    description: Entitlement, onboarding, user info and settings.
+  - name: catalog
+    description: Live model catalog and experiment flags.
+  - name: inference
+    description: The v1internal GenerateContent envelope (SSE + unary).
+  - name: quota
+    description: Windowed usage meters.
+  - name: trajectory
+    description: Conversation-trajectory ACL surface.
+
+paths:
+  /v1internal:loadCodeAssist:
+    post:
+      operationId: loadCodeAssist
+      tags: [account]
+      summary: Entitlement probe — tier, allowed tiers and companion project
+      x-provenance: live
+      description: |
+        First call of every session (the CLI's "eligibility check"). Returns the
+        account's tier inventory and the companion project to route with.
+
+        The real client sends the **minimal** body `{"metadata":
+        {"ideType": "ANTIGRAVITY"}}` — no ideVersion/ideName/platform/pluginType.
+        Re-confirmed byte-for-byte on 1.5.3 (`Content-Length: 38`). A richer
+        metadata object (ideVersion, ideName, platform=LINUX_AMD64,
+        pluginType=GEMINI, as the older Cloud Code clients sent) is also
+        accepted (live probe: 200). The minimal form is the wire-truth.
+
+        `metadata.ideType` is the only field with observed effect; the response
+        is the same either way for a signed-in consumer account.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoadCodeAssistRequest"
+            examples:
+              agy153:
+                summary: Exact body the shipped 1.5.3 CLI sends (x-provenance live)
+                value:
+                  metadata:
+                    ideType: ANTIGRAVITY
+              richLegacy:
+                summary: Older Cloud Code metadata shape (x-provenance live — also admitted)
+                value:
+                  metadata:
+                    ideType: ANTIGRAVITY
+                    ideVersion: 1.3.6
+                    ideName: antigravity
+                    platform: LINUX_AMD64
+                    pluginType: GEMINI
+      responses:
+        "200":
+          description: >-
+            Entitlement view. `cloudaicompanionProject` is the routing project
+            for all subsequent calls (`aicode-consumers` for consumer
+            accounts); it may also appear as `response.cloudaicompanionProject`
+            on the wrapped JSON form. Tier ids observed live: `free-tier`
+            (default, `isDefault: true`), `standard-tier`
+            (`userDefinedCloudaicompanionProject: true`, `usesGcpTos: true`).
+            Ineligibility reasons come from the descriptor's
+            `IneligibleTierReasonCodes` enum (INELIGIBLE_ACCOUNT,
+            UNKNOWN_LOCATION, UNSUPPORTED_LOCATION, RESTRICTED_NETWORK,
+            RESTRICTED_AGE, NON_USER_ACCOUNT, DASHER_USER, BYOID_USER,
+            RESTRICTED_DASHER_USER, VALIDATION_REQUIRED,
+            GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT, UNSUPPORTED_CLIENT).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoadCodeAssistResponse"
+              examples:
+                consumerFree:
+                  x-provenance: live
+                  value:
+                    allowedTiers:
+                      - id: free-tier
+                        name: Antigravity
+                        isDefault: true
+                        description: Gemini-powered code suggestions and chat in multiple IDEs
+                        privacyNotice:
+                          showNotice: true
+                          noticeText: >-
+                            This notice and our Privacy Policy -
+                            https://policies.google.com/privacy - describe how Gemini
+                            Code Assist for individuals handles your data.
+                      - id: standard-tier
+                        name: Antigravity
+                        description: Unlimited coding assistant with the most powerful Gemini models
+                        privacyNotice: {}
+                        userDefinedCloudaicompanionProject: true
+                        usesGcpTos: true
+                    cloudaicompanionProject: aicode-consumers
+                    currentTier:
+                      id: free-tier
+                      name: Antigravity
+                      isDefault: true
+                      description: Gemini-powered code suggestions and chat in multiple IDEs
+                      privacyNotice:
+                        showNotice: true
+                        noticeText: >-
+                          This notice and our Privacy Policy -
+                          https://policies.google.com/privacy - describe how Gemini
+                          Code Assist for individuals handles your data.
+                    allowedTiersNote: >-
+                      Field names are camelCase on this surface; older
+                      integrations also tolerate snake_case aliases
+                      (paid_tier / allowed_tiers / current_tier), which the
+                      first-party clients never send.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1internal:onboardUser:
+    post:
+      operationId: onboardUser
+      tags: [account]
+      summary: Provision the companion project for a tier
+      x-provenance: bundle
+      description: |
+        Used only when `loadCodeAssist` comes back without a
+        `cloudaicompanionProject` (first run of a new account). The client picks
+        a `tierId` (the first allowed tier from the `loadCodeAssist` response —
+        `free-tier` for consumer accounts) and posts it with
+        the same metadata block. The response carries the newly provisioned
+        project; the client re-runs `loadCodeAssist` afterwards to confirm.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OnboardUserRequest"
+            examples:
+              consumer:
+                value:
+                  tierId: free-tier
+                  metadata:
+                    ideType: ANTIGRAVITY
+      responses:
+        "200":
+          description: >-
+            Onboarded project descriptor. Project ids arrive either bare
+            (`aicode-consumers`), numeric, or `projects/`-prefixed; all three
+            forms are accepted downstream.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OnboardUserResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1internal:fetchUserInfo:
+    post:
+      operationId: fetchUserInfo
+      tags: [account]
+      summary: Region code and per-project user settings
+      x-provenance: live
+      description: |
+        Called twice per session: once without a project (bootstrap) and once
+        with `{"project": "…"}` after the companion project is resolved.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProjectRequest"
+            examples:
+              bootstrap:
+                value: {}
+              withProject:
+                value:
+                  project: aicode-consumers
+      responses:
+        "200":
+          description: Region and settings (both shapes observed live).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserInfoResponse"
+              examples:
+                bootstrap:
+                  x-provenance: live
+                  value:
+                    regionCode: JP
+                    userSettings: {}
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1internal:setUserSettings:
+    post:
+      operationId: setUserSettings
+      tags: [account]
+      summary: Persist per-user settings
+      x-provenance: bundle
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                project:
+                  type: string
+                userSettings:
+                  type: object
+      responses:
+        "200":
+          description: Settings accepted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmptyResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1internal:setCodeAssistGlobalUserSetting:
+    post:
+      operationId: setCodeAssistGlobalUserSetting
+      tags: [account]
+      summary: Global (cross-project) Code Assist setting write
+      x-provenance: bundle
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: Accepted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmptyResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1internal:getCodeAssistGlobalUserSetting:
+    post:
+      operationId: getCodeAssistGlobalUserSetting
+      tags: [account]
+      summary: Global (cross-project) Code Assist setting read
+      x-provenance: bundle
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmptyResponse"
+      responses:
+        "200":
+          description: Current global settings object.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1internal:fetchAvailableModels:
+    post:
+      operationId: fetchAvailableModels
+      tags: [catalog]
+      summary: Live model catalog — the authoritative model list
+      x-provenance: live
+      description: |
+        Body is exactly `{"project": "…"}`. The response is the **live**
+        (Layer-2) catalog: agent model groups with display ordering, dedicated
+        per-lane model ids (command, commit-message, image-generation,
+        audio-transcription, web-search, mquery, tab chat proxies), the default
+        agent model, per-model definitions (`models.{id}`) carrying
+        context/output limits, provider enum, effort metadata and per-model
+        experiment configs, plus the experiment id list the account is
+        enrolled in.
+
+        **Wire entity routing (live 2026-10-23, paid-pro account):** the two
+        inference verbs accept only *registered* ids. Per-level entries ride
+        both the catalog rows and `tieredModelIds` for every tier:
+        `tieredModelIds: {flashLite: [gemini-3.5-flash-lite], flash: [gemini-3.8-flash-tiered],
+        pro: [gemini-3.8-flash-tiered]}` — flash/pro tiers route through the
+        canonical `gemini-3.8-flash-tiered` entity, whose depth is chosen
+        in-band (`generationConfig.thinkingLevel`). Gemini 4 Argon carries **no
+        tiered canonical entity**: the account surface lists only
+        `gemini-4-argon-{low,medium,high}` (catalog rows flagged `recommended`,
+        `tagTitle: "New"`, `thinkingLevel: 1|2|3`), and the bare
+        `gemini-4-argon` id 404s (`Requested entity was not found`, live on
+        both `generateContent` and `streamGenerateContent`). Argon's wire
+        effort surface is therefore the entity suffix. Accounts **without**
+        Argon entitlement observe `gemini-4-argon-disabled` (the catalog row's
+        boolean `disabled: true` form folds into the `-disabled` suffix id
+        the CLI model picker suppresses).
+
+        Paid-pro surface observed 2026-10-23:
+        `defaultAgentModelId: gemini-4-argon-medium`;
+        recommended sort order `gemini-4-argon-{medium,high,low}`,
+        `gemini-3.8-flash-{high,medium,low}`, `claude-{opus,sonnet}-5-5-{low,medium,high}`,
+        `gpt-oss-120b-medium` (deeper claude-sonnet/opus-4-6 ids remain valid
+        legacy-tier rows; the 5-5 family exposes a `-max` entity too — display
+        `Claude Opus 5.5 (Max)` in the shipped 1.4.0 picker — but the curated
+        pro surface omits it; the bare `claude-{opus,sonnet}-5-5` ids 404 and
+        route through the per-level entities exactly as argon does).
+        Lane models observed: command `gemini-3-flash`,
+        commit-message `gemini-3.5-flash-lite`, image `gemini-3.1-flash-image`,
+        audio `models/proactive-observer-v10`, web-search/mquery
+        `gemini-3.5-flash-lite`, tab `chat_20706`/`chat_23310` (internal
+        helpers, never user-selectable).
+
+        Model definition notes (from the live catalog):
+        - `apiProvider` discriminates the upstream lane:
+          `API_PROVIDER_INTERNAL` (legacy first-party rows),
+          `API_PROVIDER_GOOGLE_GEMINI` (Argon/3.8 rows),
+          `API_PROVIDER_ANTHROPIC_VERTEX` (Claude via Vertex),
+          `API_PROVIDER_OPENAI_VERTEX` (GPT-OSS via Vertex).
+        - `model` is the internal enum label echoed in request
+          `labels.model_enum`, not a wire id — first-party Argon/3.8 rows use
+          `MODEL_PLACEHOLDER_M*` (M318/319/320 = 3.8-flash high/medium/low,
+          M322 = `gemini-3.8-flash-tiered`, M417/418/419 = argon
+          high/medium/low); third-party rows carry named enums
+          (`MODEL_OPENAI_GPT_OSS_120B_MEDIUM`).
+        - `maxTokens` is the context ceiling (1048576 for Gemini/Argon and the
+          5-5 Claude generation), `maxOutputTokens` the per-turn output cap
+          (65536 Gemini rows, 128000 Claude 5-5 rows, 32768 GPT-OSS).
+        - Per-level depth metadata rides the row:
+          `thinkingLevel: 1|2|3` (catalog → `LOW|MEDIUM|HIGH`), plus
+          `thinkingBudget` (−1 = auto; positive = fixed token budget, e.g.
+          gemini-3.8-flash-low = 1000) and `minThinkingBudget: 32`.
+        - `quotaInfo.remainingFraction` (0..1) rides each definition.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProjectRequest"
+            examples:
+              consumer:
+                x-provenance: live
+                value:
+                  project: aicode-consumers
+      responses:
+        "200":
+          description: Live catalog snapshot.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AvailableModelsResponse"
+              examples:
+                paidPro20261023:
+                  x-provenance: live
+                  summary: Paid-pro consumer account (G1_PRO tier) — per-level argon surface
+                  value:
+                    defaultAgentModelId: gemini-4-argon-medium
+                    agentModelSorts:
+                      - displayName: Recommended
+                        groups:
+                          - modelIds:
+                              - gemini-4-argon-medium
+                              - gemini-4-argon-high
+                              - gemini-4-argon-low
+                              - gemini-3.8-flash-high
+                              - gemini-3.8-flash-medium
+                              - gemini-3.8-flash-low
+                              - claude-opus-5-5-low
+                              - claude-opus-5-5-medium
+                              - claude-opus-5-5-high
+                              - claude-sonnet-5-5-low
+                              - claude-sonnet-5-5-medium
+                              - claude-sonnet-5-5-high
+                              - gpt-oss-120b-medium
+                    tieredModelIds:
+                      flashLite: [gemini-3.5-flash-lite]
+                      flash: [gemini-3.8-flash-tiered]
+                      pro: [gemini-3.8-flash-tiered]
+                    commandModelIds: [gemini-3-flash]
+                    commitMessageModelIds: [gemini-3.5-flash-lite]
+                    imageGenerationModelIds: [gemini-3.1-flash-image]
+                    audioTranscriptionModelIds: [models/proactive-observer-v10]
+                    webSearchModelIds: [gemini-3.5-flash-lite]
+                    mqueryModelIds: [gemini-3.5-flash-lite]
+                    tabModelIds: [chat_20706, chat_23310]
+                    models:
+                      gemini-4-argon-medium:
+                        apiProvider: API_PROVIDER_GOOGLE_GEMINI
+                        modelProvider: MODEL_PROVIDER_GOOGLE
+                        displayName: Gemini 4 Argon (Medium)
+                        model: MODEL_PLACEHOLDER_M418
+                        maxTokens: 1048576
+                        maxOutputTokens: 65536
+                        supportsThinking: true
+                        thinkingLevel: 2
+                        thinkingBudget: -1
+                        minThinkingBudget: 32
+                        recommended: true
+                        tagTitle: New
+                        supportsImages: true
+                        supportsVideo: true
+                      gemini-4-argon-high:
+                        apiProvider: API_PROVIDER_GOOGLE_GEMINI
+                        modelProvider: MODEL_PROVIDER_GOOGLE
+                        displayName: Gemini 4 Argon (High)
+                        model: MODEL_PLACEHOLDER_M417
+                        maxTokens: 1048576
+                        maxOutputTokens: 65536
+                        supportsThinking: true
+                        thinkingLevel: 3
+                        thinkingBudget: -1
+                        minThinkingBudget: 32
+                        recommended: true
+                        tagTitle: New
+                      gemini-4-argon-low:
+                        apiProvider: API_PROVIDER_GOOGLE_GEMINI
+                        modelProvider: MODEL_PROVIDER_GOOGLE
+                        displayName: Gemini 4 Argon (Low)
+                        model: MODEL_PLACEHOLDER_M419
+                        maxTokens: 1048576
+                        maxOutputTokens: 65536
+                        supportsThinking: true
+                        thinkingLevel: 1
+                        thinkingBudget: -1
+                        minThinkingBudget: 32
+                        recommended: true
+                        tagTitle: New
+                      gemini-3.8-flash-tiered:
+                        apiProvider: API_PROVIDER_GOOGLE_GEMINI
+                        modelProvider: MODEL_PROVIDER_GOOGLE
+                        model: MODEL_PLACEHOLDER_M322
+                        maxTokens: 1048576
+                        maxOutputTokens: 65536
+                        supportsThinking: true
+                        thinkingBudget: -1
+                        minThinkingBudget: 32
+                        recommended: true
+                      gemini-3.8-flash-high:
+                        apiProvider: API_PROVIDER_GOOGLE_GEMINI
+                        modelProvider: MODEL_PROVIDER_GOOGLE
+                        displayName: Gemini 3.8 Flash (High)
+                        model: MODEL_PLACEHOLDER_M318
+                        maxTokens: 1048576
+                        maxOutputTokens: 65536
+                        supportsThinking: true
+                        thinkingBudget: -1
+                        minThinkingBudget: 32
+                        recommended: true
+                      claude-opus-5-5-high:
+                        apiProvider: API_PROVIDER_ANTHROPIC_VERTEX
+                        modelProvider: MODEL_PROVIDER_ANTHROPIC
+                        displayName: Claude Opus 5.5 (High)
+                        model: MODEL_PLACEHOLDER_M402
+                        maxTokens: 1000000
+                        maxOutputTokens: 128000
+                        supportsThinking: true
+                        thinkingLevel: 3
+                        recommended: true
+                        tagTitle: New
+                      gpt-oss-120b-medium:
+                        apiProvider: API_PROVIDER_OPENAI_VERTEX
+                        modelProvider: MODEL_PROVIDER_OPENAI
+                        displayName: GPT-OSS 120B (Medium)
+                        model: MODEL_OPENAI_GPT_OSS_120B_MEDIUM
+                        maxTokens: 131072
+                        maxOutputTokens: 32768
+                        supportsThinking: true
+                        thinkingBudget: 8192
+                        recommended: true
+                        tagTitle: Notice
+                consumer20261014:
+                  x-provenance: live
+                  summary: Free-tier consumer account (2026-10-14 capture, the 1.3.6 era)
+                  value:
+                    defaultAgentModelId: gemini-3.8-flash
+                    agentModelSorts:
+                      - displayName: Recommended
+                        groups:
+                          - modelIds:
+                              - gemini-4-argon
+                              - gemini-3.8-flash
+                              - claude-sonnet-4-6
+                              - claude-opus-4-6-thinking
+                              - gpt-oss-120b-medium
+                    commandModelIds: [gemini-3-flash]
+                    commitMessageModelIds: [gemini-3.5-flash-lite]
+                    imageGenerationModelIds: [gemini-3.1-flash-image]
+                    audioTranscriptionModelIds: [models/proactive-observer-v10]
+                    models:
+                      gemini-4-argon-disabled:
+                        apiProvider: API_PROVIDER_INTERNAL
+                        displayName: Gemini 4 Argon
+                        maxTokens: 1000000
+                        maxOutputTokens: 65536
+                        disabled: true
+                      gemini-3.8-flash:
+                        apiProvider: API_PROVIDER_INTERNAL
+                        displayName: Gemini 3.8 Flash
+                        maxTokens: 1000000
+                        maxOutputTokens: 64000
+                        supportsThinking: true
+                        supportsImages: true
+                        quotaInfo:
+                          remainingFraction: 1
+                      claude-sonnet-4-6:
+                        apiProvider: API_PROVIDER_ANTHROPIC_VERTEX
+                        displayName: Claude Sonnet 4.6 (Thinking)
+                        model: MODEL_PLACEHOLDER_M35
+                        maxTokens: 250000
+                        maxOutputTokens: 64000
+                        quotaInfo:
+                          remainingFraction: 1
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1internal:listExperiments:
+    post:
+      operationId: listExperiments
+      tags: [catalog]
+      summary: Experiment enrollment ids for the account
+      x-provenance: live
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProjectRequest"
+            examples:
+              consumer:
+                x-provenance: live
+                value:
+                  project: aicode-consumers
+      responses:
+        "200":
+          description: >-
+            `{experimentIds: int64[]}` — the enrolled experiment set the CLI
+            evaluates locally (Mendel); ids are large ints serialized as JSON
+            numbers.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListExperimentsResponse"
+              examples:
+                observed:
+                  x-provenance: live
+                  value:
+                    experimentIds: [106838234, 105979552]
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1internal:fetchAdminControls:
+    post:
+      operationId: fetchAdminControls
+      tags: [catalog]
+      summary: Enterprise admin-control flags (empty for consumer accounts)
+      x-provenance: live
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProjectRequest"
+            examples:
+              consumer:
+                x-provenance: live
+                value:
+                  project: aicode-consumers
+      responses:
+        "200":
+          description: >-
+            Empty object when no enterprise controls apply (observed live: an
+            empty JSON object).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmptyResponse"
+              examples:
+                consumer:
+                  x-provenance: live
+                  value: {}
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1internal:streamGenerateContent:
+    post:
+      operationId: streamGenerateContent
+      tags: [inference]
+      summary: The inference envelope (SSE)
+      x-provenance: live
+      description: |
+        The one inference endpoint the CLI drives. Always `POST`ed with
+        `?alt=sse`; the request uses chunked transfer encoding (no
+        Content-Length) and exactly four headers: `Authorization`,
+        `Content-Type: application/json`, `Accept-Encoding: gzip`,
+        `User-Agent`. On the decrypted 1.5.12 wire this lane is HTTP/1.1
+        (`http/1.1`-only ALPN) with the branded `antigravity/cli/…` UA — the
+        same transport identity as the unary lane (corrected 2026-11-19;
+        the 1.5.9-era claim that it rode h2 with Go's stock UA is
+        superseded).
+
+        Envelope (all fields observed live, top level):
+        - `model` — the wire model id. **Routing is by registered
+          PredictionService entity** (live 2026-10-23, both inference verbs):
+          `gemini-4-argon` (bare) → HTTP 404
+          `{"error":{"code":404,"message":"Requested entity was not
+          found.","status":"NOT_FOUND"}}`; the per-level ids
+          `gemini-4-argon-{low,medium,high}` serve 200 with
+          `response.modelVersion = gemini-4-argon-trial`. For the
+          gemini-3.8/3.5 families the registered entity is the canonical
+          `-tiered`/suffix-less row and the depth rides in-band
+          (`generationConfig.thinkingLevel`); for argon the suffix IS the
+          depth surface (its rows carry `thinkingLevel: 1|2|3` and the
+          upstream ignores an in-band `thinkingLevel` on argon with a 400
+          `Unknown name "thinkingConfig"`). Observed working ids:
+          `gemini-3.8-flash-high`, `gemini-4-argon-{low,medium,high}`,
+          `claude-sonnet-4-6`, `gpt-oss-120b-medium`,
+          `gemini-3.5-flash-lite` (title-generation lane).
+        - `project` — companion project (`aicode-consumers`). Requests without
+          it are still served (observed live 2026-10-23) but remain the
+          documented 429 trigger under load.
+        - `request` — a standard Google `GenerateContentRequest`.
+        - `requestId` — `checkpoint/{uuid-v4}` when the turn is a title/
+          checkpoint generation (`requestType: "checkpoint"`);
+          `agent/{uuid-v4}/{epoch-ms}/{uuid-v4}/{counter}` with
+          `requestType: "agent"` on main agent turns (decrypted 1.5.12
+          capture, 2026-11-19 — the earlier "absent on main agent turns"
+          note is superseded).
+        - `requestType` — `"checkpoint"` on title/checkpoint lanes;
+          `"agent"` on main agent turns.
+        - `userAgent` — the string `"antigravity"` (brand echo, not the UA
+          header value).
+        - `sessionId` — numeric string id (negative int64 observed), constant
+          across the session's turns.
+
+        Inner `request` specifics observed live:
+        - `contents[].role` is `user`; parts are `{"text": …}`.
+        - `systemInstruction.role` is `"user"` (Google-native quirk), parts carry
+          the composed system prompt.
+        - `generationConfig.thinkingConfig`:
+          main agent turns send `{"includeThoughts": true, "thinkingBudget":
+          -1}` (auto budget); the title lane sends `{"includeThoughts": true,
+          "thinkingLevel": "LOW"}`; `maxOutputTokens: 65536` on main turns.
+        - `labels` — free-form string map on main turns (`cascade_id`,
+          `trajectory_id`, `root_cascade_id`, `request_id` (uuid + step
+          suffix), `last_step_index`, `model_enum`, `used_claude`,
+          `used_claude_conservative`, `used_non_gemini_model`).
+        - `sessionId` — repeated inside `request` as well as the envelope.
+
+        Response: SSE `data:` frames, each a wrapped GenerateContentResponse:
+        `{"response": {…}, "traceId": "{16 hex}", "metadata": {}}`. Frame
+        anatomy (live):
+        - `response.candidates[].content.role` = `"model"`.
+        - Text parts `{"text": "…"}`; thought parts carry `"thought": true`;
+          the terminal frame carries a base64 `thoughtSignature` on a
+          zero-length text part together with `finishReason: "STOP"`.
+        - **`thoughtSignature` site and replay contract** (live 2026-10-23,
+          `v1internal:streamGenerateContent`): a signature validates against
+          the exact bytes of the part that minted it, on the backend that
+          minted it. Measured upstream behaviour:
+          - Rejected with `400 INVALID_ARGUMENT "Corrupted thought
+            signature."`: a garbage/tail-corrupted token, and a token replayed
+            from a **different wire identity** (Vertex ↔ AI Studio, or a
+            model/provider switch mid-session).
+          - Accepted (200): changing `systemInstruction`, adding a tool,
+            editing earlier call args/user text/`functionResponse`, swapping
+            or cloning signatures between turns, and **omitting** the
+            `thoughtSignature` field entirely (the missing-signature path
+            degrades tool quality, it does not fail).
+          - Presence rule: only the **newest** `functionCall` group must carry
+            a signature (a real token or the
+            `skip_thought_signature_validator` sentinel). Sibling calls of one
+            parallel batch may go unsigned.
+          - Consequence for clients: never relocate a token, and never replay one
+            across a change of minting **backend**. The identity that gates
+            replay must be the ingress authority *and* the model, not the model
+            alone — the same id is served by AI Studio, by `v1internal`, and by
+            any relay. A signature seen on a `thought: true` part, on one delta
+            of a multi-delta answer, or on a turn minted elsewhere must be
+            dropped (or, for a turn-level token, moved only onto that turn's
+            leading `functionCall`) — never stamped onto text whose bytes it did
+            not sign.
+          - The terminal `{"text": "", "thoughtSignature": …}` frame arrives on
+            essentially every answer, so its presence must not be read as
+            contradicting a signature carried by the answer text itself; the two
+            sign different things (turn vs. part bytes).
+        - `response.usageMetadata` — `promptTokenCount`,
+          `candidatesTokenCount`, `thoughtsTokenCount`, `totalTokenCount`
+          (cumulative per stream).
+        - `response.modelVersion` — the concrete serving version
+          (`gemini-3.8-flash-n` served the `gemini-3.8-flash-high` request;
+          `gemini-3.5-flash-lite` served itself).
+        - `response.responseId` — stable across the stream's frames.
+        - `traceId` — 16-hex chain-of-custody id, per stream.
+        - No `error` framing was observed on the happy path; in-band errors
+          surface as JSON `{"error": {…}}` bodies (Google gstatus shape) and
+          quota exhaustion as HTTP 429 `RESOURCE_EXHAUSTED` with the project
+          missing.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StreamGenerateContentEnvelope"
+            examples:
+              mainAgentTurn:
+                x-provenance: live
+                value:
+                  model: gemini-3.8-flash-high
+                  project: aicode-consumers
+                  sessionId: "-3750763034362895579"
+                  request:
+                    contents:
+                      - role: user
+                        parts:
+                          - text: "Reply with exactly: CAPTURE-OK"
+                    systemInstruction:
+                      role: user
+                      parts:
+                        - text: "<identity>\nYou are Antigravity…"
+                    generationConfig:
+                      maxOutputTokens: 65536
+                      thinkingConfig:
+                        includeThoughts: true
+                        thinkingBudget: -1
+                    labels:
+                      cascade_id: 578c9e7d-6201-44c5-a4b4-77010e74f4f8
+                      root_cascade_id: 578c9e7d-6201-44c5-a4b4-77010e74f4f8
+                      trajectory_id: c22ce54f-a322-4062-bbe8-51427381db64
+                      request_id: c22ce54f-a322-4062-bbe8-51427381db64-0
+                      last_step_index: "0"
+                      model_enum: MODEL_PLACEHOLDER_M318
+                      used_claude: "false"
+                      used_claude_conservative: "false"
+                      used_non_gemini_model: "false"
+                    sessionId: "-3750763034362895579"
+              argonPerLevelTurn:
+                x-provenance: live
+                summary: >-
+                  Gemini 4 Argon routes by its per-level entity; depth never
+                  appears in-band. Live 2026-10-23 (paid pro): 200,
+                  modelVersion gemini-4-argon-trial. The bare `model:
+                  gemini-4-argon` with this same body 404s.
+                value:
+                  model: gemini-4-argon-medium
+                  project: aicode-consumers
+                  request:
+                    contents:
+                      - role: user
+                        parts:
+                          - text: "Say OK"
+              argonBareIdNotFound:
+                x-provenance: live
+                summary: >-
+                  The 404 freeze: bare base id is not a registered
+                  PredictionService entity (identical on generateContent and
+                  streamGenerateContent).
+                value:
+                  model: gemini-4-argon
+                  project: aicode-consumers
+                  request:
+                    contents:
+                      - role: user
+                        parts:
+                          - text: "Say OK"
+              titleCheckpointTurn:
+                x-provenance: live
+                value:
+                  model: gemini-3.5-flash-lite
+                  project: aicode-consumers
+                  requestId: checkpoint/157846ba-e944-4f58-8ba1-01a56c06ff2c
+                  requestType: checkpoint
+                  userAgent: antigravity
+                  request:
+                    contents:
+                      - role: user
+                        parts:
+                          - text: "Reply with exactly: CAPTURE-OK"
+                    generationConfig:
+                      thinkingConfig:
+                        includeThoughts: true
+                        thinkingLevel: LOW
+                    sessionId: "-3750763034362895579"
+                    systemInstruction:
+                      role: user
+                      parts:
+                        - text: "You are a conversation title generator…"
+      responses:
+        "200":
+          description: >-
+            SSE stream of wrapped GenerateContentResponse frames (anatomy
+            above). `Content-Type: text/event-stream`,
+            `Content-Disposition: attachment`, chunked.
+          content:
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/StreamFrame"
+              examples:
+                firstFrame:
+                  x-provenance: live
+                  value:
+                    response:
+                      candidates:
+                        - content:
+                            role: model
+                            parts:
+                              - text: CAPTURE-OK
+                      usageMetadata:
+                        promptTokenCount: 11820
+                        candidatesTokenCount: 3
+                        thoughtsTokenCount: 24
+                        totalTokenCount: 11847
+                      modelVersion: gemini-3.8-flash-n
+                      responseId: sgPPaqn5M9rXrfcP1POhMA
+                    traceId: "2069e2aa710b228f"
+                    metadata: {}
+                terminalFrame:
+                  x-provenance: live
+                  value:
+                    response:
+                      candidates:
+                        - content:
+                            role: model
+                            parts:
+                              - thoughtSignature: EmcKZQFpFH0TVnMvhEWlHv…
+                                text: ""
+                          finishReason: STOP
+                      usageMetadata:
+                        promptTokenCount: 11820
+                        candidatesTokenCount: 3
+                        totalTokenCount: 11847
+                      modelVersion: gemini-3.8-flash-n
+                      responseId: sgPPaqn5M9rXrfcP1POhMA
+                    traceId: "2069e2aa710b228f"
+                    metadata: {}
+        "404":
+          description: >-
+            Unregistered `model` id. Live 2026-10-23: envelope
+            `{"error":{"code":404,"message":"Requested entity was not
+            found.","status":"NOT_FOUND"}}`. `gemini-4-argon` (bare) is the
+            canonical repro; per-level argon ids and the `-tiered` canonical
+            rows resolve. 404 alone does not establish tier ineligibility —
+            check the account surface's `disabled` row first.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/ResourceExhausted"
+
+  /v1internal:generateContent:
+    post:
+      operationId: generateContent
+      tags: [inference]
+      summary: Unary (non-streaming) twin of the SSE envelope
+      x-provenance: bundle + live
+      description: |
+        Same envelope as `streamGenerateContent`, no `?alt=sse`, response is a
+        single wrapped GenerateContentResponse JSON body. The shipped CLI
+        prefers the streaming twin for agent turns; the unary verb exists in
+        the binary's RPC table for completion-style lanes — and is served for
+        any registered entity: live 2026-10-23 the unary verb 200'd for
+        `gemini-4-argon-{low,medium,high}` and 404'd identically for the bare
+        `gemini-4-argon` id.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StreamGenerateContentEnvelope"
+      responses:
+        "200":
+          description: Wrapped response.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StreamFrame"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/ResourceExhausted"
+
+  /v1internal:retrieveUserQuotaSummary:
+    post:
+      operationId: retrieveUserQuotaSummary
+      tags: [quota]
+      summary: Windowed quota meters (weekly + 5-hour buckets per model group)
+      x-provenance: live
+      description: |
+        Body is exactly `{"project": "…"}`. Response groups models into shared
+        meters (observed live: "Gemini Models" and "Claude and GPT models"),
+        each with a `weekly` and a `5h` bucket. `remainingFraction` (0..1) is
+        the consumed-fraction complement; `resetTime` is the RFC3339 instant
+        the window fully refreshes. Quota is consumed proportionally to token
+        cost, not per-request.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProjectRequest"
+            examples:
+              consumer:
+                x-provenance: live
+                value:
+                  project: aicode-consumers
+      responses:
+        "200":
+          description: Grouped bucket summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaSummaryResponse"
+              examples:
+                consumer20261014:
+                  x-provenance: live
+                  value:
+                    description: >-
+                      Within each group, models share a weekly limit and a 5-hour
+                      limit. Quota is consumed proportionally to the cost of the
+                      tokens.
+                    groups:
+                      - displayName: Gemini Models
+                        description: "Models within this group: Gemini Flash, Gemini Pro"
+                        buckets:
+                          - bucketId: gemini-weekly
+                            displayName: Weekly Limit Remaining
+                            remainingFraction: 0.7044979
+                            resetTime: "2026-10-19T12:01:48Z"
+                            window: weekly
+                          - bucketId: gemini-5h
+                            displayName: Five Hour Limit Remaining
+                            remainingFraction: 0.99970174
+                            resetTime: "2026-10-14T09:20:18Z"
+                            window: 5h
+                      - displayName: Claude and GPT models
+                        description: "Models within this group: Claude Opus, Claude Sonnet, GPT-OSS"
+                        buckets:
+                          - bucketId: 3p-weekly
+                            displayName: Weekly Limit Remaining
+                            remainingFraction: 1
+                            resetTime: "2026-10-21T04:23:10Z"
+                            window: weekly
+                          - bucketId: 3p-5h
+                            displayName: Five Hour Limit Remaining
+                            remainingFraction: 1
+                            resetTime: "2026-10-14T09:23:10Z"
+                            window: 5h
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1internal:retrieveUserQuota:
+    post:
+      operationId: retrieveUserQuota
+      tags: [quota]
+      summary: Legacy per-model quota rows (pre-summary surface)
+      x-provenance: bundle
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProjectRequest"
+      responses:
+        "200":
+          description: Per-model quota rows.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1internal:writeTrajectoryAcls:
+    post:
+      operationId: writeTrajectoryAcls
+      tags: [trajectory]
+      summary: Register a trajectory id before its first inference turn
+      x-provenance: live
+      description: >
+        Fired once per conversation with the trajectory UUID
+        (`{"trajectoryId": "…"}`) immediately before the main
+        `streamGenerateContent` turn; backends the server-side conversation
+        store's ACL row.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [trajectoryId]
+              properties:
+                trajectoryId:
+                  type: string
+                  format: uuid
+            examples:
+              observed:
+                x-provenance: live
+                value:
+                  trajectoryId: c22ce54f-a322-4062-bbe8-51427381db64
+      responses:
+        "200":
+          description: ACL written.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmptyResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1internal:listModelConfigs:
+    post:
+      operationId: listModelConfigs
+      tags: [catalog]
+      summary: Model-config enumeration (supplementary catalog lane)
+      x-provenance: bundle
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProjectRequest"
+      responses:
+        "200":
+          description: Model-config rows.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+components:
+  securitySchemes:
+    OAuthBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: Google OAuth2 access token (ya29.…)
+      description: >-
+        Google-issued access token from the Antigravity OAuth clients; scopes
+        per `info.x-cli-constants.oauth.scopes`. Refreshed via
+        `oauth2.googleapis.com/token` with the paired client secret.
+
+  parameters:
+    AltSse:
+      name: alt
+      in: query
+      required: true
+      schema:
+        type: string
+        enum: [sse]
+      description: Required on the streaming verb; selects the SSE framing.
+
+  schemas:
+    Metadata:
+      type: object
+      description: >-
+        Client metadata block (`ClientMetadata` proto, extracted from the
+        binary's descriptor, 2026-10-14). The shipped CLI sends the minimal
+        form — `ideType: "ANTIGRAVITY"` only.
+      properties:
+        ideType:
+          type: string
+          enum:
+            - IDE_UNSPECIFIED
+            - VSCODE
+            - INTELLIJ
+            - VSCODE_CLOUD_WORKSTATION
+            - INTELLIJ_CLOUD_WORKSTATION
+            - CLOUD_SHELL
+            - CIDER
+            - CLOUD_RUN
+            - ANDROID_STUDIO
+            - ANTIGRAVITY
+            - JETSKI
+            - COLAB
+            - FIREBASE
+            - CHROME_DEVTOOLS
+            - GEMINI_CLI
+        ideVersion:
+          type: string
+        pluginVersion:
+          type: string
+        platform:
+          type: string
+          enum:
+            - PLATFORM_UNSPECIFIED
+            - DARWIN_AMD64
+            - DARWIN_ARM64
+            - LINUX_AMD64
+            - LINUX_ARM64
+            - WINDOWS_AMD64
+          description: Proto descriptor enum; the shipped CLI omits this field on the minimal body.
+        updateChannel:
+          type: string
+        duetProject:
+          type: string
+        pluginType:
+          type: string
+          enum:
+            - PLUGIN_UNSPECIFIED
+            - CLOUD_CODE
+            - GEMINI
+            - AIPLUGIN_INTELLIJ
+            - AIPLUGIN_STUDIO
+            - PANTHEON
+        ideName:
+          type: string
+
+    LoadCodeAssistRequest:
+      type: object
+      description: >-
+        Proto fields (descriptor, 2026-10-14): `cloudaicompanionProject`,
+        `metadata`, `mode`. The shipped CLI sends only `metadata` with the
+        minimal ideType.
+      properties:
+        cloudaicompanionProject:
+          type: string
+          description: Optional project hint; consumer accounts omit it and receive `aicode-consumers`.
+        metadata:
+          $ref: "#/components/schemas/Metadata"
+        mode:
+          type: string
+          enum: [MODE_UNSPECIFIED, FULL_ELIGIBILITY_CHECK, HEALTH_CHECK]
+          description: >-
+            Request mode from the proto descriptor; the shipped CLI sends no
+            `mode` (server default).
+
+    Tier:
+      type: object
+      properties:
+        id:
+          type: string
+          description: Observed ids `free-tier`, `standard-tier`.
+        name:
+          type: string
+        description:
+          type: string
+        isDefault:
+          type: boolean
+        privacyNotice:
+          type: object
+          properties:
+            showNotice:
+              type: boolean
+            noticeText:
+              type: string
+        userDefinedCloudaicompanionProject:
+          type: boolean
+        usesGcpTos:
+          type: boolean
+
+    LoadCodeAssistResponse:
+      type: object
+      properties:
+        allowedTiers:
+          type: array
+          items:
+            $ref: "#/components/schemas/Tier"
+        currentTier:
+          $ref: "#/components/schemas/Tier"
+        cloudaicompanionProject:
+          type: string
+          description: Companion project to route all subsequent calls with.
+
+    OnboardUserRequest:
+      type: object
+      description: >-
+        Proto fields (descriptor, 2026-10-14): `tierId`, `metadata`,
+        `cloudaicompanionProject`. The shipped CLI sends `tierId` + minimal
+        metadata.
+      properties:
+        tierId:
+          type: string
+        metadata:
+          $ref: "#/components/schemas/Metadata"
+        cloudaicompanionProject:
+          type: string
+
+    OnboardUserResponse:
+      type: object
+      properties:
+        cloudaicompanionProject:
+          oneOf:
+            - type: string
+            - type: object
+              properties:
+                id:
+                  type: string
+                name:
+                  type: string
+                projectNumber:
+                  type: string
+          description: >-
+            Bare id, `projects/`-prefixed id, numeric id or a descriptor object;
+            all forms are observed by the first-party extraction logic.
+
+    ProjectRequest:
+      type: object
+      description: The minimal shared body of project-scoped non-inference verbs.
+      properties:
+        project:
+          type: string
+          description: Companion project (e.g. `aicode-consumers`); omitted on bootstrap calls.
+
+    UserInfoResponse:
+      type: object
+      properties:
+        regionCode:
+          type: string
+        userSettings:
+          type: object
+          additionalProperties: true
+
+    ListExperimentsResponse:
+      type: object
+      properties:
+        experimentIds:
+          type: array
+          items:
+            type: integer
+            format: int64
+
+    EmptyResponse:
+      type: object
+      additionalProperties: true
+
+    ModelQuotaInfo:
+      type: object
+      properties:
+        remainingFraction:
+          type: number
+          format: float
+
+    QuotaBucket:
+      type: object
+      description: One windowed meter (weekly / 5h) for a model group.
+      properties:
+        bucketId:
+          type: string
+          description: Observed ids `gemini-weekly`, `gemini-5h`, `3p-weekly`, `3p-5h`.
+        displayName:
+          type: string
+        description:
+          type: string
+        remainingFraction:
+          type: number
+          format: float
+          description: 0..1 remaining share of the window.
+        remainingAmount:
+          type: integer
+        resetTime:
+          type: string
+          format: date-time
+        window:
+          type: string
+          enum: [weekly, 5h]
+        disabled:
+          type: boolean
+
+    QuotaGroup:
+      type: object
+      properties:
+        displayName:
+          type: string
+          description: Observed groups "Gemini Models" and "Claude and GPT models".
+        description:
+          type: string
+        buckets:
+          type: array
+          items:
+            $ref: "#/components/schemas/QuotaBucket"
+
+    QuotaSummaryResponse:
+      type: object
+      properties:
+        description:
+          type: string
+        groups:
+          type: array
+          items:
+            $ref: "#/components/schemas/QuotaGroup"
+        buckets:
+          type: array
+          items:
+            $ref: "#/components/schemas/QuotaBucket"
+          description: Legacy flat rows; present on the pre-summary surface.
+
+    ModelDefinition:
+      type: object
+      description: Per-model catalog row (`models.{id}`).
+      properties:
+        model:
+          type: string
+          description: >-
+            Internal enum label echoed in request labels; `MODEL_PLACEHOLDER_M*`
+            for first-party rows (M318/319/320 = gemini-3.8-flash
+            high/medium/low, M322 = gemini-3.8-flash-tiered, M417/418/419 =
+            argon high/medium/low), named enums for third-party rows
+            (e.g. `MODEL_OPENAI_GPT_OSS_120B_MEDIUM`).
+        displayName:
+          type: string
+        apiProvider:
+          type: string
+          enum: [API_PROVIDER_INTERNAL, API_PROVIDER_GOOGLE_GEMINI, API_PROVIDER_ANTHROPIC_VERTEX, API_PROVIDER_OPENAI_VERTEX]
+        modelProvider:
+          type: string
+          enum: [MODEL_PROVIDER_GOOGLE, MODEL_PROVIDER_ANTHROPIC, MODEL_PROVIDER_OPENAI]
+        isInternal:
+          type: boolean
+        maxTokens:
+          type: integer
+          description: Context ceiling (1048576 on the 2026-10-23 argon/3.8/claude-5-5 rows).
+        maxOutputTokens:
+          type: integer
+          description: Per-turn output cap (65536 Gemini rows, 128000 Claude 5-5, 32768 GPT-OSS).
+        supportsThinking:
+          type: boolean
+        thinkingLevel:
+          type: integer
+          description: >-
+            Catalog-side depth rank 1|2|3 (→ LOW|MEDIUM|HIGH). Present on
+            per-level rows (argon, claude-5-5); absence with
+            `thinkingBudget: -1` means "canonical row, depth chosen in-band".
+        thinkingBudget:
+          type: integer
+          description: "-1 = auto (server picks). Positive = fixed budget (e.g. gemini-3.8-flash-low = 1000, gemini-3.8-flash-medium = 4000, gpt-oss-120b-medium = 8192)."
+        minThinkingBudget:
+          type: integer
+          description: Minimum accepted in-band budget (32 on every Gemini row observed).
+        recommended:
+          type: boolean
+          description: Account-surface recommendation flag (all paid-pro sort rows carry true).
+        disabled:
+          type: boolean
+          description: >-
+            Entitlement gate (tier lock). True rows surface in the CLI picker
+            folded to the `-disabled` suffix id (e.g. `gemini-4-argon-disabled`
+            for accounts without Argon tier); usable for the signed-in tier's
+            rows are absent from `models` or `disabled` false.
+        beta:
+          type: boolean
+        tagTitle:
+          type: string
+          description: Picker badge ("New", "Notice").
+        promptTemplaterType:
+          type: string
+        toolFormatterType:
+          type: string
+        quotaInfo:
+          $ref: "#/components/schemas/ModelQuotaInfo"
+        supportsCumulativeContext:
+          type: boolean
+        supportsImages:
+          type: boolean
+        supportsVideo:
+          type: boolean
+        requiresLeadInGeneration:
+          type: boolean
+        supportedMimeTypes:
+          type: object
+          additionalProperties:
+            type: boolean
+          description: >-
+            Admissible MIME → bool map riding the row (audio/video/image/doc
+            families observed on argon & 3.8 rows).
+        modelExperiments:
+          type: object
+          additionalProperties: true
+          description: Per-model Mendel experiment overrides (JSON strings).
+
+    AgentModelSort:
+      type: object
+      properties:
+        displayName:
+          type: string
+        groups:
+          type: array
+          items:
+            type: object
+            properties:
+              modelIds:
+                type: array
+                items:
+                  type: string
+
+    AvailableModelsResponse:
+      type: object
+      properties:
+        defaultAgentModelId:
+          type: string
+          description: >-
+            Account-surface default agent entity. Paid-pro 2026-10-23:
+            `gemini-4-argon-medium` (a per-level argon entity); free-tier
+            2026-10-14: `gemini-3.8-flash`.
+        agentModelSorts:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentModelSort"
+        tieredModelIds:
+          type: object
+          description: >-
+            Tier-folded canonical entities — flash/pro route through
+            `gemini-3.8-flash-tiered` (depth in-band); flashLite through
+            `gemini-3.5-flash-lite`. Argon is never present here; its
+            depth lives in per-level entities under `models` +
+            `agentModelSorts`.
+          properties:
+            flashLite:
+              type: array
+              items:
+                type: string
+            flash:
+              type: array
+              items:
+                type: string
+            pro:
+              type: array
+              items:
+                type: string
+        commandModelIds:
+          type: array
+          items:
+            type: string
+        commitMessageModelIds:
+          type: array
+          items:
+            type: string
+        imageGenerationModelIds:
+          type: array
+          items:
+            type: string
+        audioTranscriptionModelIds:
+          type: array
+          items:
+            type: string
+        webSearchModelIds:
+          type: array
+          items:
+            type: string
+        mqueryModelIds:
+          type: array
+          items:
+            type: string
+        tabModelIds:
+          type: array
+          items:
+            type: string
+          description: Internal tab-chat proxy ids (chat_20706/chat_23310) — never user-selectable.
+        models:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/ModelDefinition"
+        experimentIds:
+          type: array
+          items:
+            type: integer
+            format: int64
+
+    ThinkingConfig:
+      type: object
+      description: >-
+        Google thinking surface, two admissible live shapes — but their
+        availability is ENTITY-scoped (live 2026-10-23):
+        the canonical `-tiered` rows (gemini-3.8-flash-tiered, and the
+        suffix-less legacy rows) accept `generationConfig.thinkingConfig`
+        (`{includeThoughts: true, thinkingBudget: -1}` auto-budget on main
+        agent turns, `{includeThoughts: true, thinkingLevel: "LOW"}` on the
+        title lane). The argon per-level entities REJECT the in-band object
+        with 400 `Invalid JSON payload received. Unknown name
+        "thinkingConfig" at 'request': Cannot find field.` — their depth is
+        the entity suffix. The whole object is omitted on downgrade when the
+        upstream refuses it.
+      properties:
+        includeThoughts:
+          type: boolean
+        thinkingBudget:
+          type: integer
+          description: "-1 = auto."
+        thinkingLevel:
+          type: string
+          enum: [LOW, MEDIUM, HIGH]
+
+    GenerateContentRequest:
+      type: object
+      description: Standard Google GenerateContentRequest (subset that the CLI exercises).
+      properties:
+        contents:
+          type: array
+          items:
+            type: object
+            properties:
+              role:
+                type: string
+                enum: [user, model]
+              parts:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    text:
+                      type: string
+                    thought:
+                      type: boolean
+                    thoughtSignature:
+                      type: string
+                    inlineData:
+                      type: object
+                      properties:
+                        mimeType:
+                          type: string
+                        data:
+                          type: string
+        systemInstruction:
+          type: object
+          description: Role is `"user"` on this surface (Google-native quirk, observed live).
+          properties:
+            role:
+              type: string
+            parts:
+              type: array
+              items:
+                type: object
+                properties:
+                  text:
+                    type: string
+        generationConfig:
+          type: object
+          properties:
+            maxOutputTokens:
+              type: integer
+            thinkingConfig:
+              $ref: "#/components/schemas/ThinkingConfig"
+        labels:
+          type: object
+          additionalProperties:
+            type: string
+          description: >-
+            Free-form telemetry map (cascade/trajectory/request ids,
+            `model_enum`, `used_claude*`, `used_non_gemini_model`) on main
+            agent turns.
+        sessionId:
+          type: string
+          description: Numeric session id string, duplicated at envelope level.
+
+    StreamGenerateContentEnvelope:
+      type: object
+      required: [model, project, request]
+      properties:
+        model:
+          type: string
+          description: >-
+            Wire model id — MUST be a registered PredictionService entity.
+            Registered (live 2026-10-23): `gemini-4-argon-{low,medium,high}`
+            (argon/claude-5.5 depth = entity suffix),
+            `gemini-3.8-flash-tiered` and the
+            `gemini-3.8-flash-{high,medium,low}` rows,
+            `claude-{opus,sonnet}-4-6(-thinking)`,
+            `claude-{opus,sonnet}-5-5-{low,medium,high,max}`,
+            `gpt-oss-120b-medium`, `gemini-3.5-flash-lite`. Unregistered
+            (→404 Requested entity was not found): `gemini-4-argon`,
+            `gemini-3.8-flash` (bare), the bare Claude 5.5 ids
+            (`claude-opus-5-5`, `claude-sonnet-5-5` — 404 in real `agy`
+            sessions, 2026-10-17), invented suffixes
+            (`gemini-4-argon-thinking`).
+        project:
+          type: string
+        request:
+          $ref: "#/components/schemas/GenerateContentRequest"
+        requestId:
+          type: string
+          description: >-
+            `checkpoint/{uuid-v4}` on title/checkpoint lanes;
+            `agent/{uuid-v4}/{epoch-ms}/{uuid-v4}/{counter}` on main agent
+            turns (decrypted 1.5.12 capture, 2026-11-19).
+        requestType:
+          type: string
+          enum: [checkpoint, agent]
+        userAgent:
+          type: string
+          description: Brand echo `"antigravity"` (not the UA header value); title lane only.
+        sessionId:
+          type: string
+
+    Candidate:
+      type: object
+      properties:
+        content:
+          type: object
+          properties:
+            role:
+              type: string
+            parts:
+              type: array
+              items:
+                type: object
+                properties:
+                  text:
+                    type: string
+                  thought:
+                    type: boolean
+                  thoughtSignature:
+                    type: string
+        finishReason:
+          type: string
+          enum: [STOP]
+
+    UsageMetadata:
+      type: object
+      properties:
+        promptTokenCount:
+          type: integer
+        candidatesTokenCount:
+          type: integer
+        thoughtsTokenCount:
+          type: integer
+        totalTokenCount:
+          type: integer
+
+    StreamFrame:
+      type: object
+      description: One SSE `data:` payload — the wrapped GenerateContentResponse.
+      properties:
+        response:
+          type: object
+          properties:
+            candidates:
+              type: array
+              items:
+                $ref: "#/components/schemas/Candidate"
+            usageMetadata:
+              $ref: "#/components/schemas/UsageMetadata"
+            modelVersion:
+              type: string
+              description: >-
+                Concrete serving version, may differ from the requested id
+                (live 2026-10-23: argon per-level entities serve as
+                `gemini-4-argon-trial`; `gemini-3.8-flash-high` served as
+                `gemini-3.8-flash-n`).
+            responseId:
+              type: string
+        traceId:
+          type: string
+          description: 16-hex per-stream chain-of-custody id.
+        metadata:
+          type: object
+          additionalProperties: true
+
+    ErrorBody:
+      type: object
+      description: Google gstatus error shape with an error object of code, message and status.
+      properties:
+        error:
+          type: object
+          properties:
+            code:
+              type: integer
+            message:
+              type: string
+            status:
+              type: string
+
+  responses:
+    Unauthorized:
+      description: Bearer rejected or expired (CLI force-refreshes and replays once on 401).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorBody"
+    ResourceExhausted:
+      description: >-
+        429 quota exhaustion; classically triggered when the `project` field is
+        missing (no `cloudaicompanionProject` routing) or a window bucket is
+        spent.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorBody"
+
+x-admission-band:
+  summary: >-
+    Live differential probe results (2026-10-14, re-probed 2026-10-23, all
+    endpoints 200 unless noted). Policy: the pin tracks the shipped client —
+    the realistic band-narrowing direction is the floor rising under an
+    auto-updating wild client population, which retires floor-hugging pins
+    first, so the top of the band is the max-headroom seat.
+  userAgents:
+    - value: antigravity/cli/1.5.3 (aidev_client; os_type=linux; arch=amd64; cl=1016078699; auth_method=consumer)
+      verdict: admitted on 2026-11-07 (the shipped 1.5.3 identity; account/catalog verbs 200, inference later blocked by TOS_VIOLATION — an account action, not a UA rejection; see x-risk-control)
+    - value: antigravity/cli/1.4.0 (aidev_client; os_type=linux; arch=amd64; cl=999748552; auth_method=consumer)
+      verdict: admitted (re-probed 2026-10-23 — the installed 1.4.0 lineage reaches inference with the 1.3.6 build counter; see note below)
+    - value: antigravity/cli/1.3.6 (aidev_client; os_type=linux; arch=amd64; cl=999748552; auth_method=consumer)
+      verdict: admitted (the tracked 1.3.6 profile — re-admitted 2026-10-23)
+    - value: antigravity/cli/1.3.5 (aidev_client; os_type=linux; arch=amd64; cl=998863838; auth_method=consumer)
+      verdict: admitted (previous tracked profile)
+    - value: antigravity/cli/1.2.12 (aidev_client; os_type=linux; arch=amd64; cl=0; auth_method=consumer)
+      verdict: admitted on this capture (nuo's former pin; retired — cl=0 exists in no wild cohort)
+    - value: antigravity/cli/1.2.0 (aidev_client; os_type=linux; arch=amd64; cl=0; auth_method=consumer)
+      verdict: admitted on this capture (floor version still inside the band)
+    - value: antigravity/1.2.12 (…) — no cli brand segment
+      verdict: admitted on this capture (earlier backend generations 404'd this form; keep the brand)
+  versionNote: >-
+    The installed `agy` auto-updated from 1.5.2 to 1.5.3 mid-capture
+    (246,837,648 bytes; build stamp 1.5.3-6604829099950080; go1.28-20261102-RC00
+    cl/1012564305 +298f53e483, boringcrypto). The per-request `cl=` counter is
+    therefore not discriminated (cl=0 admitted 2026-10-14; 1.4.0 + cl=999748552
+    admitted 2026-10-23; 1.5.3 + cl=1016078699 admitted 2026-11-07). The brand
+    `"antigravity/cli/"` segment and the `aidev_client; os_type; arch; …;
+    auth_method=consumer` anatomy remain the load-bearing identity — the
+    literal `antigravity/cli/{version}` string appears nowhere in the binary
+    image (assembled at runtime from format pieces `os_type=%s` / `cl=%d` /
+    `auth_method=%s` / `"%s/%s (%s)"` adjacent to the `User-Agent` constant in
+    the string table), yet the live form still reads
+    `antigravity/cli/{version} (…)` — the assembled product of those pieces.
+  fullCombination:
+    fact: tracked version 1.5.3 + real build cl=1016078699 + HTTP/2 + Go-shaped TLS hello + h2 framing + the four-header set
+    verdict: admitted end-to-end on 2026-11-07 for account/catalog/quota traffic; inference returned 403 TOS_VIOLATION for this account (see x-risk-control) — the wire identity itself was not rejected.
+  headers:
+    - header: x-goog-api-client
+      verdict: not sent by the real CLI; ignored by the backend. Removed from the nuo profile (2026-10-14) — marker parity with a header the real client never sends is distinguishability debt, not fidelity.
+  bodyShapes:
+    - fact: loadCodeAssist minimal metadata body
+      verdict: admitted; the rich legacy metadata shape is also admitted. nuo mirrors the minimal form.
+
+x-network-fingerprint:
+  summary: >-
+    Wire identity beyond headers: the TLS ClientHello and HTTP/2 framing of
+    `agy` (Go 1.28, boringcrypto). Captured 2026-11-07 on a fresh connection
+    to daily-cloudcode-pa.googleapis.com by peeking the raw ClientHello
+    record (MSG_PEEK, TLS untouched) and decoding the h2 frames before
+    mitmproxy terminated TLS. That capture rode a 1.5.3 build, where every
+    Cloud Code call negotiated h2; since 1.5.9 the identity is per-path
+    (netune ADR-0047, re-confirmed against the 1.5.12 bundle:
+    `codeassistclient.stripHTTP2NextProto` + `isHTTP2NextProto` in the
+    pclntab, `ForceAttemptHTTP2` + `Go-http-client/2.0` strings present).
+    CORRECTED by the decrypted 1.5.12 capture (2026-11-19): the unary lane
+    offers `http/1.1` only AND SO DOES the model-streaming lane; the h2
+    offer, the stock UA and the framing below belong to the Clearcut
+    telemetry lane (play.googleapis.com /log) and the auto-updater only,
+    where every value below was re-verified exactly.
+  provenance: live + bundle
+  transport:
+    unary: http/1.1 (since 1.5.9)
+    stream: http/1.1 (since the observed 1.5.12 wire; corrected)
+    telemetry: h2
+  headerOrder:
+    summary: >-
+      Go's h2 client does not stabilise header order: four permutations of the
+      same four-header set were observed across requests. Pseudo-header order
+      is fixed.
+    pseudoHeaders:
+      - ":authority"
+      - ":method"
+      - ":path"
+      - ":scheme"
+    observedPermutations:
+      - [content-type, authorization, content-length, accept-encoding, user-agent]
+      - [authorization, user-agent, content-type, content-length, accept-encoding]
+      - [authorization, accept-encoding, user-agent]
+      - [user-agent, content-type, authorization, content-length, accept-encoding]
+  http2:
+    settings:
+      - { id: "0x0002", name: ENABLE_PUSH, value: 0 }
+      - { id: "0x0004", name: INITIAL_WINDOW_SIZE, value: 4194304 }
+      - { id: "0x0005", name: MAX_FRAME_SIZE, value: 1048576 }
+      - { id: "0x0006", name: MAX_HEADER_LIST_SIZE, value: 10485760 }
+    connectionWindowUpdate: 1073741824
+    headerTableSize: 4096
+    priorityFrames: none
+    frameBytes: >-
+      SETTINGS len 24: 0002 00000000 | 0004 00400000 | 0005 00100000 |
+      0006 00a00000, then WINDOW_UPDATE len 4 on stream 0: 40000000.
+  tls:
+    legacyVersion: "0x0301"
+    recordVersion: "0x0303"
+    supportedVersions: ["0x0304", "0x0303"]
+    cipherSuites:
+      - { id: "0xc02b", name: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, rustls: true }
+      - { id: "0xc02f", name: TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, rustls: true }
+      - { id: "0xc02c", name: TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, rustls: true }
+      - { id: "0xc030", name: TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, rustls: true }
+      - { id: "0xcca9", name: TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, rustls: true }
+      - { id: "0xcca8", name: TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, rustls: true }
+      - { id: "0xc009", name: TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA, rustls: false }
+      - { id: "0xc013", name: TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA, rustls: false }
+      - { id: "0xc00a", name: TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA, rustls: false }
+      - { id: "0xc014", name: TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA, rustls: false }
+      - { id: "0x1301", name: TLS_AES_128_GCM_SHA256, rustls: true }
+      - { id: "0x1302", name: TLS_AES_256_GCM_SHA384, rustls: true }
+      - { id: "0x1303", name: TLS_CHACHA20_POLY1305_SHA256, rustls: true }
+    extensionOrder:
+      - "0x0000"
+      - "0x000b"
+      - "0xff01"
+      - "0x0017"
+      - "0x0012"
+      - "0x0005"
+      - "0x000a"
+      - "0x000d"
+      - "0x0032"
+      - "0x0010"
+      - "0x002b"
+      - "0x0033"
+    supportedGroups: ["0x11ec", "0x11eb", "0x11ed", "0x001d", "0x0017", "0x0018", "0x0019"]
+    keyShare: [{ group: "0x11ec", bytes: 1216 }, { group: "0x001d", bytes: 32 }]
+    signatureAlgorithms:
+      ["0x0904", "0x0905", "0x0906", "0x0804", "0x0403", "0x0807",
+       "0x0805", "0x0806", "0x0401", "0x0501", "0x0601", "0x0503", "0x0603"]
+    signatureAlgorithmsCert:
+      ["0x0904", "0x0905", "0x0906", "0x0804", "0x0403", "0x0807",
+       "0x0805", "0x0806", "0x0401", "0x0501", "0x0601", "0x0503",
+       "0x0603", "0x0201", "0x0203"]
+    alpn: [h2, http/1.1]
+    sni: present
+    grease: false
+    padding: false
+    ja3: >-
+      771,49195,49199,49196,49200,52393,52392,49161,49171,49162,49172,
+      4865,4866,4867,0,11,65281,23,18,5,10,13,50,16,43,51,
+      4588,4587,4589,29,23,24,25,0
+    ja3Md5: 047514f2ccd8b013647df2d9e189c231
+    ja4: t13d1312h1_7864b4adc6a0_cd1b3511567d_7117e252e3bb
+  nuoImplementation:
+    tlsProfileUnary: netune::Preset::AntigravityCliUnary ("antigravity-cli-unary")
+    tlsProfileStream: netune::Preset::AntigravityCliStream ("antigravity-cli-stream")
+    http2Fingerprint: netune_http2::H2Fingerprint::go() ("go-nethttp", paired via H2Registry::default_for_tls)
+    selection: >-
+      providers/google-antigravity stamps the unary profile
+      (`antigravity_tls_profile(is_stream)` resolves to it for both lanes
+      since the decrypted 1.5.12 capture) on every Cloud Code inference,
+      retry, loadCodeAssist, onboardUser, retrieveUserQuotaSummary and
+      fetchAvailableModels request. The name pairs with no h2 connection
+      profile, so the transport routes it to the process-wide HTTP/1.1-only
+      netune client — which since this revision also pairs the
+      `antigravity-cli` HTTP/1.1 wire profile (Go header order, Title-Case,
+      gzip offer, port-free Host) and enables netune's transparent gzip
+      decode. The `antigravity-cli-stream` preset stays registered as the
+      h2 telemetry lane identity, unused by the inference path. netune keys
+      its connection pool on the profile name, so a profiled request never
+      reuses a default-identity socket. The header User-Agent is the
+      branded `antigravity/cli/1.5.12` UA on every lane; a relay-configured
+      UA is respected everywhere. The envelope body carries the brand echo
+      `antigravity` in `userAgent`, plus `requestId`
+      (`agent/{uuid-v4}/{epoch-ms}/{uuid-v4}/{counter}`) and
+      `requestType: "agent"` on inference turns.
+    residualDivergences:
+      - >-
+        None on the TLS layer for the owned-engine path: netune's
+        `antigravity-cli-*` presets feed the owned `netune-tls` engine, whose
+        serialized ClientHello was byte-diffed against the captured 1.5.12
+        hello — cipher order, extension order and payloads (including the
+        fifteen-scheme `signatureAlgorithmsCert` with its SHA-1 tail) all
+        match; only the per-connection randoms, session id and key-share
+        bodies differ, as they must.
+      - >-
+        The model-streaming upload is `Content-Length` framed in nuo today,
+        where the shipped CLI streams the request body chunked
+        (`Transfer-Encoding: chunked`). The server accepts both framings;
+        netune already streams chunked when a caller supplies a
+        `RequestBody::Stream`.
+      - >-
+        The CLI's agent-runtime internals inside `request` (`labels`,
+        `sessionId`) belong to its cascade bookkeeping. Since the
+        cascade-fidelity work (2026-12-01) nuo emulates them from thread-
+        scoped state (`nuo_protocol::WireCascadeState`): `sessionId` is a
+        stable per-thread negative int64 on the envelope and inside
+        `request` (checkpoint lane included, per the `titleCheckpointTurn`
+        capture), the cascade rotates per user round, and the step counter
+        advances per dispatched turn — see
+        the provider package manifest. Two label values remain
+        single-observation echoes (`model_enum`, `used_claude_conservative`);
+        sidecar requests attach the state through the agent accessors, and
+        requests assembled outside the harness (tests, embedders) still send
+        the legacy shape without these fields.
+    verdict: >-
+      Byte-exact on the decrypted HTTP/1.1 head (order, casing, Host without
+      port, gzip offer) and on the TLS ClientHello via the owned engine; the
+      residual divergence is the request-body framing choice, plus the
+      no-thread-context fallback and the compaction lane noted above.
+
+x-risk-control:
+  summary: >-
+    Observed enforcement of account risk control during the 2026-11-07 capture.
+    The exact shape matters because it distinguishes an account action from a
+    wire-identity rejection.
+  provenance: live
+  observedAt: 2026-11-07
+  status: 403
+  responseShape:
+    code: 403
+    status: PERMISSION_DENIED
+    message: >-
+      This service has been disabled in this account for violation of Terms of
+      Service. Please submit an appeal to continue using this product.
+    details:
+      - "@type": type.googleapis.com/google.rpc.ErrorInfo
+        reason: TOS_VIOLATION
+        domain: cloudcode-pa.googleapis.com
+        metadata:
+          uiMessage: "true"
+          appeal_url: https://forms.gle/hGzM9MEUv2azZsrb9
+          appeal_url_link_text: Submit Appeal
+  enforcementPoint: >-
+    Inference only. On the same credential, loadCodeAssist,
+    fetchAvailableModels, fetchAdminControls, listExperiments,
+    retrieveUserQuotaSummary, fetchUserInfo, writeTrajectoryAcls, and
+    aicode.googleapis.com/v1alpha:fetchConfig all returned 200; only
+    v1internal:streamGenerateContent returned 403 TOS_VIOLATION. The block is
+    therefore an account verdict applied at the inference verb, not a client
+    admission failure.
+  outOfBandChannels:
+    - channel: clearcut
+      endpoint: https://play.googleapis.com/log
+      note: >-
+        HTTP/2 POSTs carrying antigravity_ide_installation_id, client version,
+        os/arch and log events. Runs regardless of inference admission, so it is
+        a separate identity/fingerprint surface.
+    - channel: crash/error reporting
+      note: >-
+        Error reports include Go stack traces; the CLI's error envelope also
+        carries short_error/status/error_code/code_kind/retryable/error_id.
+    - channel: auto-updater
+      endpoint: https://antigravity-cli-auto-updater-974169037036.us-central1.run.app
+      note: "Checked on a 15-minute floor (\"Last check was less than 15 minutes ago, skipping update\")."
+  guidance: >-
+    A 403 with reason TOS_VIOLATION is not fixable by changing the User-Agent,
+    TLS profile, or client id — those were all accepted. It is an account-level
+    action; the only in-band response is the appeal link. Keep this
+    distinction when triaging provider failures: wire-identity problems surface
+    as 404/400 at admission, risk-control as this 403 at inference.

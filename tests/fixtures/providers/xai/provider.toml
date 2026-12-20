@@ -1,0 +1,64 @@
+schema_version = 1
+id = "xai"
+name = "xAI"
+version = "0.0.1"
+description = "xAI Grok platform (api.x.ai), API key or SuperGrok OAuth"
+
+root_url = "https://api.x.ai/v1"
+default_protocol = "openai-chat-completions"
+dialect = "standard"
+display_policy = "native"
+responses_state = "stateless"
+retry_profile = "standard"
+
+models = ["grok-4.5", "grok-4.20", "grok-4.3", "grok-build-0.1"]
+
+[[baselines]]
+id = "grok-4.5"
+family = "grok"
+context_window = 256_000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["none", "low", "medium", "high"]
+
+[[baselines]]
+id = "grok-4.20"
+family = "grok"
+context_window = 256_000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["none", "low", "medium", "high"]
+
+[[baselines]]
+id = "grok-4.3"
+family = "grok"
+context_window = 256_000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["none", "low", "medium", "high"]
+
+[[baselines]]
+id = "grok-build-0.1"
+family = "grok"
+context_window = 256_000
+reasoning = "reasoning_content"
+tool_call = true
+vision = true
+effort_levels = ["none", "low", "medium", "high"]
+
+[catalog]
+source = "endpoint"
+shape = "openai"
+
+[auth]
+api_key_env = "XAI_API_KEY"
+
+[auth.oauth]
+flow = "device"
+client_id = "b1a00492-073a-47ea-816f-91616af8f8e5"
+token_url = "https://auth.x.ai/oauth2/token"
+device_url = "https://auth.x.ai/oauth2/device/code"
+scopes = ["openid", "profile", "email", "offline_access", "api:access"]
