@@ -309,11 +309,12 @@ async fn execute_control(
             prompt,
             init_options,
         } => {
+            let project_path = project
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .map(std::path::PathBuf::from);
             match registry
-                .create_session_with_options(
-                    std::path::PathBuf::from(&project),
-                    init_options.unwrap_or_default(),
-                )
+                .create_session_with_options(project_path, init_options.unwrap_or_default())
                 .await
             {
                 Ok(id) => {

@@ -14,7 +14,7 @@ use nuo_agent_tools::memory::{RecalledMemory, RoleMemory};
 use nuo_plugin_host::roles::RolePluginRegistry;
 use nuo_protocol::ResolvedRolePlugin;
 
-/// Role plugin packages from `$XDG_CONFIG_HOME/nuo/roles/<id>/role.toml`.
+/// Role plugin packages from `$XDG_CONFIG_HOME/nuo-server/roles/<id>/role.toml`.
 #[derive(Default)]
 pub struct ProductRoles;
 

@@ -2,7 +2,8 @@
 use crate::{provider_plugins as providers, roles};
 use nuo_persistence::db::PersistenceHandle;
 use nuo_protocol::{
-    PluginKind as Kind, is_valid_role_id, role_plugin::validate_relative_asset_path,
+    PluginConfigSchema, PluginKind as Kind, is_valid_role_id,
+    role_plugin::validate_relative_asset_path,
 };
 use nuo_trust::{Admission, TrustEffect};
 use serde_json::{Value, json};
@@ -107,6 +108,11 @@ pub fn inspect(dir: &Path, kind: Kind, id: &str) -> Result<Package> {
             if !(1..=268435456).contains(&bin.metadata().map_err(error)?.len()) {
                 return Err("invalid executable length".into());
             }
+            // A package that declares configuration must declare it validly:
+            // settings clients render this contract and readiness is computed
+            // from it, so a half-valid schema is refused at install time
+            // rather than surfaced as a broken settings page later.
+            config_schema(&m)?;
             let mut hash = Sha256::new();
             hash.update(b"tool.toml\0");
             hash.update(raw.as_bytes());
@@ -134,6 +140,76 @@ pub fn inspect(dir: &Path, kind: Kind, id: &str) -> Result<Package> {
         manifest: m,
         files,
     })
+}
+
+/// Parse the configuration schema a package manifest declares.
+///
+/// A plugin with no `config` table declares no configuration. A table that
+/// does not deserialize or validate is an error, never silently ignored.
+pub fn config_schema(manifest: &Value) -> std::result::Result<Option<PluginConfigSchema>, String> {
+    let table = match manifest.get("config") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(table) => table.clone(),
+    };
+    let schema: PluginConfigSchema =
+        serde_json::from_value(table).map_err(|e| format!("invalid config schema: {e}"))?;
+    schema.validate()?;
+    Ok(Some(schema))
+}
+
+/// One installed tool package's configuration schema, by plugin id.
+pub fn installed_tool_config_schema(id: &str) -> Option<PluginConfigSchema> {
+    if !is_valid_role_id(id) {
+        return None;
+    }
+    let path = root(Kind::Tool).join(id).join(Kind::Tool.manifest());
+    let raw = fs::read_to_string(&path).ok()?;
+    let manifest: Value = toml::from_str(&raw).ok()?;
+    if manifest["id"] != id {
+        return None;
+    }
+    config_schema(&manifest).ok().flatten()
+}
+
+/// The configuration schemas of every installed tool package, sorted by
+/// plugin id.
+///
+/// Read straight from the installed manifests — no plugin process is started —
+/// so a settings client can render every configurable plugin and the server
+/// can compute readiness without mounting a session. A package that fails to
+/// parse or validate is skipped with a warning: one broken package is
+/// invisible, not fatal.
+pub fn installed_tool_config_schemas() -> Vec<(String, PluginConfigSchema)> {
+    let root = root(Kind::Tool);
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().join(Kind::Tool.manifest()).is_file())
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .filter(|id| is_valid_role_id(id))
+        .collect();
+    ids.sort();
+    let mut schemas = Vec::new();
+    for id in ids {
+        let path = root.join(&id).join(Kind::Tool.manifest());
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(manifest) = toml::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if manifest["id"] != id {
+            continue;
+        }
+        match config_schema(&manifest) {
+            Ok(Some(schema)) => schemas.push((id, schema)),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%id, %error, "tool plugin schema invalid; skipped"),
+        }
+    }
+    schemas
 }
 
 impl Package {

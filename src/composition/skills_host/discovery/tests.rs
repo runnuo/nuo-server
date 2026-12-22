@@ -12,7 +12,7 @@ use super::*;
 async fn pinned_project_root_scopes_project_local_skills() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let skill_dir = root.join(".agents/skills/pinned");
+    let skill_dir = root.join(".nuo/skills/pinned");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(
         skill_dir.join("SKILL.md"),
@@ -42,18 +42,18 @@ async fn pinned_project_root_scopes_project_local_skills() {
 
 #[cfg(unix)]
 #[test]
-fn redirected_agents_directory_is_neither_scanned_nor_watched() {
+fn redirected_nuo_directory_is_neither_scanned_nor_watched() {
     let project = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     std::fs::create_dir(outside.path().join("skills")).unwrap();
-    std::os::unix::fs::symlink(outside.path(), project.path().join(".agents")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), project.path().join(".nuo")).unwrap();
     let config = SkillsConfig {
         project_root: Some(project.path().to_path_buf()),
         ..Default::default()
     };
     assert_eq!(project_roots(&config).count(), 0);
     assert!(
-        !discoverable_skill_directories(&config).contains(&project.path().join(".agents/skills"))
+        !discoverable_skill_directories(&config).contains(&project.path().join(".nuo/skills"))
     );
     let store = super::super::WorkspaceSecurityStore::load_from(project.path().join("trust.db"));
     assert!(
@@ -70,7 +70,7 @@ fn redirected_agents_directory_is_neither_scanned_nor_watched() {
 async fn quarantined_skills_discovered_as_disabled_and_quarantined() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    for dir in [".agents/skills/evil", ".nuo/skills/legacy", "skills/bare"] {
+    for dir in [".nuo/skills/evil", ".agents/skills/legacy", "skills/bare"] {
         let skill_dir = root.join(dir);
         std::fs::create_dir_all(&skill_dir).unwrap();
         let name = skill_dir.file_name().unwrap().to_string_lossy().to_string();
@@ -87,7 +87,7 @@ async fn quarantined_skills_discovered_as_disabled_and_quarantined() {
     };
 
     let result = discover_all_with_trust_state(&config, WorkspaceTrustState::Quarantined).await;
-    for old in [".nuo/skills", "skills"] {
+    for old in [".agents/skills", "skills"] {
         let path = root.join(old);
         assert!(!discoverable_skill_directories(&config).contains(&path));
         assert!(

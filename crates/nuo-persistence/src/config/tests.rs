@@ -625,6 +625,36 @@ fn load_project_mcp_reads_json_and_json_overrides_toml() {
 }
 
 #[test]
+fn load_project_mcp_reads_json_http_url_and_skips_empty_entries() {
+    let root = scratch_project_root();
+    std::fs::write(
+        root.join(".nuo/mcp.json"),
+        r#"{
+                "mcpServers": {
+                    "remote": {
+                        "url": "https://mcp.example.com/v1",
+                        "read_only": true,
+                        "defer_tools": false
+                    },
+                    "invalid": {}
+                }
+            }"#,
+    )
+    .unwrap();
+
+    let mcp = Config::load_project_mcp(&root);
+    assert_eq!(mcp.len(), 1);
+    assert_eq!(
+        mcp["remote"].url.as_deref(),
+        Some("https://mcp.example.com/v1")
+    );
+    assert!(mcp["remote"].command.is_empty());
+    assert!(mcp["remote"].read_only);
+    assert!(!mcp["remote"].defer_tools);
+    assert!(!mcp.contains_key("invalid"));
+}
+
+#[test]
 fn load_project_mcp_is_empty_when_file_absent() {
     let root = scratch_project_root();
     // No config.toml written.
@@ -946,4 +976,29 @@ fn memory_settings_survive_an_unrelated_agent_edit() {
     let saved = Config::load();
     assert_eq!(saved.agent.hard_stop_turns, 25);
     assert_eq!(saved.memory.as_ref(), Some(&memory));
+}
+
+#[test]
+fn execution_limits_round_trip_independently_of_turn_budget() {
+    let _sandbox = sandbox_config_dir();
+    let path = Config::agent_config_file_path();
+    std::fs::write(&path, "[execution]\nmax_concurrent_agents = 0\n").unwrap();
+    let mut config = Config::load();
+    assert_eq!(config.execution.max_concurrent_agents, 0);
+    assert_eq!(config.execution.max_concurrent_tools.get(), 128);
+    assert_eq!(config.agent.hard_stop_turns, 0);
+    config.execution.max_concurrent_agents = 3;
+    config.execution.max_concurrent_tools = 7u16.try_into().unwrap();
+    config.save_domain_files().unwrap();
+    assert_eq!(Config::load().execution, config.execution);
+    for invalid in [
+        "max_concurrent_tools = 0",
+        "max_concurrent_agents = -1",
+        "unknown = 42",
+    ] {
+        assert!(
+            Config::validate_domain_source("agent.toml", &format!("[execution]\n{invalid}\n"))
+                .is_err()
+        );
+    }
 }

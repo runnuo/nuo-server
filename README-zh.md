@@ -19,8 +19,8 @@
 ## 本仓库职责
 
 - `nuo-model-routing` 负责凭据存储、OAuth、模型目录发现和通道选择。
-- `nuo-server` 前台 daemon 二进制与命令分发（`run`、`plugin ...`、`service ...`）。
-- Linux systemd 用户单元渲染、socket activation 捕获、日志/tracing 初始化。
+- `nuo-server` 前台 daemon 二进制与命令分发（`run`、`plugin ...`）。
+- socket activation 捕获、日志/tracing 初始化；systemd 用户单元的渲染与安装由 `scripts/dev/` 部署脚本负责。
 - 将插件 authoring / check / pack / install 分发到 `nuo-plugin-host`。
 - 验证并打包配套的 Server 与 CLI，详见[部署手册](deploy/README.md)。
 
@@ -30,14 +30,16 @@
 
 ## 快速上手
 
-Linux 标准安装使用当前用户的 systemd，详见[安装、升级和回滚](deploy/README.md#systemd)。脚本会构建并安装服务端，注册两个单元，启用套接字并启动服务。
+Linux 标准安装使用当前用户的 systemd，详见[安装、升级和回滚](deploy/README.md#systemd)。脚本会构建并安装服务端、渲染两个单元并重载 systemd；如果服务正在运行则自动重启。
 
 ```bash
-./scripts/dev/build-install-restart.sh
-nuo-server service status
+./scripts/dev/build-and-install.sh            # 默认 dev_fast profile
+./scripts/dev/build-and-install.sh --release  # 发布版 profile
+systemctl --user enable --now nuo-server.socket
+systemctl --user status nuo-server.socket nuo-server.service
 ```
 
-已有固定路径下的服务端程序时，首次注册用 `nuo-server service install`，再用 `nuo-server service start`。停止服务和套接字用 `nuo-server service stop`，重启用 `nuo-server service restart`。前台运行可单独使用 `nuo-server run`。
+部署脚本负责安装和卸载 supervisor 单元；进程生命周期由系统 supervisor 管理（`systemctl --user start|stop|restart|status`）。前台运行可单独使用 `nuo-server run`。
 
 服务启动后会在平台状态目录发布 discovery 记录，并提供本地 IPC 与 WebSocket/HTTP 服务。插件由所属仓库构建并暂存，再通过服务端公开控制面安装与准入：
 
@@ -63,7 +65,6 @@ nuo-server plugin pack DIR --out DEST
 - [架构总览 (Architecture Overview)](docs/explanation/architecture-overview.md)
 - [Wire 协议参考 (Wire Protocol Reference)](docs/reference/wire-protocol.md)
 - [参考文档 (Reference)](docs/reference/index.md)
-- [本地开发 (Local Development)](docs/dev/local-dev.md)
-- [测试 (Testing)](docs/dev/testing.md)
+- [本地验证 (Local Verification)](docs/dev/local-verification.md)
 - [架构决策记录 (ADR)](docs/adr/README.md)
 - [服务端职责划分](docs/dev/subsystems.md)

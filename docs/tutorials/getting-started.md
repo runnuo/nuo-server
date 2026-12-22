@@ -28,7 +28,7 @@ This repository produces the standalone headless `nuo-server` binary. The termin
 ./target/release/nuo-server --port 9800
 ```
 
-On startup, `nuo-server` writes its discovery record and bearer token under the platform state directory (`$XDG_STATE_HOME/nuo/` on Linux) and listens for client connections.
+On startup, `nuo-server` writes its discovery record and bearer token under its own runtime directory (`$XDG_RUNTIME_DIR/nuo-server/` on Linux, falling back to `$XDG_DATA_HOME/nuo-server/`) and listens for client connections.
 
 ---
 

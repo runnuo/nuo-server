@@ -71,6 +71,8 @@ jobs:
         with:
           node-version: 22
       - run: cargo build --locked --bin nuo-server
+      - name: Build is stable (no phantom rebuilds)
+        run: ./scripts/dev/check-build-cache.sh --bin nuo-server
       - run: python3 scripts/check_wire.py
       - run: cargo nextest run --locked --workspace --run-ignored only -E 'binary(integration) | test(regression_guests_open_in_server_sandbox)'
       - run: cargo doc --locked --workspace --no-deps
@@ -81,10 +83,7 @@ jobs:
           export NUO_TEST_SERVER_BIN="$PWD/target/release/nuo-server"
           cargo test --locked --test e2e
           python3 tests/activation.py "$NUO_TEST_SERVER_BIN"
-          tests/uninstall-server.sh "$NUO_TEST_SERVER_BIN"
           tests/author.sh "$NUO_TEST_SERVER_BIN"
-          bash tests/upgrade.sh
-          timeout 90 python3 tests/upgrade_running.py "$NUO_TEST_SERVER_BIN"
           python3 -B tests/recovery.py
           python3 tests/qualification.py --workers 4 --rounds 300
       - run: python3 scripts/release.py

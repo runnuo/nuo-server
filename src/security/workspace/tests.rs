@@ -7,8 +7,8 @@ fn domain_content_is_quarantined_then_invalidated_by_change() {
     let store = WorkspaceSecurityStore::load_from(root.join("state/workspace_security.db"));
     assert_eq!(store.snapshot(root).skills, WorkspaceTrustState::Absent);
 
-    std::fs::create_dir_all(root.join(".agents/skills/demo")).unwrap();
-    std::fs::write(root.join(".agents/skills/demo/SKILL.md"), "one").unwrap();
+    std::fs::create_dir_all(root.join(".nuo/skills/demo")).unwrap();
+    std::fs::write(root.join(".nuo/skills/demo/SKILL.md"), "one").unwrap();
     assert_eq!(
         store.snapshot(root).skills,
         WorkspaceTrustState::Quarantined
@@ -16,7 +16,7 @@ fn domain_content_is_quarantined_then_invalidated_by_change() {
     assert!(store.trust_domain(root, TrustDomain::Skills).unwrap());
     assert_eq!(store.snapshot(root).skills, WorkspaceTrustState::Trusted);
 
-    std::fs::write(root.join(".agents/skills/demo/SKILL.md"), "two").unwrap();
+    std::fs::write(root.join(".nuo/skills/demo/SKILL.md"), "two").unwrap();
     assert_eq!(store.snapshot(root).skills, WorkspaceTrustState::Changed);
 }
 
@@ -32,8 +32,8 @@ fn grant_then_refuse_leaves_each_domain_with_its_own_decision() {
     let store = WorkspaceSecurityStore::load_from(root.join("state/workspace_security.db"));
 
     std::fs::write(root.join("AGENTS.md"), "agents").unwrap();
-    std::fs::create_dir_all(root.join(".agents/skills/demo")).unwrap();
-    std::fs::write(root.join(".agents/skills/demo/SKILL.md"), "skill").unwrap();
+    std::fs::create_dir_all(root.join(".nuo/skills/demo")).unwrap();
+    std::fs::write(root.join(".nuo/skills/demo/SKILL.md"), "skill").unwrap();
     std::fs::create_dir_all(root.join(".nuo/hooks")).unwrap();
     std::fs::write(root.join(".nuo/hooks/h.sh"), "#!/bin/sh\n").unwrap();
 
@@ -179,8 +179,8 @@ fn symlinked_domain_content_cannot_be_trusted() {
     let root = temp.path();
     let outside = root.join("outside-skill.md");
     std::fs::write(&outside, "mutable target").unwrap();
-    std::fs::create_dir_all(root.join(".agents/skills/demo")).unwrap();
-    std::os::unix::fs::symlink(&outside, root.join(".agents/skills/demo/SKILL.md")).unwrap();
+    std::fs::create_dir_all(root.join(".nuo/skills/demo")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join(".nuo/skills/demo/SKILL.md")).unwrap();
 
     let store = WorkspaceSecurityStore::load_from(root.join("state/workspace_security.db"));
     let error = store.trust_domain(root, TrustDomain::Skills).unwrap_err();
@@ -198,8 +198,8 @@ fn domains_are_granted_persisted_and_revoked_independently() {
     let file = root.join("state/workspace_security.db");
     let store = WorkspaceSecurityStore::load_from(file.clone());
 
-    std::fs::create_dir_all(root.join(".agents/skills/demo")).unwrap();
-    std::fs::write(root.join(".agents/skills/demo/SKILL.md"), "skill body").unwrap();
+    std::fs::create_dir_all(root.join(".nuo/skills/demo")).unwrap();
+    std::fs::write(root.join(".nuo/skills/demo/SKILL.md"), "skill body").unwrap();
     std::fs::create_dir_all(root.join(".nuo")).unwrap();
     std::fs::write(root.join(".nuo/mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
     std::fs::write(
@@ -294,8 +294,8 @@ fn denied_domain_lifecycle_and_invalidation() {
     let root = temp.path();
     let store = WorkspaceSecurityStore::load_from(root.join("state/workspace_security.db"));
 
-    std::fs::create_dir_all(root.join(".agents/skills/demo")).unwrap();
-    let skill_file = root.join(".agents/skills/demo/SKILL.md");
+    std::fs::create_dir_all(root.join(".nuo/skills/demo")).unwrap();
+    let skill_file = root.join(".nuo/skills/demo/SKILL.md");
     std::fs::write(&skill_file, "skill content v1").unwrap();
 
     // 1. Initially Quarantined

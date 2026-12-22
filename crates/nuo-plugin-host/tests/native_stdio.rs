@@ -75,7 +75,7 @@ fn exercise_child() {
         id: "test".into(),
         roots: SharedAdditionalRoots::empty(),
         confinement: Default::default(),
-        web: Default::default(),
+        plugin_config: Default::default(),
         resolver: Arc::new(Resolver),
     };
     let rt = tokio::runtime::Builder::new_current_thread()

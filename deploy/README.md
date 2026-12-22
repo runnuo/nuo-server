@@ -56,8 +56,8 @@ cleartext only for literal loopback IP addresses.
 ## Token handling
 
 - A token is generated on every server start and published in the owner-only
-  (`0600`) discovery record at `$NUO_HOME/nuo/instance/server.json` (or
-  `$XDG_RUNTIME_DIR/nuo/server.json` when `NUO_HOME` is unset).
+  (`0600`) discovery record at `$NUO_HOME/nuo-server/instance/server.json` (or
+  `$XDG_RUNTIME_DIR/nuo-server/server.json` when `NUO_HOME` is unset).
 - The token is a single shared credential for the whole control plane. Rotating
   it means restarting the server; clients must be updated with the new value.
 - Clients may pass it as `Authorization: Bearer <token>`; browsers use the
@@ -101,37 +101,40 @@ and set the following limits at the proxy and supervisor.
 
 The standard Linux installation uses the systemd user manager. Run as
 the account that owns the data with `NUO_HOME` unset. From a checkout,
-`./scripts/dev/build-install-restart.sh` builds, installs, registers and
-starts the server. Review the backup procedure below before an upgrade.
-
-For a fresh install with a verified executable at its permanent path on
-PATH, register directly. ExecStart records the absolute executable path.
+`./scripts/dev/build-and-install.sh` builds and installs the binary, renders the
+`deploy/systemd/` templates into `~/.config/systemd/user/` with the absolute
+executable path, reloads systemd, and restarts `nuo-server.service` if it is
+already active. Review the backup procedure below before an upgrade. The
+`nuo-server` binary has no service subcommand and does not render or install
+units; deployment scripts own that contract.
 
 ```bash
-nuo-server service install
-nuo-server service start
-nuo-server service status
+./scripts/dev/build-and-install.sh            # dev_fast profile (default)
+./scripts/dev/build-and-install.sh --release  # shipping profile
+systemctl --user enable --now nuo-server.socket
+systemctl --user status nuo-server.socket nuo-server.service
 systemctl --user is-enabled nuo-server.socket
 journalctl --user -u nuo-server.service -n 50
 ```
 
-Install enables and starts the socket. Start brings up the process immediately.
-The socket listens on loopback port 9800 and the user runtime Unix socket.
-An enabled socket and disabled service are expected. The user manager must
-be running for activation. Stopping only the service allows reactivation.
+Enable the socket on first install so loopback port 9800 and the user runtime
+Unix socket activate the service on demand. An enabled socket and disabled
+service are expected. The user manager must be running for activation. Stopping
+only the service allows reactivation.
 
-| Operation | Host CLI | systemd user manager |
-| --- | --- | --- |
-| Start | `nuo-server service start` | `systemctl --user start nuo-server.service` |
-| Restart | `nuo-server service restart` | `systemctl --user restart nuo-server.service` |
-| Stop both | `nuo-server service stop` | `systemctl --user stop nuo-server.socket nuo-server.service` |
-| Inspect | `nuo-server service status` | `systemctl --user status nuo-server.socket nuo-server.service` |
+| Operation | systemd user manager |
+| --- | --- |
+| Start | `systemctl --user start nuo-server.service` |
+| Restart | `systemctl --user restart nuo-server.service` |
+| Stop both | `systemctl --user stop nuo-server.socket nuo-server.service` |
+| Inspect | `systemctl --user status nuo-server.socket nuo-server.service` |
 
-Use `nuo-server service uninstall` to unregister both units. For a separate
-foreground instance use an isolated `NUO_HOME` and `nuo-server run --port 0`.
-Use `nuo-server plugin --help` for plugin commands. Inventory, installation,
-reload and admission require a running local instance. The host CLI uses
-the shared Wire transport without linking the terminal application.
+Use `./scripts/dev/uninstall.sh` to stop and disable both units, remove the unit
+files and remove the installed executable. For a separate foreground instance
+use an isolated `NUO_HOME` and `nuo-server run --port 0`. Use
+`nuo-server plugin --help` for plugin commands. Inventory, installation, reload
+and admission require a running local instance. The host CLI uses the shared
+Wire transport without linking the terminal application.
 
 `deploy/systemd/nuo-server.service` is a hardened user unit. It runs the server
 in the foreground with `Restart=on-failure` and a 30-second stop budget; set
@@ -167,24 +170,20 @@ previous Server and use the corresponding pair for rollback.
    with permissions intact to a private encrypted destination. Include
    journals, shards, blobs, plugin state and credentials. Keep an independent
    off-host copy. Exclude ephemeral sockets and discovery records.
-3. The local build installer `scripts/dev/build-install-restart.sh` targets
-   the standard user unit layout. It requires Python 3.11+, GNU cp, a
-   reachable user manager and matching XDG settings. It stages the binary,
-   checks unit ownership, stops existing units and keeps a cold data copy
-   beside the data directory. Custom units or paths require a separate
-   supervised rollout. The installer handles the Server only. Its local
-   snapshot excludes config and state and cannot replace the full backup.
+3. The local dev script `scripts/dev/build-and-install.sh` atomically replaces
+   `${PREFIX:-$HOME/.local}/bin/nuo-server`, renders the standard user units,
+   reloads systemd, and restarts `nuo-server.service` when active. It does not
+   perform data snapshots or rollback; take the offline backup in step 2 before
+   upgrading production data. Custom units or paths require a separate
+   supervised rollout.
 4. Keep clients disconnected through readiness. Verify `/readyz`,
    `nuo status --check --json`, history and a controlled turn. A restart rotates
    the remote token. Refresh the secret before resuming remote traffic.
-5. On a failed start the installer attempts to restore prior units, image,
-   data and active state. Inspect the printed recovery directory. Preserve
-   `failed-data` for reconciliation. The automatic restore point is the last
-   cold copy. Writes accepted later require manual reconciliation. If the
-   installer itself was interrupted, keep admission blocked, stop both units,
-   preserve the failed tree, restore the matching backup and binaries, run
-   SQLite integrity checks offline and verify a private restart before use.
-   Expire local recovery directories only after backup and restore validation.
+5. On a failed start or interrupted upgrade, keep admission blocked, stop both
+   units (`systemctl --user stop nuo-server.socket nuo-server.service`),
+   preserve the failed data tree for inspection, restore the matching backup
+   and prior binaries, run SQLite integrity checks offline, and verify a
+   private restart before resuming traffic.
 
 ## Qualification
 

@@ -2,7 +2,7 @@
 
 Package any LLM surface — endpoint and protocol declaration, optional
 declarative OAuth, and optional sandboxed Core WASM hooks — as a directory
-under `$XDG_CONFIG_HOME/nuo/providers/<id>/`.
+under `$XDG_CONFIG_HOME/nuo-server/providers/<id>/`.
 
 Every provider surface is a Provider Plugin. `nuo-server` ships no compiled-in
 provider table; first-party packages live in independent repositories and are
@@ -33,8 +33,7 @@ nuo-server plugin check DIR
 nuo-server plugin pack DIR --out DEST
 ```
 
-Server regression packages live under `tests/fixtures/providers`. See the
-[testing guide](../dev/testing.md) for the offline sandbox suite.
+Server regression packages live under `tests/fixtures/providers`. See the local verification guide (`docs/dev/local-verification.md`) for the offline sandbox suite.
 
 ---
 
@@ -43,7 +42,7 @@ Server regression packages live under `tests/fixtures/providers`. See the
 Each Provider Plugin is a self-contained directory whose name is a strict kebab-case `id`:
 
 ```text
-~/.config/nuo/providers/opencode-go/
+~/.config/nuo-server/providers/opencode-go/
 ├── provider.toml      # Required manifest (schema_version = 1)
 └── plugin.wasm        # Optional Core WASM module (path-contained)
 ```
@@ -59,8 +58,8 @@ Each Provider Plugin is a self-contained directory whose name is a strict kebab-
 schema_version = 1
 id = "opencode-go"
 name = "OpenCode Go"
-version = "0.1.0"
-description = "OpenCode Go multi-protocol subscription relay"
+version = "0.0.1"
+description = "OpenCode Go subscription with live model discovery"
 
 root_url = "https://opencode.ai/zen/go/v1"
 default_protocol = "openai-responses" # openai-chat-completions | openai-responses | anthropic-messages | google-generate-content | google-interactions
@@ -70,11 +69,16 @@ display_policy = "structural"  # native | structural
 responses_state = "stateless"  # stateless | stored
 retry_profile = "relay"        # standard | conservative | relay
 
-models = ["deepseek-v4.1-flash", "deepseek-v4-pro"]
+[session_headers]
+"x-opencode-session" = "{session_id}"
+"x-opencode-client" = "cli"
+"x-opencode-request" = "req_{request_id}"
 
 [catalog]
-source = "endpoint" # endpoint | wasm | none
-shape = "openai"    # openai | anthropic | google
+source = "wasm" # endpoint | wasm | none
+
+[auth]
+api_key_env = "OPENCODE_API_KEY"
 
 # Optional vendor-neutral netune transport profile (default: auto ALPN, stock rustls).
 # Declaring a non-standard transport profile requires explicit Admission.
@@ -83,8 +87,8 @@ shape = "openai"    # openai | anthropic | google
 # tls_profile = "go-tls"      # optional named netune TLS/H2 profile
 # h1_profile = "go-h1"        # optional named netune HTTP/1.1 header profile
 #
-# [transport.unary]
-# http_version = "http1-only" # optional override for control-plane / unary calls
+[transport.unary]
+http_version = "http1-only" # optional override for control-plane / unary calls
 
 # Optional declarative OAuth (wired into nuo_model_routing::auth)
 # [auth.oauth]
@@ -97,10 +101,10 @@ shape = "openai"    # openai | anthropic | google
 # Optional Core WASM extension
 [wasm]
 module = "plugin.wasm"
-hooks = ["fetch_usage"] # fetch_usage | fetch_catalog | exchange_credential | reshape_body | encode_body | sign_request | transform_event
+hooks = ["fetch_catalog", "fetch_usage"] # fetch_usage | fetch_catalog | exchange_credential | reshape_body | encode_body | sign_request | transform_event
 timeout_ms = 15000
 max_memory_bytes = 16777216
-max_fuel = 10000000
+max_fuel = 50_000_000
 
 [permissions]
 allow_domains = ["opencode.ai"]
@@ -131,7 +135,7 @@ Modules compile to `wasm32-unknown-unknown` and run inside Nuo's pure-Rust `wasm
 
 ### Declared Model Baselines
 
-A surface that serves models should say what they are:
+A provider with a static catalog can declare model IDs and their capabilities. OpenCode Go discovers both through its catalog hook.
 
 ```toml
 models = ["acme-large", "acme-small"]
@@ -249,7 +253,7 @@ Currently pipelined protocols: `openai-chat-completions` and
 - `/provider` or `/provider list`: list installed Provider Plugins with their hooks and Admission status.
 - `/provider approve <id>`: approve the plugin's current SHA-256 content digest.
 - `/provider revoke <id>`: revoke admission (fails closed immediately).
-- `/provider reload`: re-scan `$XDG_CONFIG_HOME/nuo/providers/` and sync plugin specs. The installed set is a process snapshot, so a package copied in by another process becomes visible only after this command or a restart — that is the price of never reading and hashing a package on the model path.
+- `/provider reload`: re-scan `$XDG_CONFIG_HOME/nuo-server/providers/` and sync plugin specs. The installed set is a process snapshot, so a package copied in by another process becomes visible only after this command or a restart — that is the price of never reading and hashing a package on the model path.
 
 Pure-declarative plugins (no `[wasm]` and no elevated `[permissions]`) require no Admission approval. Whenever `provider.toml` or `plugin.wasm` changes, its SHA-256 digest shifts and Nuo fails closed (`changed`) until you run `/provider approve <id>` again.
 

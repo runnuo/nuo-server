@@ -8,8 +8,8 @@ pub mod kernel_host;
 pub mod provider_baselines;
 pub mod provider_registry;
 
+pub(crate) mod plugin_config;
 pub mod role_plugins;
 pub mod skills_host;
 pub mod startup;
 pub mod thread_actions;
-pub(crate) mod web;

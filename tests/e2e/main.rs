@@ -10,8 +10,8 @@
 
 mod db_migration;
 mod headless_roundtrip;
+mod plugin;
 mod server_spawn;
-mod service;
 mod smoke;
 mod support;
 

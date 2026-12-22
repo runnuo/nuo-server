@@ -34,9 +34,9 @@ pub struct RemoteSkillIndex {
     pub skills: Vec<RemoteSkillEntry>,
 }
 
-/// Directory where remote skill repos are cached. Resolved via the project's
-/// central XDG `Dirs` so `--cache-dir` / `$XDG_CACHE_HOME` / `NUO_CACHE_DIR`
-/// overrides all land in one place. See.
+/// Directory where remote skill repos are cached. Resolved via the server's
+/// central XDG `Dirs` so `--cache-dir` / `$XDG_CACHE_HOME` /
+/// `NUO_SERVER_CACHE_DIR` overrides all land in one place.
 pub fn remote_cache_root() -> PathBuf {
     paths::get().remote_skills_cache()
 }

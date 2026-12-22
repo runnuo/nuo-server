@@ -14,7 +14,7 @@
 # refuses a staged `Cargo.lock` or a release-shaped version bump while a
 # `[patch]` table is active, and the committed lockfile is verified mechanically
 # by `[INV-WS-01]` in CI. The full procedure is
-# `docs/dev/netune-local-development.md`.
+# `docs/dev/local-verification.md`.
 
 # `netune` / `netune-trace` are consumed from the pinned GitHub tag (root
 # `Cargo.toml`, `[workspace.dependencies]`; the crates.io 0.1.x line is yanked).

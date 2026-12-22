@@ -43,7 +43,7 @@ Documentation is structured into two surfaces separated by a one-way visibility 
                                ▼
 ┌─────────────────────────────────────────────────────────────┐
 │ Engineering Surface (Contributors, Maintainers, Agents)     │
-│ `docs/dev/` (internals, standards, testing runbooks)        │
+│ `docs/dev/` (internals, standards, verification)            │
 │ `docs/adr/` (canonical architectural decision records)      │
 └─────────────────────────────────────────────────────────────┘
 ```

@@ -16,8 +16,9 @@ Build and install the standalone `nuo-server` binary, configure model provider c
 
 ```bash
 cargo build --release --bin nuo-server
-# Or install and register the user service from this checkout:
-./scripts/dev/build-install-restart.sh
+# Or install and register the user service from this checkout
+# (`dev_fast` by default for fast rebuilds; pass `--release` for shipping):
+./scripts/dev/build-and-install.sh
 ```
 
 Verify the binary:
@@ -41,7 +42,7 @@ nuo-server run --port 9800
 
 ### Service Deployment (`deploy/`)
 
-Follow the [Linux systemd installation and lifecycle guide](../../deploy/README.md#systemd). Check both units with `nuo-server service status`.
+Follow the [Linux systemd installation and lifecycle guide](../../deploy/README.md#systemd). Inspect both units with `systemctl --user status nuo-server.socket nuo-server.service`.
 
 Production deployment manifests (such as systemd user units) live under `deploy/`. When running under a service manager or container, run `nuo-server` in the foreground so the supervisor owns restart policy and stdout/stderr logs.
 
@@ -51,9 +52,9 @@ Production deployment manifests (such as systemd user units) live under `deploy/
 
 Nuo is connection-oriented: a thread routes to a named connection, and its model catalog comes from that connection.
 
-- **Static API keys** live in `$XDG_STATE_HOME/nuo/credentials.toml` (mode `0600`) or are referenced by environment variable (`api_key_env`) in `connections.toml`.
-- **OAuth subscription tokens** live in `$XDG_STATE_HOME/nuo/auth.toml` (mode `0600`).
-- Raw secrets never enter `$XDG_CONFIG_HOME/nuo/` or versioned project files.
+- **Static API keys** live in `$XDG_STATE_HOME/nuo-server/credentials.toml` (mode `0600`) or are referenced by environment variable (`api_key_env`) in `connections.toml`.
+- **OAuth subscription tokens** live in `$XDG_STATE_HOME/nuo-server/auth.toml` (mode `0600`).
+- Raw secrets never enter `$XDG_CONFIG_HOME/nuo-server/` or versioned project files.
 
 Example `connections.toml` entry using an environment variable:
 

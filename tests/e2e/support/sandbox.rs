@@ -14,7 +14,7 @@ use crate::support::Result;
 ///
 /// ```text
 /// <root>/
-///   home/nuo/{config,state,data,cache,instance}
+///   home/nuo-server/{config,state,data,cache,instance}
 ///   workspace/
 /// ```
 ///
@@ -34,11 +34,11 @@ impl Sandbox {
         let home = root.path().join("home");
         let workspace = root.path().join("workspace");
         for dir in [
-            home.join("nuo/config"),
-            home.join("nuo/state"),
-            home.join("nuo/data"),
-            home.join("nuo/cache"),
-            home.join("nuo/instance"),
+            home.join("nuo-server/config"),
+            home.join("nuo-server/state"),
+            home.join("nuo-server/data"),
+            home.join("nuo-server/cache"),
+            home.join("nuo-server/instance"),
         ] {
             fs::create_dir_all(&dir)?;
         }
@@ -60,24 +60,24 @@ impl Sandbox {
         &self.workspace
     }
 
-    /// Resolved `<NUO_HOME>/nuo/config` directory.
+    /// Resolved `<NUO_HOME>/nuo-server/config` directory.
     pub fn config_dir(&self) -> PathBuf {
-        self.home.join("nuo/config")
+        self.home.join("nuo-server/config")
     }
 
-    /// Resolved `<NUO_HOME>/nuo/state` directory.
+    /// Resolved `<NUO_HOME>/nuo-server/state` directory.
     pub fn state_dir(&self) -> PathBuf {
-        self.home.join("nuo/state")
+        self.home.join("nuo-server/state")
     }
 
-    /// Resolved `<NUO_HOME>/nuo/data` directory.
+    /// Resolved `<NUO_HOME>/nuo-server/data` directory.
     pub fn data_dir(&self) -> PathBuf {
-        self.home.join("nuo/data")
+        self.home.join("nuo-server/data")
     }
 
     /// Server discovery record.
     pub fn discovery_path(&self) -> PathBuf {
-        self.home.join("nuo/instance/server.json")
+        self.home.join("nuo-server/instance/server.json")
     }
 
     /// Build a `nuo` command with the sandbox environment and workspace cwd.
@@ -86,12 +86,21 @@ impl Sandbox {
         command
             .env("NUO_HOME", &self.home)
             // These take precedence over NUO_HOME and are interpreted as
-            // `nuo`-suffixed roots, not category directories. Remove them
-            // rather than trying to translate an ambient value.
-            .env_remove("NUO_CONFIG_DIR")
-            .env_remove("NUO_STATE_DIR")
-            .env_remove("NUO_DATA_DIR")
-            .env_remove("NUO_CACHE_DIR")
+            // application-suffixed roots, not category directories. Remove
+            // every component's overrides so the ambient shell cannot leak
+            // state into the server or its spawned CLI.
+            .env_remove("NUO_SERVER_CONFIG_DIR")
+            .env_remove("NUO_SERVER_STATE_DIR")
+            .env_remove("NUO_SERVER_DATA_DIR")
+            .env_remove("NUO_SERVER_CACHE_DIR")
+            .env_remove("NUO_CLI_CONFIG_DIR")
+            .env_remove("NUO_CLI_STATE_DIR")
+            .env_remove("NUO_CLI_DATA_DIR")
+            .env_remove("NUO_CLI_CACHE_DIR")
+            .env_remove("NUO_DESKTOP_CONFIG_DIR")
+            .env_remove("NUO_DESKTOP_STATE_DIR")
+            .env_remove("NUO_DESKTOP_DATA_DIR")
+            .env_remove("NUO_DESKTOP_CACHE_DIR")
             .env("HOME", self.root.path())
             .env("NUO_PORT", "0")
             .env("NUO_UPDATE_MANIFEST_URL", "disabled://offline.invalid")

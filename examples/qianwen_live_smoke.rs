@@ -37,8 +37,8 @@ impl Tool for WeatherTool {
         &self,
         _: &nuo_tool_sdk::context::ToolContext,
         _: serde_json::Value,
-    ) -> Result<nuo_tool_sdk::output::ToolOutput, nuo_tool_sdk::error::ToolError> {
-        Ok(nuo_tool_sdk::output::ToolOutput::success(""))
+    ) -> Result<nuo_tool_sdk::ToolOutput, nuo_tool_sdk::error::ToolError> {
+        Ok(nuo_tool_sdk::ToolOutput::success(""))
     }
 }
 

@@ -171,10 +171,34 @@ debug = false
 [profile.test.package.libsqlite3-sys]
 opt-level = 1
 
+# Fast-iteration profile used by `scripts/dev/build-and-install.sh`:
+# incremental and parallel codegen with no LTO, still optimized so local
+# service behavior matches the shipped binary. `profile.release` stays the
+# shipping profile.
+[profile.dev_fast]
+inherits = "release"
+opt-level = 2
+debug = 1
+split-debuginfo = "unpacked"
+incremental = true
+codegen-units = 16
+lto = false
+strip = "none"
+
+[profile.dev_fast.package."*"]
+opt-level = 1
+debug = false
+
+[profile.dev_fast.package.libsqlite3-sys]
+opt-level = 1
+debug = false
+
 [profile.release]
 strip = "symbols"
 lto = "thin"
-codegen-units = 1
+# `codegen-units` stays at the default 16: thin LTO already optimises across
+# codegen units and crates, while `codegen-units = 1` only serialises codegen
+# and roughly doubles release rebuild time.
 
 [target.'cfg(target_os = "linux")'.dependencies]
 socket2 = { version = "0.6", features = ["all"] }

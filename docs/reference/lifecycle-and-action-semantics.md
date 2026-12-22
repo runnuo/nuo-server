@@ -28,8 +28,9 @@
   configured grace budget.
 - A thread round stops via explicit interrupt with a durable `RoundInterrupt`
   reason; omission (not a synthetic message) is the model-facing signal.
-- Process lifecycle is owned by the supervisor: `nuo-server service ...` on
-  Linux, or a foreground supervisor in containers/dev sandboxes.
+- Process lifecycle is owned by the supervisor: systemd user units on Linux,
+  or a foreground supervisor in containers/dev sandboxes. Installation scripts
+  own unit registration; the `nuo-server` binary has no service subcommand.
 
 ## Related
 

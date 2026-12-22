@@ -29,8 +29,8 @@ def check(server, peer):
                     break
                 time.sleep(0.05)
             info = json.loads(record.read_bytes())
-            if info["protocol"] != 49 or not info["local_endpoint"] or "uds_path" in info:
-                raise RuntimeError("expected Wire 49 discovery")
+            if info["protocol"] != 50 or not info["local_endpoint"] or "uds_path" in info:
+                raise RuntimeError("expected Wire 50 discovery")
             if not info["token"] or info["pid"] != daemon.pid or not info["port"]:
                 raise RuntimeError("expected an authenticated test daemon")
             subprocess.run([server, "plugin", "list", "--json"], env=env, cwd=home,

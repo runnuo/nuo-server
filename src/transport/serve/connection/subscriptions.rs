@@ -398,15 +398,9 @@ pub(super) async fn handle_subscribe_frame(
         return MuxControl::Continue;
     }
 
-    let declared_project = sub_project.is_some();
-    let raw_project = sub_project.unwrap_or_else(|| {
-        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
-    });
-    let sub_caller_project = nuo_host::paths::find_project_root(&raw_project);
-
     match env
         .registry
-        .resolve_with_declaration(target, &sub_caller_project, declared_project)
+        .resolve(target, sub_project.as_deref())
         .await
     {
         crate::hosting::registry::ResolveOutcome::Welcome(new_handle) => {

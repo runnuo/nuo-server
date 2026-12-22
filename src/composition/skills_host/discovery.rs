@@ -124,7 +124,7 @@ async fn skill_sources(
         quarantined: false,
     });
 
-    // 2.5 Role-scoped skills ($XDG_DATA_HOME/nuo/roles/<name>/skills).
+    // 2.5 Role-scoped skills ($XDG_DATA_HOME/nuo-server/roles/<name>/skills).
     if let Some(role) = &config.role {
         sources.push(SkillSource::Local {
             root: dirs.role_skills_dir(role),
@@ -158,10 +158,10 @@ pub fn discoverable_skill_directories(config: &SkillsConfig) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let paths_helper = paths::get();
 
-    // 1. User-global nuo skills ($XDG_DATA_HOME/nuo/skills)
+    // 1. User-global nuo skills ($XDG_DATA_HOME/nuo-server/skills)
     dirs.push(paths_helper.user_skills_dir());
 
-    // 1.5 Role-scoped skills ($XDG_DATA_HOME/nuo/roles/<name>/skills)
+    // 1.5 Role-scoped skills ($XDG_DATA_HOME/nuo-server/roles/<name>/skills)
     if let Some(role) = &config.role {
         dirs.push(paths_helper.role_skills_dir(role));
     }

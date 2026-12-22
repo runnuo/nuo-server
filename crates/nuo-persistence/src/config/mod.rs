@@ -2,7 +2,6 @@
 use nuo_host::fsutil;
 use nuo_host::paths;
 mod skills;
-use nuo_protocol::WebConfig;
 pub use skills::SkillsConfig;
 mod mcp;
 pub use mcp::McpServerConfig;
@@ -83,14 +82,18 @@ pub struct Config {
     /// user overrides/additional rules and guard toggles.
     #[serde(default)]
     pub bash_policy: BashPolicyConfig,
-    /// Web-tool behavior (`[web]`): one provider per axis and shared network policy.
+    /// Per-plugin behavior (`[plugins.<id>]`). Each plugin owns its own
+    /// schema; this layer stores whatever keys a plugin declared, flat
+    /// (`"search.provider" = "exa"`), so no platform code names a field.
+    /// Secrets never live here — they belong to `credentials.toml`.
     #[serde(default)]
-    pub web: WebConfig,
+    pub plugins: PluginConfigValues,
     /// Top-level agent behaviour (`[agent]` table):
     /// opt-in hard-stop budget and the doom-loop guard toggle. See [`AgentConfig`]
     /// for the per-field semantics and TOML examples.
     #[serde(default)]
     pub agent: AgentConfig,
+    pub execution: nuo_protocol::ExecutionLimits,
     /// Lifecycle event hooks (`[[hooks]]` array). Each entry fires a
     /// shell command at one lifecycle point; see [`HookSpec`].
     #[serde(default)]
@@ -137,8 +140,9 @@ impl Default for Config {
             permissions: PermissionConfig::default(),
             workspace: WorkspaceConfig::default(),
             bash_policy: BashPolicyConfig::default(),
-            web: WebConfig::default(),
+            plugins: PluginConfigValues::new(),
             agent: AgentConfig::default(),
+            execution: nuo_protocol::ExecutionLimits::default(),
             hooks: Vec::new(),
             tool_variants: ToolVariantsConfig::default(),
             instructions: UserInstructionsConfig::default(),
@@ -223,6 +227,8 @@ struct DomainAgentFile {
     memory: Option<toml::Table>,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent: Option<AgentConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution: Option<nuo_protocol::ExecutionLimits>,
     /// Retired key: context thresholds always follow the active model's
     /// window and are not user-tunable. Accepted (and ignored) so files written
     /// by older builds still load; never written back.
@@ -235,7 +241,7 @@ struct DomainAgentFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     bash_policy: Option<BashPolicyConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    web: Option<WebConfig>,
+    plugins: Option<PluginConfigValues>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skills: Option<SkillsConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -375,6 +381,9 @@ impl Config {
             if let Some(a) = agent_doc.agent {
                 cfg.agent = a;
             }
+            if let Some(limits) = agent_doc.execution {
+                cfg.execution = limits;
+            }
             if agent_doc.context.is_some() {
                 tracing::warn!(
                     "agent.toml `[context]` is retired and ignored: compaction thresholds \
@@ -388,8 +397,8 @@ impl Config {
             if let Some(b) = agent_doc.bash_policy {
                 cfg.bash_policy = b;
             }
-            if let Some(w) = agent_doc.web {
-                cfg.web = w;
+            if let Some(plugins) = agent_doc.plugins {
+                cfg.plugins = plugins;
             }
             if let Some(s) = agent_doc.skills {
                 cfg.skills = s;
@@ -467,11 +476,12 @@ impl Config {
         let agent = DomainAgentFile {
             memory: self.memory.clone(),
             agent: Some(self.agent.clone()),
+            execution: Some(self.execution),
             context: None,
             permissions: Some(self.permissions.clone()),
             workspace: Some(self.workspace.clone()),
             bash_policy: Some(self.bash_policy.clone()),
-            web: Some(self.web.clone()),
+            plugins: (!self.plugins.is_empty()).then(|| self.plugins.clone()),
             skills: Some(self.skills.clone()),
             mcp: Some(self.mcp.clone()),
             hooks: Some(self.hooks.clone()),
@@ -536,7 +546,10 @@ impl Config {
         }
         #[derive(Deserialize)]
         struct ProjectMcpJsonServer {
-            command: String,
+            #[serde(default)]
+            url: Option<String>,
+            #[serde(default)]
+            command: Option<String>,
             #[serde(default)]
             args: Vec<String>,
             #[serde(default, rename = "env")]
@@ -565,13 +578,24 @@ impl Config {
             match serde_json::from_str::<ProjectMcpJson>(&content) {
                 Ok(parsed) => {
                     for (name, entry) in parsed.mcp_servers {
-                        let mut command = Vec::with_capacity(entry.args.len() + 1);
-                        command.push(entry.command);
-                        command.extend(entry.args);
+                        let url = entry.url.filter(|u| !u.trim().is_empty());
+                        let mut command = Vec::new();
+                        if let Some(cmd) = entry.command.filter(|c| !c.trim().is_empty()) {
+                            command.push(cmd);
+                            command.extend(entry.args);
+                        }
+                        if url.is_none() && command.is_empty() {
+                            tracing::warn!(
+                                path = %json_path.display(),
+                                server = %name,
+                                "project .nuo/mcp.json entry has neither `url` nor `command`; skipping"
+                            );
+                            continue;
+                        }
                         servers.insert(
                             name,
                             McpServerConfig {
-                                url: None,
+                                url,
                                 command,
                                 environment: entry.environment,
                                 enabled: entry.enabled,
@@ -601,72 +625,6 @@ impl Config {
             config.sandbox_root = Some(root.clone());
         }
         servers
-    }
-
-    /// Load role-scoped MCP servers from `$XDG_CONFIG_HOME/nuo/roles/<role>/mcp.json`.
-    pub fn load_role_mcp(role: &str) -> HashMap<String, McpServerConfig> {
-        let json_path = paths::get().role_mcp_file(role);
-        let mut servers = HashMap::new();
-        if let Ok(content) = fs::read_to_string(&json_path) {
-            #[derive(Deserialize, Default)]
-            struct RoleMcpJson {
-                #[serde(default, rename = "mcpServers")]
-                mcp_servers: HashMap<String, RoleMcpJsonServer>,
-            }
-            #[derive(Deserialize)]
-            struct RoleMcpJsonServer {
-                command: String,
-                #[serde(default)]
-                args: Vec<String>,
-                #[serde(default, rename = "env")]
-                environment: HashMap<String, String>,
-                #[serde(default = "default_true")]
-                enabled: bool,
-                #[serde(default)]
-                read_only: bool,
-                #[serde(default)]
-                allow_tools: Vec<String>,
-                #[serde(default)]
-                deny_tools: Vec<String>,
-                #[serde(default = "default_true")]
-                defer_tools: bool,
-                #[serde(default = "default_true")]
-                enable_resources: bool,
-            }
-            fn default_true() -> bool {
-                true
-            }
-            if let Ok(parsed) = serde_json::from_str::<RoleMcpJson>(&content) {
-                for (name, entry) in parsed.mcp_servers {
-                    let mut command = Vec::with_capacity(entry.args.len() + 1);
-                    command.push(entry.command);
-                    command.extend(entry.args);
-                    servers.insert(
-                        name,
-                        McpServerConfig {
-                            url: None,
-                            command,
-                            environment: entry.environment,
-                            enabled: entry.enabled,
-                            read_only: entry.read_only,
-                            allow_tools: entry.allow_tools,
-                            deny_tools: entry.deny_tools,
-                            defer_tools: entry.defer_tools,
-                            enable_resources: entry.enable_resources,
-                            sandbox_root: None,
-                        },
-                    );
-                }
-            }
-        }
-        servers
-    }
-
-    /// Merge a role-scoped MCP server set into this config.
-    pub fn merge_role_mcp(&mut self, role_mcp: HashMap<String, McpServerConfig>) {
-        for (name, server) in role_mcp {
-            self.mcp.insert(name, server);
-        }
     }
 
     /// Merge a project-local MCP server set into this (global-origin) config.
@@ -799,6 +757,34 @@ impl Config {
         Self::save_inner(self, false)
     }
 
+    /// Persist one plugin's table (`[plugins.<id>]`) without clobbering a
+    /// concurrent hand-edit of anything else.
+    ///
+    /// Follows the same ownership-based reconciliation as
+    /// [`Self::save_preserving_connection_selection`]: every other table is
+    /// taken verbatim from disk, and only the plugin table this call is
+    /// mutating comes from `self` (absent → removed). The reconciled document
+    /// is folded back into `self`, so the in-memory copy reflects what was
+    /// actually written.
+    pub fn save_plugin_table(&mut self, plugin_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let lock_anchor = Self::client_config_file_path();
+        let _lock = fsutil::FileLock::acquire(&lock_anchor)
+            .map_err(|e| format!("could not lock config file: {e}"))?;
+        let mut out = Config::default();
+        Self::apply_domain_overlays(&mut out);
+        match self.plugins.get(plugin_id) {
+            Some(values) => {
+                out.plugins.insert(plugin_id.to_string(), values.clone());
+            }
+            None => {
+                out.plugins.remove(plugin_id);
+            }
+        }
+        out.save_domain_files()?;
+        self.plugins = out.plugins;
+        Ok(())
+    }
+
     /// Persist config while leaving the on-disk `default_provider` /
     /// `default_model` selection untouched. Used by mutations that are not
     /// selection changes (favorites, provider metadata edits, TUI
@@ -818,7 +804,7 @@ impl Config {
     /// lives on for the server's whole lifetime, while the file can change
     /// under it at any moment. A naive whole-file rewrite therefore resurrects
     /// anything the user deleted — the reported bug: removing
-    /// `[workspace].additional_roots` from `~/.config/nuo/config.toml` while a
+    /// `[workspace].additional_roots` from `~/.config/nuo-server/agent.toml` while a
     /// session was open, then doing anything that saves (a `/models` switch, a
     /// favorite toggle), put the deleted entries straight back.
     ///
@@ -831,8 +817,8 @@ impl Config {
     ///   the disk's, falling back to `self` only when the disk default is
     ///   empty/never set. The runtime is the authority for the value it just
     ///   changed, and each such change is an explicit user action.
-    /// * **User-owned** — every other field (workspace, favorites, web,
-    ///   agent, mcp, hooks, …) is taken verbatim from disk. The disk was
+    /// * **User-owned** — every other field (workspace, favorites,
+    ///   `[plugins.*]`, agent, mcp, hooks, …) is taken verbatim from disk. The disk was
     ///   potentially edited *after* the snapshot was taken, so it is the
     ///   newer truth; a stale snapshot must never overwrite it. Runtime
     ///   mutations of user-owned tables (web settings, favorites, `nuo mcp
@@ -883,22 +869,17 @@ impl Config {
         Ok(())
     }
 
-    /// Primary server server configuration path (`$XDG_CONFIG_HOME/nuo/server.toml`).
+    /// Primary server configuration path (`$XDG_CONFIG_HOME/nuo-server/server.toml`).
     pub fn server_config_file_path() -> PathBuf {
         paths::get().server_config_file()
     }
 
-    /// Primary client configuration path (`$XDG_CONFIG_HOME/nuo/client.toml`).
+    /// Primary client behavior configuration path (`$XDG_CONFIG_HOME/nuo-server/client.toml`).
     pub fn client_config_file_path() -> PathBuf {
         paths::get().client_config_file()
     }
 
-    /// Primary terminal configuration path (`$XDG_CONFIG_HOME/nuo/terminal.toml`).
-    pub fn terminal_config_file_path() -> PathBuf {
-        paths::get().terminal_config_file()
-    }
-
-    /// Primary agent configuration path (`$XDG_CONFIG_HOME/nuo/agent.toml`).
+    /// Primary agent configuration path (`$XDG_CONFIG_HOME/nuo-server/agent.toml`).
     pub fn agent_config_file_path() -> PathBuf {
         paths::get().agent_config_file()
     }

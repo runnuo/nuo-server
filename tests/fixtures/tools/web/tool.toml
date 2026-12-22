@@ -9,7 +9,7 @@ command = ["bin/nuo-tool-web"]
 [permissions]
 confined = true
 network = true
-web_config = true
+config = true
 
 [provides]
 tools = ["read_url", "search_web"]

@@ -222,7 +222,7 @@ struct StoreWiring {
     workspace_security: Arc<WorkspaceSecurityStore>,
     security_snapshot: nuo_protocol::WorkspaceSecuritySnapshot,
     resolved_additional: crate::workspace::roots::ResolvedAdditionalRoots,
-    websearch_shared: nuo_protocol::SharedWebConfig,
+    plugin_config: nuo_protocol::SharedPluginConfig,
     shared_additional_roots: nuo_protocol::SharedAdditionalRoots,
     shared_confinement: nuo_protocol::SharedConfinement,
     background_jobs: crate::jobs::BackgroundJobManager,
@@ -239,7 +239,7 @@ struct BuiltHarness {
     workspace_security: Arc<WorkspaceSecurityStore>,
     shared_additional_roots: nuo_protocol::SharedAdditionalRoots,
     shared_confinement: nuo_protocol::SharedConfinement,
-    websearch_shared: nuo_protocol::SharedWebConfig,
+    plugin_config: nuo_protocol::SharedPluginConfig,
     background_jobs: crate::jobs::BackgroundJobManager,
 }
 
@@ -507,7 +507,7 @@ impl Assembler {
         // automatically hot-reload in place without requiring manual `/trust`.
         //
         // Pin the session's project root into the skills config so the
-        // project-local skill directory (`.agents/skills`) resolves from this
+        // project-local skill directory (`.nuo/skills`) resolves from this
         // session's project — not the server process's cwd, which under the
         // unified server belongs to whichever client first spawned it.
         let mut skills_config = self.config.skills.clone();
@@ -519,7 +519,7 @@ impl Assembler {
         Self::publish_stage(self.phase_sink.as_ref(), nuo_protocol::PrepareStage::Skills);
         let skills_registry =
             Arc::new(super::skills_host::load_local(&skills_config, security).await);
-        // A content-admitted `.agents/skills/<name>/SKILL.md` wins over a same-named
+        // A content-admitted `.nuo/skills/<name>/SKILL.md` wins over a same-named
         // user or remote skill by priority. Surface every newly observed shadow so
         // that prompt injection cannot hide behind normal precedence. Install the
         // sink before background refresh so startup, `/skills reload`, and
@@ -539,7 +539,7 @@ impl Assembler {
                             .with_body(format!(
                                 "Loading {} instead. Project-local skills win by priority; \
                                  if this is unexpected, inspect the project's skill directory \
-                                 (.agents/skills/) or run `/trust deny skills` to refuse them \
+                                 (.nuo/skills/) or run `/trust deny skills` to refuse them \
                                  until they change.",
                                 shadow.winner_source.display()
                             )),
@@ -621,14 +621,11 @@ impl Assembler {
                 "additional workspace root skipped"
             );
         }
-        // Hot-updatable `[web]` handle: the web tools receive the same handle via
-        // the tool context, and `UpdateWebSearchConfig` atomically replaces its
-        // resolved snapshot. Changes reach the next call without a toolset rebuild.
-        let resolved_web = crate::composition::web::resolve_web_config(
-            &self.config.web,
-            &nuo_persistence::config::Credentials::load(),
-        );
-        let websearch_shared = nuo_protocol::SharedWebConfig::new(resolved_web.runtime);
+        // Hot-updatable plugin configuration: one handle for the whole server
+        // instance. The mounted plugins read it and `UpdatePluginConfig`
+        // atomically replaces one plugin's snapshot, so a change reaches the
+        // next call of every session without a toolset rebuild.
+        let plugin_config = crate::composition::plugin_config::shared();
         let (execution_env, shared_additional_roots, shared_confinement): (
             Arc<dyn nuo_protocol::ExecutionEnvironment>,
             nuo_protocol::SharedAdditionalRoots,
@@ -682,8 +679,6 @@ impl Assembler {
         );
         let tool_ctx = {
             let mut builder = ToolFactoryContextBuilder::new();
-            builder.provide(websearch_shared.clone());
-            builder.provide(websearch_shared.get());
             builder.provide(skills_registry.clone());
             // The host's dialogue memory reaches the recall tool as a service
             // the tool holds the port, the product decides where the
@@ -717,7 +712,7 @@ impl Assembler {
             workspace_security,
             security_snapshot,
             resolved_additional,
-            websearch_shared,
+            plugin_config,
             shared_additional_roots,
             shared_confinement,
             background_jobs,
@@ -737,7 +732,7 @@ impl Assembler {
             workspace_security,
             security_snapshot,
             resolved_additional,
-            websearch_shared,
+            plugin_config,
             shared_additional_roots,
             shared_confinement,
             background_jobs,
@@ -766,7 +761,7 @@ impl Assembler {
                 id: current_session_id.clone(),
                 roots: shared_additional_roots.clone(),
                 confinement: shared_confinement.clone(),
-                web: websearch_shared.clone(),
+                plugin_config: plugin_config.clone(),
                 resolver: offstream_reg,
             })
             .await;
@@ -837,6 +832,7 @@ impl Assembler {
         .with_host(agent_kernel_host)
         .with_skills((**skills_registry).clone())
         .build();
+        agent.configure_execution_limits(self.config.execution);
         // Share the live additional-roots handle with the agent so both the
         // model path gate and execution environment stay synchronized across
         // cross-workspace prompts, `/trust`, and `/settings reload`.
@@ -876,7 +872,7 @@ impl Assembler {
         // A child assembles the thread's frozen project context, not today's files
         // ( `[INV-CTXEPOCH-08]`).
         subagent_tool_handle.bind_context_baseline(agent.context_baseline_handle());
-        subagent_tool_handle.bind_execution_policy(agent.execution_policy());
+        subagent_tool_handle.bind_parent_execution(&agent);
         // Every subagent opens its own session beneath this one, so its transcript is
         // durable while it runs and the mid-turn projection gate has a real target.
         // Without this a child ran session-free: no crash recovery, and no way for
@@ -947,7 +943,7 @@ impl Assembler {
         // independent axes. Opening a path grants none of them.
         // `.nuo/config.toml` may declare `[mcp.*]` servers (which execute
         // processes) and `[[hooks]]` entries (which run shell commands at lifecycle
-        // points); its `.agents/skills` tree injects project-authored prompt text
+        // points); its `.nuo/skills` tree injects project-authored prompt text
         // (skills can also shadow the user's own same-named skills by
         // priority). `.nuo/commands` is not read: no loader ships, and the security model
         // §7.2 records it as an excluded source. Loading those automatically from a
@@ -1030,7 +1026,7 @@ impl Assembler {
             workspace_security,
             shared_additional_roots,
             shared_confinement,
-            websearch_shared,
+            plugin_config,
             background_jobs,
         }
     }
@@ -1315,7 +1311,7 @@ impl Assembler {
             workspace_security,
             shared_additional_roots,
             shared_confinement,
-            websearch_shared,
+            plugin_config,
             background_jobs,
         } = built;
         let McpWiring {
@@ -1385,7 +1381,7 @@ impl Assembler {
             open_picker_on_start: self.open_picker_on_start,
             token_ledger: token_ledger.clone(),
             extra_commands: Arc::new(crate::handlers::slash_handler::SlashCommandRegistry::new()),
-            websearch_shared,
+            plugin_config,
             background_jobs,
             _teardown_guard: self.teardown_guard,
         });

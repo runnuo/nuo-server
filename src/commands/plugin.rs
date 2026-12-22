@@ -85,7 +85,7 @@ async fn owner_control(request: ControlRequest) -> Result<String, Box<dyn std::e
     let server = tokio::task::spawn_blocking(nuo_host::discovery::read_live_record)
         .await?
         .ok_or(
-            "no running local server. Start it with nuo-server run or nuo-server service start",
+            "no running local server. Start it with `nuo-server run` or through your service supervisor",
         )?;
     let endpoint = server
         .local_endpoint

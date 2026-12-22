@@ -52,7 +52,7 @@ class Provider(BaseHTTPRequestHandler):
 
 
 def configure(home, port):
-    config, state = home / "nuo/config", home / "nuo/state"
+    config, state = home / "nuo-server/config", home / "nuo-server/state"
     config.mkdir(parents=True)
     state.mkdir()
     (config / "model_providers.toml").write_text(f'''version = 1
@@ -85,7 +85,7 @@ def cli(home, *args):
 def daemon(home):
     proc = subprocess.Popen(**command(home, SERVER, "--port", "0"), stdout=subprocess.DEVNULL)
     try:
-        record = home / "nuo/instance/server.json"
+        record = home / "nuo-server/instance/server.json"
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if proc.poll() is not None:
@@ -147,7 +147,7 @@ def exercise(home, args):
             peak_rss = max(peak_rss, rss_kib)
             peak_fds = max(peak_fds, fds)
             try:
-                wal_bytes = (home / "nuo/data/nuo.db-wal").stat().st_size
+                wal_bytes = (home / "nuo-server/data/nuo.db-wal").stat().st_size
             except FileNotFoundError:
                 wal_bytes = 0
             peak_wal = max(peak_wal, wal_bytes)
@@ -169,8 +169,8 @@ def exercise(home, args):
         if ids(home) != before:
             raise RuntimeError("acknowledged threads changed after crash")
     copy = home.parent / "restored"
-    shutil.copytree(home / "nuo", copy / "nuo", ignore=shutil.ignore_patterns("instance", "cache"))
-    db = copy / "nuo/data/nuo.db"
+    shutil.copytree(home / "nuo-server", copy / "nuo-server", ignore=shutil.ignore_patterns("instance", "cache"))
+    db = copy / "nuo-server/data/nuo.db"
     with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
         if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise RuntimeError("restored database failed integrity_check")

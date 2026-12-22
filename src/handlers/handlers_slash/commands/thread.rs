@@ -144,7 +144,9 @@ pub(crate) async fn role(mut env: SlashEnv<'_>, name: &str, args: &str, parts: &
 
             if !registry.is_empty() {
                 lines.push(String::new());
-                lines.push("  Role plugins (~/.config/nuo/roles/<id>/role.toml):".to_string());
+                lines.push(
+                    "  Role plugins (~/.config/nuo-server/roles/<id>/role.toml):".to_string(),
+                );
                 for (id, plugin) in &registry.plugins {
                     let m = &plugin.manifest;
                     let desc = m.description.as_deref().unwrap_or(m.name.as_str());

@@ -18,9 +18,9 @@
 
 ## What This Repository Owns
 
-- `nuo-server` foreground daemon binary and CLI dispatch (`run`, `plugin ...`, `service ...`).
+- `nuo-server` foreground daemon binary and CLI dispatch (`run`, `plugin ...`).
 - **nuo-model-routing** — server crate for credential storage, OAuth, catalog discovery and channel selection.
-- Linux systemd user-unit rendering, socket activation capture, tracing/log initialization.
+- socket activation capture and tracing/log initialization; the `scripts/dev/` deployment scripts render and install systemd user units.
 - Plugin authoring/check/pack/install dispatch into `nuo-plugin-host`.
 - Server and CLI release verification, packaging and [deployment](deploy/README.md).
 
@@ -33,14 +33,16 @@ spending limits and prior usage before enabling budgeted connections.
 
 ## Quick Start
 
-The standard Linux install uses [systemd user units](deploy/README.md#systemd). The installer builds and installs the host, registers both units, enables the socket and starts the service.
+The standard Linux install uses [systemd user units](deploy/README.md#systemd). The installer builds and installs the host, renders both units, reloads systemd, and restarts the service if it is already active.
 
 ```bash
-./scripts/dev/build-install-restart.sh
-nuo-server service status
+./scripts/dev/build-and-install.sh            # dev_fast profile (default)
+./scripts/dev/build-and-install.sh --release  # shipping profile
+systemctl --user enable --now nuo-server.socket
+systemctl --user status nuo-server.socket nuo-server.service
 ```
 
-For an existing binary at its final path, use `nuo-server service install` and `nuo-server service start`. Use `nuo-server service stop` to stop both units and `nuo-server service restart` to restart. For foreground operation use `nuo-server run` instead.
+Deployment scripts install and remove the supervisor units. Process lifecycle belongs to the OS supervisor (`systemctl --user start|stop|restart|status`). For foreground operation use `nuo-server run`.
 
 The server publishes its discovery record under the platform state directory and serves local IPC plus WebSocket/HTTP. Plugins are built and staged by their owning repository, then installed and admitted through the server's public control plane:
 
@@ -66,7 +68,6 @@ nuo-server plugin pack DIR --out DEST
 - [Architecture Overview](docs/explanation/architecture-overview.md)
 - [Wire Protocol Reference](docs/reference/wire-protocol.md)
 - [Reference](docs/reference/index.md)
-- [Local Development](docs/dev/local-dev.md)
-- [Testing](docs/dev/testing.md)
+- [Local Verification](docs/dev/local-verification.md)
 - [Architectural Decision Records](docs/adr/README.md)
 - [Server package boundaries](docs/dev/subsystems.md)

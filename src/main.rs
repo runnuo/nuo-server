@@ -9,7 +9,7 @@ mod activation;
 mod cli;
 mod commands;
 use cli::{ServerCli, help_text, parse_args};
-use commands::{plugin, service};
+use commands::plugin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -86,7 +86,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         [cmd, rest @ ..] if cmd == "plugin" => return plugin::run(rest),
-        [cmd, rest @ ..] if cmd == "service" => return service::run(rest),
         [cmd] if cmd == "--print-protocol-version" => {
             println!("{}", nuo_protocol::PROTOCOL_VERSION);
             return Ok(());
@@ -97,10 +96,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         [cmd] if cmd == "--print-discovery-path" => {
             println!("{}", serve_discovery::global_discovery_path().display());
-            return Ok(());
-        }
-        [cmd, kind] if cmd == "--print-systemd-unit" => {
-            print!("{}", service::render_systemd_unit(kind)?);
             return Ok(());
         }
         _ => {}

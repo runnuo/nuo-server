@@ -24,7 +24,7 @@ fn nuo_binary() -> PathBuf {
 }
 
 fn discovery_path(root: &Path) -> PathBuf {
-    root.join("nuo").join("instance").join("server.json")
+    root.join("nuo-server").join("instance").join("server.json")
 }
 
 /// Inheritance invariant plus detachment invariant:
@@ -178,11 +178,11 @@ async fn thread_rm_all_purges_every_hosted_thread_through_the_cli() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let _paths = nuo_host::paths::TestDirsGuard::install(nuo_host::paths::Dirs {
-        config_dir: home.join("nuo/config"),
-        state_dir: home.join("nuo/state"),
-        data_dir: home.join("nuo/data"),
-        cache_dir: home.join("nuo/cache"),
-        runtime_dir: Some(home.join("nuo/instance")),
+        config_dir: home.join("nuo-server/config"),
+        state_dir: home.join("nuo-server/state"),
+        data_dir: home.join("nuo-server/data"),
+        cache_dir: home.join("nuo-server/cache"),
+        runtime_dir: Some(home.join("nuo-server/instance")),
     });
     let project = tmp.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
@@ -204,7 +204,7 @@ async fn thread_rm_all_purges_every_hosted_thread_through_the_cli() {
 
     // Publish the record the client discovers. The pid is this test process:
     // it is the process actually serving `port` from the in-process server.
-    let instance_dir = home.join("nuo").join("instance");
+    let instance_dir = home.join("nuo-server").join("instance");
     std::fs::create_dir_all(&instance_dir).unwrap();
     let record = nuo_wire_server::serve_discovery::Discovery {
         pid: std::process::id(),
@@ -295,18 +295,18 @@ async fn thread_ls_and_rm_are_role_scoped_and_durable() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let _paths = nuo_host::paths::TestDirsGuard::install(nuo_host::paths::Dirs {
-        config_dir: home.join("nuo/config"),
-        state_dir: home.join("nuo/state"),
-        data_dir: home.join("nuo/data"),
-        cache_dir: home.join("nuo/cache"),
-        runtime_dir: Some(home.join("nuo/instance")),
+        config_dir: home.join("nuo-server/config"),
+        state_dir: home.join("nuo-server/state"),
+        data_dir: home.join("nuo-server/data"),
+        cache_dir: home.join("nuo-server/cache"),
+        runtime_dir: Some(home.join("nuo-server/instance")),
     });
     let project = tmp.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
     // The plugin id must not collide with a built-in role id or a /role
     // subcommand; `RolePluginManifest::validate` rejects reserved ids.
     let reviewer_role_dir = home
-        .join("nuo")
+        .join("nuo-server")
         .join("config")
         .join("roles")
         .join("code-reviewer");
@@ -355,7 +355,7 @@ async fn thread_ls_and_rm_are_role_scoped_and_durable() {
     let port = handle.startup.port.take().unwrap().await.unwrap().unwrap();
     let _ = handle;
 
-    let instance_dir = home.join("nuo").join("instance");
+    let instance_dir = home.join("nuo-server").join("instance");
     std::fs::create_dir_all(&instance_dir).unwrap();
     let record = nuo_wire_server::serve_discovery::Discovery {
         pid: std::process::id(),
@@ -463,11 +463,11 @@ async fn thread_stop_keeps_history_but_rm_deletes_it() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let _paths = nuo_host::paths::TestDirsGuard::install(nuo_host::paths::Dirs {
-        config_dir: home.join("nuo/config"),
-        state_dir: home.join("nuo/state"),
-        data_dir: home.join("nuo/data"),
-        cache_dir: home.join("nuo/cache"),
-        runtime_dir: Some(home.join("nuo/instance")),
+        config_dir: home.join("nuo-server/config"),
+        state_dir: home.join("nuo-server/state"),
+        data_dir: home.join("nuo-server/data"),
+        cache_dir: home.join("nuo-server/cache"),
+        runtime_dir: Some(home.join("nuo-server/instance")),
     });
     let project = tmp.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
@@ -498,7 +498,7 @@ async fn thread_stop_keeps_history_but_rm_deletes_it() {
     let port = handle.startup.port.take().unwrap().await.unwrap().unwrap();
     let _ = handle;
 
-    let instance_dir = home.join("nuo").join("instance");
+    let instance_dir = home.join("nuo-server").join("instance");
     std::fs::create_dir_all(&instance_dir).unwrap();
     let record = nuo_wire_server::serve_discovery::Discovery {
         pid: std::process::id(),
@@ -570,7 +570,7 @@ async fn real_server_fails_fast_on_tampered_database_checksum() {
     let _serial = crate::support::serial();
     let own = tempfile::tempdir().unwrap();
     let own_root = own.path().to_path_buf();
-    let db_path = own_root.join("nuo").join("data").join("nuo.db");
+    let db_path = own_root.join("nuo-server").join("data").join("nuo.db");
     std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
     nuo_persistence::db::migrations::test_fixtures::create_nuo_db_at_version(&db_path, 1, None)
         .unwrap();
@@ -614,7 +614,7 @@ async fn real_server_migrates_v1_database_with_backup_and_reaches_ready() {
     let _serial = crate::support::serial();
     let own = tempfile::tempdir().unwrap();
     let own_root = own.path().to_path_buf();
-    let db_path = own_root.join("nuo").join("data").join("nuo.db");
+    let db_path = own_root.join("nuo-server").join("data").join("nuo.db");
     std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
     nuo_persistence::db::migrations::test_fixtures::create_nuo_db_at_version(&db_path, 1, None)
         .unwrap();

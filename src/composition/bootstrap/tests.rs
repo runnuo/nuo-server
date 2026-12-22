@@ -630,8 +630,8 @@ async fn test_session_teardown_releases_shared_fs_watcher_and_mcp_runtime() {
 
     let tmp_a = tempdir().unwrap();
     let tmp_b = tempdir().unwrap();
-    std::fs::create_dir_all(tmp_a.path().join(".agents/skills")).unwrap();
-    std::fs::create_dir_all(tmp_b.path().join(".agents/skills")).unwrap();
+    std::fs::create_dir_all(tmp_a.path().join(".nuo/skills")).unwrap();
+    std::fs::create_dir_all(tmp_b.path().join(".nuo/skills")).unwrap();
 
     // Single shared FsWatcher hub (simulating ThreadRegistry's server-wide hub).
     let hub = nuo_host::FsWatcher::new(Duration::from_millis(50)).unwrap();
@@ -706,11 +706,11 @@ async fn test_session_teardown_releases_shared_fs_watcher_and_mcp_runtime() {
     // `assemble` returns (the workspace-config watcher subscribes from its own
     // task), and a cross-session total taken before that lands reads one short.
     assert!(
-        !hub.is_watching(tmp_a.path().join(".agents/skills")),
+        !hub.is_watching(tmp_a.path().join(".nuo/skills")),
         "session A's own skill root must be unwatched after cancel"
     );
     assert!(
-        hub.is_watching(tmp_b.path().join(".agents/skills")),
+        hub.is_watching(tmp_b.path().join(".nuo/skills")),
         "session B's skill root must survive session A's teardown"
     );
 

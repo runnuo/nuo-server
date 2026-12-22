@@ -2,7 +2,7 @@
 //! evaluation.
 //!
 //! Roles are self-contained declarative package directories under
-//! `$XDG_CONFIG_HOME/nuo/roles/<role-id>/`:
+//! `$XDG_CONFIG_HOME/nuo-server/roles/<role-id>/`:
 //!
 //! ```text
 //! roles/<role-id>/
@@ -137,14 +137,14 @@ pub struct RolePluginRegistry {
 }
 
 impl RolePluginRegistry {
-    /// Discover all valid Role Plugins under `$XDG_CONFIG_HOME/nuo/roles/`.
+    /// Discover all valid Role Plugins under `$XDG_CONFIG_HOME/nuo-server/roles/`.
     /// Absent directory = empty registry. Invalid packages are logged and skipped.
     pub fn load() -> Self {
         let dir = nuo_host::paths::get().roles_dir();
         Self::load_from_dir(&dir)
     }
 
-    /// Load a single Role Plugin by `role_id` from `$XDG_CONFIG_HOME/nuo/roles/<role_id>/`
+    /// Load a single Role Plugin by `role_id` from `$XDG_CONFIG_HOME/nuo-server/roles/<role_id>/`
     /// without scanning or hashing unrelated plugin directories.
     #[must_use]
     pub fn load_one(role_id: &str) -> Option<ResolvedRolePlugin> {

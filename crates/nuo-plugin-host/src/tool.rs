@@ -8,7 +8,9 @@
 
 use crate::lifecycle::{self, Executable};
 use futures::StreamExt;
-use nuo_protocol::{PluginKind, SharedAdditionalRoots, SharedConfinement, SharedWebConfig};
+use nuo_protocol::{
+    PluginConfigSchema, PluginKind, SharedAdditionalRoots, SharedConfinement, SharedPluginConfig,
+};
 use nuo_tool_sdk::plugin_protocol::{
     TOOL_HOST_PROTOCOL_VERSION, ToolAvailabilityRule, ToolDescriptor, ToolHostFrame as Frame,
     ToolHostNotification, ToolHostOutcome, ToolHostRequest as Request,
@@ -18,7 +20,7 @@ use nuo_tool_sdk::{
     InputPrompt, PreviewResult, ScopeTarget, Tool, ToolAccesses, ToolContext, ToolError,
     ToolInvocation, ToolOutput, ToolScope, ToolSet, ToolStream, VirtualFileResolver,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::AsyncWriteExt,
@@ -39,7 +41,10 @@ pub struct ToolPluginSession {
     pub id: String,
     pub roots: SharedAdditionalRoots,
     pub confinement: SharedConfinement,
-    pub web: SharedWebConfig,
+    /// Resolved configuration of every plugin that declares a schema. A
+    /// plugin receives only its own entry, and only when its manifest grants
+    /// the `config` permission.
+    pub plugin_config: SharedPluginConfig,
     pub resolver: Arc<dyn VirtualFileResolver>,
 }
 
@@ -141,9 +146,14 @@ struct Broker {
     exe: Arc<Executable>,
     session: ToolPluginSession,
     io: Mutex<Option<Process>>,
+    /// The package's declared configuration schema, when it has one. Parsed
+    /// once at mount from the admitted manifest; readiness and timeout rules
+    /// are evaluated against it and the live resolved configuration.
+    config_schema: Option<PluginConfigSchema>,
 }
 
 fn describe_call(
+    plugin_id: &str,
     permissions: &Value,
     session: &ToolPluginSession,
     ctx: &ToolContext,
@@ -157,19 +167,15 @@ fn describe_call(
             roots.push(path);
         }
     }
-    let web_config = (permissions["web_config"] == true).then(|| {
-        let web = session.web.get();
-        json!({
-            "behavior": web.behavior,
-            "search_credential": web.search_credential.as_ref().map(|s| s.expose_secret()),
-            "reader_credential": web.reader_credential.as_ref().map(|s| s.expose_secret()),
-        })
-    });
+    // The plugin's own schema decides what these keys mean; the host forwards
+    // the resolved map verbatim and never inspects a field.
+    let plugin_config =
+        (permissions["config"] == true).then(|| session.plugin_config.get(plugin_id).wire());
     ToolInvocationMeta {
         session_id: Some(session.id.clone()),
         workspace_roots: roots,
         confined: session.confinement.is_confined(),
-        web_config,
+        plugin_config,
         has_vfs_host: permissions["fs_read"] == true,
     }
 }
@@ -269,7 +275,7 @@ impl MountedTool {
         self.broker.check_admission().await?;
         let permissions = self.broker.exe.package.manifest["permissions"].clone();
         let session = self.broker.session.clone();
-        let context = describe_call(&permissions, &session, ctx);
+        let context = describe_call(&self.broker.exe.package.id, &permissions, &session, ctx);
         let expected_name = self.name().to_string();
         let arguments = call.arguments.clone();
         let input = call.input.clone();
@@ -427,25 +433,48 @@ impl Tool for MountedTool {
     }
 
     fn is_available(&self) -> bool {
-        match self.descriptor.availability {
+        match &self.descriptor.availability {
             ToolAvailabilityRule::Always => true,
-            ToolAvailabilityRule::WebSearch => self.broker.session.web.get().search_available(),
-            ToolAvailabilityRule::WebReader => self.broker.session.web.get().reader_available(),
+            ToolAvailabilityRule::ConfigReady { group } => {
+                let Some(schema) = self.broker.config_schema.as_ref() else {
+                    // A package that declares a readiness rule without a
+                    // schema can never be ready: failing closed keeps a
+                    // mis-declared tool out of the model's reach.
+                    return false;
+                };
+                let config = self
+                    .broker
+                    .session
+                    .plugin_config
+                    .get(&self.broker.exe.package.id);
+                schema.group_ready(&config, group)
+            }
         }
     }
 
     fn timeout(&self) -> Option<Duration> {
         match &self.descriptor.timeout_rule {
             ToolTimeoutRule::Fixed => self.descriptor.timeout(),
-            ToolTimeoutRule::WebRequest { grace_ms } => {
-                let web = self.broker.session.web.get();
-                Some(web.behavior.tool_timeout() + Duration::from_millis(*grace_ms))
+            ToolTimeoutRule::ConfigTimeout { field, grace_ms } => {
+                let schema = self.broker.config_schema.as_ref()?;
+                let config = self
+                    .broker
+                    .session
+                    .plugin_config
+                    .get(&self.broker.exe.package.id);
+                schema
+                    .bounded_number(&config, field)
+                    .map(|secs| Duration::from_secs_f64(secs) + Duration::from_millis(*grace_ms))
             }
         }
     }
 
     fn requires_user(&self) -> bool {
         self.descriptor.requires_user
+    }
+
+    fn display(&self) -> Option<nuo_tool_sdk::ToolDisplaySpec> {
+        self.descriptor.presentation.clone()
     }
 
     fn requires_vision(&self) -> bool {
@@ -478,7 +507,12 @@ impl Tool for MountedTool {
         }
         let session = self.broker.session.clone();
         let permissions = self.broker.exe.package.manifest["permissions"].clone();
-        let context = describe_call(&permissions, &session, &ToolContext::default());
+        let context = describe_call(
+            &self.broker.exe.package.id,
+            &permissions,
+            &session,
+            &ToolContext::default(),
+        );
         match self
             .request(
                 &ToolContext::default(),
@@ -538,7 +572,7 @@ impl Tool for MountedTool {
 
 /// Mount every installed, admitted Tool Plugin for one session.
 ///
-/// Packages are scanned from `$XDG_CONFIG_HOME/nuo/tools/`, independently of the
+/// Packages are scanned from `$XDG_CONFIG_HOME/nuo-server/tools/`, independently of the
 /// role registry; the active role narrows visibility through `ToolSelection`.
 /// A package that fails Admission, initialization, or descriptor validation is
 /// skipped with a warning, never partially mounted.
@@ -574,10 +608,31 @@ pub async fn mount(session: ToolPluginSession) -> ToolSet {
                 continue;
             }
         };
+        let config_schema = match lifecycle::config_schema(&exe.package.manifest) {
+            Ok(schema) => schema,
+            Err(error) => {
+                tracing::warn!(%id, %error, "tool plugin schema invalid; skipped");
+                continue;
+            }
+        };
+        if let Some(schema) = &config_schema {
+            // A package installed after the session bootstrapped has no entry
+            // in the shared handle yet; seed its schema defaults so the plugin
+            // never runs on a half-empty map. Seeding keeps revision 0, which
+            // is the revision a settings client reads for it.
+            session.plugin_config.ensure(
+                &id,
+                nuo_protocol::PluginRuntimeConfig {
+                    values: schema.defaults(),
+                    secrets: std::collections::BTreeMap::new(),
+                },
+            );
+        }
         let broker = Arc::new(Broker {
             exe: Arc::new(exe),
             session: session.clone(),
             io: Mutex::new(Some(process)),
+            config_schema,
         });
         for descriptor in descriptors {
             if tools.variants_of(&descriptor.name).is_some() {

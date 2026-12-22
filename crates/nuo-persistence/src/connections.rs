@@ -18,7 +18,7 @@
 //! the same provider never duplicate or drift a channel set, and the app never
 //! persists production data it can re-derive.
 //!
-//! Stored in `$XDG_STATE_HOME/nuo/connections.toml` — a program-managed
+//! Stored in `$XDG_STATE_HOME/nuo-server/connections.toml` — a program-managed
 //! state file, separate from the user-edited `config.toml`. [`Connections::save`]
 //! and [`Connections::load`] share one schema: there is no separate legacy decode
 //! struct, so a field can never be emitted by the writer yet rejected by the

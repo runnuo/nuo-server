@@ -336,7 +336,7 @@ pub fn endpoint_for(_dialect: ProviderDialect, root: &ApiRoot, protocol: WirePro
     }
 }
 
-/// Installed Provider Plugin specs (`$XDG_CONFIG_HOME/nuo/providers/<id>/provider.toml`).
+/// Installed Provider Plugin specs (`$XDG_CONFIG_HOME/nuo-server/providers/<id>/provider.toml`).
 static PLUGIN_SPECS: RwLock<std::collections::BTreeMap<String, Arc<ModelProviderSpec>>> =
     RwLock::new(std::collections::BTreeMap::new());
 

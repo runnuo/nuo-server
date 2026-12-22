@@ -134,7 +134,7 @@ mod tests {
     async fn a_modified_skill_cannot_be_read_from_a_previously_trusted_snapshot() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let dir = root.join(".agents/skills/checked");
+        let dir = root.join(".nuo/skills/checked");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("SKILL.md");
         std::fs::write(&path, "---\nname: checked\n---\nverified").unwrap();
@@ -168,7 +168,7 @@ mod tests {
     async fn reactive_watcher_reloads_on_file_change() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let project_root = tmp.path().to_path_buf();
-        let skills_dir = project_root.join(".agents/skills/demo");
+        let skills_dir = project_root.join(".nuo/skills/demo");
         std::fs::create_dir_all(&skills_dir).unwrap();
         std::fs::write(
             skills_dir.join("SKILL.md"),
@@ -191,7 +191,7 @@ mod tests {
         let hub = nuo_host::FsWatcher::new(std::time::Duration::from_millis(50)).expect("hub");
         let cancel = tokio_util::sync::CancellationToken::new();
         let watcher_task = spawn_reactive_watcher(&registry, &config, &hub, cancel.clone());
-        assert!(hub.is_watching(project_root.join(".agents/skills")));
+        assert!(hub.is_watching(project_root.join(".nuo/skills")));
 
         // Write updated skill file
         std::fs::write(
@@ -230,7 +230,7 @@ mod tests {
     async fn reactive_watcher_populates_empty_registry_on_startup() {
         let temp = tempfile::tempdir().unwrap();
         let project_root = temp.path().to_path_buf();
-        let skills_dir = project_root.join(".agents/skills/demo");
+        let skills_dir = project_root.join(".nuo/skills/demo");
         std::fs::create_dir_all(&skills_dir).unwrap();
         std::fs::write(
             skills_dir.join("SKILL.md"),

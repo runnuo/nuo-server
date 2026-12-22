@@ -23,7 +23,7 @@ class PausedProvider(Provider):
 
 
 def exercise(home):
-    record = home / "nuo/instance/server.json"
+    record = home / "nuo-server/instance/server.json"
     with daemon(home) as proc:
         info = json.loads(record.read_text())
         with socket.create_connection(("127.0.0.1", info["port"]), timeout=15) as slow:
@@ -59,7 +59,7 @@ def exercise(home):
         # Block creation of new journal segments in this disposable tree.
         # Existing durable threads must survive and no false commit may escape.
         saved = ids(home)
-        journal = home / "nuo/data/journal"
+        journal = home / "nuo-server/data/journal"
         backup = home / "prior-journal"
         journal.rename(backup)
         try:

@@ -35,13 +35,10 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 UMask=0077
 
-# Install:
-#   mkdir -p ~/.config/systemd/user
-#   cp deploy/systemd/nuo-server.{socket,service} ~/.config/systemd/user/
-#   systemctl --user daemon-reload
-#   systemctl --user enable --now nuo-server.socket
-#
-# `nuo-server service install` renders this unit with an absolute executable path.
+# Install with the checkout's deployment scripts, which render this template
+# with the installed executable path under `~/.config/systemd/user/`:
+#   ./scripts/dev/build-and-install.sh
+# A manual copy works for the default `%h/.local/bin/nuo-server` installation.
 
 [Install]
 WantedBy=default.target

@@ -48,7 +48,6 @@ pub struct SlashEnv<'a> {
     pub req_tx_for_commands: &'a mpsc::Sender<AgentRequest>,
     pub startup: &'a ThreadStart,
     pub extra_commands: &'a SlashCommandRegistry,
-    pub websearch_shared: &'a nuo_protocol::SharedWebConfig,
     pub background_jobs: &'a crate::jobs::BackgroundJobManager,
 }
 

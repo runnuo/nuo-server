@@ -102,14 +102,14 @@ impl DriverCtx {
         }
     }
 
-    /// TUI layout/color and web-search configuration requests.
-    pub(super) async fn handle_websearch_ui(
+    /// TUI layout/color and plugin-configuration requests.
+    pub(super) async fn handle_plugin_config_ui(
         &mut self,
         req: AgentRequest,
         config: &mut nuo_persistence::config::Config,
     ) {
         let resp_tx = self.resp_tx.clone();
-        let websearch_shared = self.websearch_shared.clone();
+        let plugin_config = self.plugin_config.clone();
         match req {
             AgentRequest::UpdateTuiLayout(layout) => {
                 let _ = resp_tx.send(AgentResponse::TuiLayoutUpdated(layout));
@@ -117,19 +117,19 @@ impl DriverCtx {
             AgentRequest::UpdateTuiColorScheme { name, custom } => {
                 let _ = resp_tx.send(AgentResponse::TuiColorSchemeUpdated { name, custom });
             }
-            AgentRequest::QueryWebSearchConfig => {
-                crate::handlers::handlers_websearch::query(&*config, &websearch_shared, &resp_tx);
+            AgentRequest::QueryPluginConfig => {
+                crate::handlers::handlers_plugin_config::query(&*config, &plugin_config, &resp_tx);
             }
-            AgentRequest::UpdateWebSearchConfig(update) => {
-                crate::handlers::handlers_websearch::update(
+            AgentRequest::UpdatePluginConfig(update) => {
+                crate::handlers::handlers_plugin_config::update(
                     config,
-                    &websearch_shared,
+                    &plugin_config,
                     *update,
                     &resp_tx,
                 )
                 .await;
             }
-            other => unreachable!("websearch/UI request routed to wrong handler: {other:?}"),
+            other => unreachable!("plugin config/UI request routed to wrong handler: {other:?}"),
         }
     }
 }

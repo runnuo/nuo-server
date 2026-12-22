@@ -80,10 +80,11 @@ pub(crate) struct SessionContext {
     /// unknown-command error. Empty for `nuo` today; populated by embeddings
     /// that need it.
     pub(crate) extra_commands: Arc<crate::handlers::slash_handler::SlashCommandRegistry>,
-    /// Shared hot-reloadable resolved `[web]` configuration. The web tools hold
-    /// the same handle; `UpdateWebSearchConfig` replaces one versioned snapshot
-    /// so changes take effect on the next call without rebuilding the toolset.
-    pub(crate) websearch_shared: nuo_protocol::SharedWebConfig,
+    /// Shared hot-reloadable resolved plugin configuration. The mounted tool
+    /// plugins hold the same handle; `UpdatePluginConfig` replaces one
+    /// plugin's versioned snapshot so changes take effect on the next call
+    /// without rebuilding the toolset.
+    pub(crate) plugin_config: nuo_protocol::SharedPluginConfig,
     /// Background job manager for asynchronous processes and sub-subagents.
     pub(crate) background_jobs: crate::jobs::BackgroundJobManager,
     /// RAII cancellation guard for all session-scoped background tasks
@@ -163,7 +164,7 @@ struct DriverCtx {
     open_picker_on_start: bool,
     token_ledger: Arc<nuo_protocol::TokenSourceLedger>,
     extra_commands: Arc<crate::handlers::slash_handler::SlashCommandRegistry>,
-    websearch_shared: nuo_protocol::SharedWebConfig,
+    plugin_config: nuo_protocol::SharedPluginConfig,
     background_jobs: crate::jobs::BackgroundJobManager,
     /// Streaming sink handed to a catalog sync spawned by
     /// `RefreshProviderModels`; it lives for the driver's lifetime.
@@ -214,7 +215,7 @@ impl DriverCtx {
             open_picker_on_start,
             token_ledger,
             extra_commands,
-            websearch_shared,
+            plugin_config,
             background_jobs,
             _teardown_guard,
         } = driver.ctx;
@@ -252,7 +253,7 @@ impl DriverCtx {
             open_picker_on_start,
             token_ledger,
             extra_commands,
-            websearch_shared,
+            plugin_config,
             background_jobs,
             catalog_sync_tx,
             catalog_sync_rx,
@@ -873,8 +874,10 @@ impl DriverCtx {
             | AgentRequest::SearchHistory { .. } => self.handle_history(req).await,
             AgentRequest::UpdateTuiLayout(_)
             | AgentRequest::UpdateTuiColorScheme { .. }
-            | AgentRequest::QueryWebSearchConfig
-            | AgentRequest::UpdateWebSearchConfig(_) => self.handle_websearch_ui(req, config).await,
+            | AgentRequest::QueryPluginConfig
+            | AgentRequest::UpdatePluginConfig(_) => {
+                self.handle_plugin_config_ui(req, config).await
+            }
         }
     }
 
@@ -1260,7 +1263,6 @@ impl DriverCtx {
         let req_tx_for_commands = self.req_tx_for_commands.clone();
         let startup = self.startup.clone();
         let extra_commands = Arc::clone(&self.extra_commands);
-        let websearch_shared = self.websearch_shared.clone();
         let background_jobs = self.background_jobs.clone();
         crate::handlers::handlers_slash::dispatch(
             cmd,
@@ -1280,7 +1282,6 @@ impl DriverCtx {
                 req_tx_for_commands: &req_tx_for_commands,
                 startup: &startup,
                 extra_commands: &extra_commands,
-                websearch_shared: &websearch_shared,
                 background_jobs: &background_jobs,
             },
         )

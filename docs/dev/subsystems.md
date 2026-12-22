@@ -6,7 +6,7 @@ package placement, permitted dependency edges, application imports and productio
 
 | Owner | Responsibility |
 | --- | --- |
-| `src/cli.rs`, `src/commands/` | Process options, service management and plugin commands |
+| `src/cli.rs`, `src/commands/` | Process options and plugin commands |
 | `src/daemon/`, `src/activation.rs` | Supervisor, storage initialization and maintenance, service restart and shutdown |
 | `src/composition/` | Assemble agents, providers, permissions and execution capabilities |
 | `src/storage.rs` | Bind one writer to the server after successful initialization |
@@ -31,6 +31,7 @@ fresh snapshot without calling through the listener.
 
 Project scaffolding belongs to `nuo init`. The daemon reads workspace
 instructions through the trust gate. Plugin scaffolding stays under
-`nuo-server plugin init`. Service management is Linux-only.
+`nuo-server plugin init`. Supervisor registration and lifecycle belong to
+the deployment scripts under `scripts/dev/` and the OS supervisor.
 
-See [testing](testing.md) for fixture ownership and process tests.
+See [local verification](local-verification.md) for fixture ownership and process tests.

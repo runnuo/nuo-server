@@ -250,7 +250,7 @@ pub(crate) async fn provider(env: SlashEnv<'_>, name: &str, args: &str, parts: &
             let mut lines = Vec::new();
             if registry.plugins.is_empty() {
                 lines.push(
-                    "Installed Provider Plugins: none (install into $XDG_CONFIG_HOME/nuo/providers/<id>/)."
+                    "Installed Provider Plugins: none (install into $XDG_CONFIG_HOME/nuo-server/providers/<id>/)."
                         .to_string(),
                 );
             } else {

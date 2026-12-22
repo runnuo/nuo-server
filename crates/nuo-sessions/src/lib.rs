@@ -163,6 +163,7 @@ impl AttachSyncBuffer {
             commands: Vec::new(),
             round_interrupts: Vec::new(),
             command_catalog: None,
+            tool_display: std::collections::BTreeMap::new(),
             watermark_seq: 0,
         }
     }
@@ -183,6 +184,9 @@ pub fn project_transcript_for_wire(
             for image in images {
                 image.data.clear();
             }
+        }
+        if let Some(view) = message.ui_view.as_mut() {
+            view.strip_image_data();
         }
         if let Some(children) = message.children.take() {
             message.children = Some(project_transcript_for_wire(children));

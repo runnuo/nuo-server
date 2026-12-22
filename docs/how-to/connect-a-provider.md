@@ -44,15 +44,14 @@ Each curated OAuth lane surfaces the vendor's *own* login protocol, not a generi
 
 | Provider | Login surface | What you'll see |
 | :--- | :--- | :--- |
-| `chatgpt-codex` | Browser PKCE | Loopback callback binds `127.0.0.1:1455`; browser opens, Nuo receives the redirect locally. |
+| `openai-codex` | Browser PKCE | Loopback callback binds `127.0.0.1:1455`; browser opens, Nuo receives the redirect locally. |
 | `github-copilot` | Device code (RFC 8628) | A URL plus a short code; enter it on any device signed into GitHub. |
+| `google-antigravity` | Browser PKCE | Browser opens Google OAuth; Nuo receives the redirect locally. |
 | `xai` | Browser PKCE | Loopback callback binds `127.0.0.1:56121`. |
-| `qoder` | Vendor device flow | A browser URL; approval on the web side unblocks the poll. |
-| `codebuddy` | Browser web-handoff | A URL opens on the vendor's account line origin; Nuo polls the login session until sign-in completes (no local callback binds). Two channel presets: `codebuddy-cn` (domestic, Tencent Cloud account) and `codebuddy-global` (international, CodeBuddy AI account). |
 
-Pasting an API key on any of these downgrades the connection to the static-key (BYOK) lane (`[INV-LANE-01]`, `[INV-CB-01]`).
+Pasting an API key on any of these downgrades the connection to the static-key (BYOK) lane (`[INV-LANE-01]`).
 
-Configuration itself is declarative. Provider **connections** persist in `connections.toml` under the state directory (`$XDG_STATE_HOME/nuo/connections.toml`), while behavior settings live in the domain-separated config files (`server.toml`, `client.toml`, `terminal.toml`, `agent.toml` under `$XDG_CONFIG_HOME/nuo/`). Credentials never enter either as plaintext: OAuth token sets live in `auth.toml` and API keys in `credentials.toml`, both under the state directory with mode `0600` (`[INV-AUTH-02]`). The Connections surface (palette → Connections, or `a` in the model picker) authors the connection entry for you.
+Configuration itself is declarative. Provider **connections** persist in `connections.toml` under the server state directory (`$XDG_STATE_HOME/nuo-server/connections.toml`), while server behavior settings live in `server.toml`, `client.toml` and `agent.toml` under `$XDG_CONFIG_HOME/nuo-server/`. Client presentation preferences (`terminal.toml`) live independently under `$XDG_CONFIG_HOME/nuo-cli/`. Credentials never enter config files: OAuth token sets live in `auth.toml` and API keys in `credentials.toml`, both under `$XDG_STATE_HOME/nuo-server/` with mode `0600` (`[INV-AUTH-02]`). The Connections surface (palette → Connections, or `a` in the model picker) authors the connection entry for you.
 
 ---
 
@@ -72,5 +71,3 @@ The provider should appear with a live connection. You can also switch the activ
 
 - [Manage Threads and Sessions](manage-threads.md)
 - [Inspect Token Usage](inspect-usage.md)
-- [CodeBuddy wire reference (per-realm)](../reference/openapi/codebuddy-cn.yml), [international](../reference/openapi/codebuddy-global.yml), [shared payloads](../reference/openapi/codebuddy-common.yml)
-- CodeBuddy Subscription Lane

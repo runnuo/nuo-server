@@ -13,12 +13,11 @@ mod attach_refusal_tests {
     async fn unknown_session_is_refused_as_gone() {
         let registry = ThreadRegistry::prehost_only(crate::test_support::database());
         match registry
-            .resolve_with_declaration(
+            .resolve(
                 ThreadTarget::Attach {
                     id: Some("no-such-session-anywhere".into()),
                 },
-                std::path::Path::new("/tmp"),
-                true,
+                Some(std::path::Path::new("/tmp")),
             )
             .await
         {
@@ -40,10 +39,9 @@ mod attach_refusal_tests {
     async fn missing_host_refuses_without_taxonomy() {
         let registry = ThreadRegistry::prehost_only(crate::test_support::database());
         match registry
-            .resolve_with_declaration(
+            .resolve(
                 ThreadTarget::New { options: None },
-                std::path::Path::new("/tmp"),
-                true,
+                Some(std::path::Path::new("/tmp")),
             )
             .await
         {
@@ -52,6 +50,70 @@ mod attach_refusal_tests {
                 "an unhostable server must not authorize a client-side recovery"
             ),
             other => panic!("expected a typed refusal, got {}", describe(&other)),
+        }
+    }
+
+    /// Server-authoritative workspace validation: a declared workspace path
+    /// must be absolute and exist as a directory on the server, otherwise it is
+    /// refused immediately with a clear error rather than silently creating a
+    /// broken session.
+    #[tokio::test]
+    async fn nonexistent_and_relative_workspace_paths_are_refused() {
+        let registry = ThreadRegistry::prehost_only(crate::test_support::database());
+        let missing = std::path::Path::new("/definitely/nonexistent/nuo/workspace/path");
+        match registry
+            .resolve(ThreadTarget::New { options: None }, Some(missing))
+            .await
+        {
+            ResolveOutcome::Refused { code, message } => {
+                assert_eq!(code, None);
+                assert!(
+                    message.contains("does not exist on this server"),
+                    "unexpected refusal message: {message}"
+                );
+            }
+            other => panic!(
+                "expected refusal for nonexistent workspace, got {}",
+                describe(&other)
+            ),
+        }
+
+        let relative = std::path::Path::new("relative/workspace");
+        match registry
+            .resolve(ThreadTarget::New { options: None }, Some(relative))
+            .await
+        {
+            ResolveOutcome::Refused { code, message } => {
+                assert_eq!(code, None);
+                assert!(
+                    message.contains("must be an absolute path on this server"),
+                    "unexpected refusal message: {message}"
+                );
+            }
+            other => panic!(
+                "expected refusal for relative workspace, got {}",
+                describe(&other)
+            ),
+        }
+    }
+
+    /// An undeclared workspace (`None`) never fabricates the daemon's own cwd
+    /// and passes straight through to unbound session creation.
+    #[tokio::test]
+    async fn undeclared_workspace_passes_validation_for_unbound_create() {
+        let registry = ThreadRegistry::prehost_only(crate::test_support::database());
+        match registry
+            .resolve(ThreadTarget::New { options: None }, None)
+            .await
+        {
+            ResolveOutcome::Refused { code, message } => {
+                assert_eq!(code, None);
+                assert!(
+                    message.contains("cannot create sessions"),
+                    "expected host refusal rather than workspace error, got: {message}"
+                );
+            }
+            other => panic!("expected host refusal, got {}", describe(&other)),
         }
     }
 

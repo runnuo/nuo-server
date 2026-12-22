@@ -2,7 +2,7 @@
 //! evaluation.
 //!
 //! User- and community-installed providers live as self-contained package
-//! directories under `$XDG_CONFIG_HOME/nuo/providers/<provider-id>/`:
+//! directories under `$XDG_CONFIG_HOME/nuo-server/providers/<provider-id>/`:
 //!
 //! ```text
 //! providers/<provider-id>/

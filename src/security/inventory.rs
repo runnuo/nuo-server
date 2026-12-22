@@ -75,7 +75,7 @@ pub const ASSET_SOURCES: &[AssetSource] = &[
     },
     AssetSource {
         domain: TrustDomain::Skills,
-        paths: &[".agents/skills"],
+        paths: &[".nuo/skills"],
         projection: Projection::None,
     },
     AssetSource {
@@ -119,6 +119,10 @@ pub struct ExcludedSource {
 /// Project surfaces that are deliberately not admitted.
 pub const EXCLUDED_SOURCES: &[ExcludedSource] = &[
     ExcludedSource {
+        path: ".agents/skills",
+        reason: "project skills live under `.nuo/skills/`; `.agents/` is not read",
+    },
+    ExcludedSource {
         path: ".nuo/commands",
         reason: "no loader ships; the markdown-template claims in slash_handler.rs, \
                  thread_driver/driver/mod.rs, project.rs, bootstrap.rs and paths.rs were false \
@@ -126,11 +130,11 @@ pub const EXCLUDED_SOURCES: &[ExcludedSource] = &[
     },
     ExcludedSource {
         path: ".nuo/roles",
-        reason: "roles come from `~/.config/nuo/roles.toml`, not the project",
+        reason: "roles come from `$XDG_CONFIG_HOME/nuo-server/roles/`, not the project",
     },
     ExcludedSource {
         path: ".nuo/themes",
-        reason: "themes come from `$XDG_CONFIG_HOME/nuo/themes`, not the project \
+        reason: "themes come from `$XDG_CONFIG_HOME/nuo-cli/themes`, not the project \
                  (user presentation preference, parallel to for roles)",
     },
     ExcludedSource {

@@ -332,7 +332,7 @@ define_builtin_commands! {
             ("list", "list built-in providers and installed Provider Plugins", Reading),
             ("approve", "approve an installed Provider Plugin's content digest", Mutation),
             ("revoke", "revoke admission for an installed Provider Plugin", Mutation),
-            ("reload", "re-scan $XDG_CONFIG_HOME/nuo/providers/ and sync plugin specs", Mutation),
+            ("reload", "re-scan $XDG_CONFIG_HOME/nuo-server/providers/ and sync plugin specs", Mutation),
         ],
     },
     Role = "/role" : {
@@ -789,7 +789,7 @@ pub fn command_catalog(custom: &[(String, String)]) -> nuo_protocol::CommandCata
 ///
 /// A TUI cannot log to stdout (it would corrupt the display), so tracing
 /// always writes to a **file** under the XDG state directory:
-/// `$XDG_STATE_HOME/nuo/log/nuo.log` (daily-rotated, so each calendar
+/// `$XDG_STATE_HOME/nuo-server/log/nuo.log` (daily-rotated, so each calendar
 /// day rolls into its own file).
 ///
 /// # Verbosity

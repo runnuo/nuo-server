@@ -1,8 +1,8 @@
 schema_version = 1
-id = "chatgpt-codex"
-name = "ChatGPT Plan"
+id = "openai-codex"
+name = "OpenAI Codex"
 version = "0.0.1"
-description = "ChatGPT Subscription (Codex Responses API) with PKCE OAuth and live catalog hook"
+description = "OpenAI Codex (ChatGPT Subscription Responses API) with PKCE OAuth and live catalog hook"
 
 root_url = "https://chatgpt.com/backend-api/codex"
 default_protocol = "openai-responses"

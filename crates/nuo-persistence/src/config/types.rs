@@ -11,6 +11,16 @@ use std::collections::HashMap;
 
 pub const THINKING_KEY: &str = "thinking";
 
+/// Per-plugin configuration values, keyed by plugin id and then by the field
+/// id the plugin's own schema declares.
+///
+/// The platform stores and validates these against the schema a plugin
+/// declares in its manifest; it never interprets a field itself. Keys are
+/// stored flat (`"search.provider" = "exa"`) so one plugin's table is a
+/// faithful, lossless image of what the plugin declared.
+pub type PluginConfigValues =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, serde_json::Value>>;
+
 /// User-tunable top-level agent behaviour, deserialized from the optional `[agent]`
 /// table of `config.toml`.
 /// All fields default sensibly, so a `config.toml` with no `[agent]` table

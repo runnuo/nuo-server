@@ -70,11 +70,9 @@ pub(super) fn help_text() -> &'static str {
 
 USAGE:
   nuo-server [run] [OPTIONS]     Run in the foreground
-  nuo-server service <install|uninstall|start|stop|restart|status> (Linux)
   nuo-server --print-discovery-path
   nuo-server --print-data-path
   nuo-server --print-protocol-version
-  nuo-server --print-systemd-unit <service|socket>
   nuo-server plugin init DIR --kind provider|role|tool-stdio [--sdk-path PATH]
   nuo-server plugin test DIR --hook NAME --input JSON
   nuo-server plugin check DIR
@@ -104,5 +102,12 @@ mod tests {
     fn project_scaffolding_is_not_a_daemon_command() {
         assert!(parse_args(&["init".into()]).is_err());
         assert!(parse_args(&["run".into(), "init".into()]).is_err());
+    }
+
+    #[test]
+    fn deployment_lifecycle_is_not_a_daemon_command() {
+        assert!(parse_args(&["service".into()]).is_err());
+        assert!(parse_args(&["service".into(), "restart".into()]).is_err());
+        assert!(parse_args(&["--print-systemd-unit".into(), "service".into()]).is_err());
     }
 }

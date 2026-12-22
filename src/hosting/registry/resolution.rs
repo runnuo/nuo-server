@@ -1,42 +1,65 @@
 pub(super) use super::monitor::base_row;
 use super::*;
 
+/// Validate and normalize a client-supplied workspace path on this server host.
+///
+/// The server is the sole authority over workspaces: a declared path must be
+/// absolute, exist, and be a directory on the server's filesystem before any
+/// thread is claimed. Relative paths are rejected because the server daemon's
+/// own working directory is arbitrary and not part of the client's contract.
+pub(super) fn validate_workspace_path(raw: &std::path::Path) -> Result<PathBuf, String> {
+    if raw.as_os_str().is_empty() {
+        return Err("workspace path must not be empty".to_string());
+    }
+    if !raw.is_absolute() {
+        return Err(format!(
+            "workspace path '{}' must be an absolute path on this server",
+            raw.display()
+        ));
+    }
+    match std::fs::metadata(raw) {
+        Ok(meta) if meta.is_dir() => Ok(nuo_host::paths::find_project_root(raw)),
+        Ok(_) => Err(format!("workspace path '{}' is not a directory", raw.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "workspace path '{}' does not exist on this server",
+            raw.display()
+        )),
+        Err(error) => Err(format!(
+            "cannot access workspace path '{}': {error}",
+            raw.display()
+        )),
+    }
+}
+
 impl ThreadRegistry {
     pub async fn get(&self, session_id: &str) -> Option<Arc<HostedThread>> {
         self.sessions.lock().await.get(session_id).cloned()
     }
 
+    /// Resolve a `Wire::Subscribe` target against an optional server-side
+    /// workspace path.
+    ///
+    /// - `Some(path)`: the caller explicitly declared a workspace on this
+    ///   server. The server validates it and forbids silently auto-binding a
+    ///   session from another project.
+    /// - `None`: no workspace was declared (e.g. a remote client without
+    ///   `--project`). Fresh threads are created **unbound** (`workspace: None`)
+    ///   rather than guessing the server daemon's own working directory.
     pub async fn resolve(
         &self,
         target: ThreadTarget,
-        caller_project: &std::path::Path,
-    ) -> ResolveOutcome {
-        self.resolve_with_declaration(target, caller_project, true)
-            .await
-    }
-
-    /// [`Self::resolve`] with the caller's declaration status made explicit.
-    /// A *declared* project (`Wire::Subscribe.project`) forbids silently
-    /// auto-binding a session from another project — that is the "launched in
-    /// project A, working in project B" trap. An undeclared project (the server
-    /// guessing its own cwd) keeps lone-session auto-bind because the server
-    /// cannot tell a cross-project attach from a same-project one.
-    pub async fn resolve_with_declaration(
-        &self,
-        target: ThreadTarget,
-        caller_project: &std::path::Path,
-        declared: bool,
+        caller_project: Option<&std::path::Path>,
     ) -> ResolveOutcome {
         match target {
             ThreadTarget::New { options } => {
                 self.create_session_outcome(
-                    caller_project.to_path_buf(),
+                    caller_project.map(std::path::Path::to_path_buf),
                     options.unwrap_or_default(),
                 )
                 .await
             }
-            ThreadTarget::Attach { id: None } => self.resolve_auto(caller_project, declared).await,
-            ThreadTarget::Attach { id: Some(id) } => self.resolve_id(&id, caller_project).await,
+            ThreadTarget::Attach { id: None } => self.resolve_auto(caller_project).await,
+            ThreadTarget::Attach { id: Some(id) } => self.resolve_id(&id).await,
             // The picker carrier: a throwaway session whose only
             // job is to host the client's picker modal. The bootstrap skips
             // restore and hooks for it; `/sessions <id>` switches to the
@@ -44,9 +67,13 @@ impl ThreadRegistry {
             ThreadTarget::Picker { options } => {
                 let opts = options.unwrap_or_default();
                 let role_id = opts.role.clone();
-                let ws = Some(nuo_protocol::WorkspaceBinding::new(
-                    caller_project.to_path_buf(),
-                ));
+                let ws = match caller_project {
+                    Some(raw) => match validate_workspace_path(raw) {
+                        Ok(root) => Some(nuo_protocol::WorkspaceBinding::new(root)),
+                        Err(message) => return ResolveOutcome::refused_untaxed(message),
+                    },
+                    None => None,
+                };
                 self.claim(
                     crate::composition::startup::ThreadStart::Picker,
                     SessionBinding {
@@ -79,25 +106,32 @@ impl ThreadRegistry {
         AttachHandle::Hosted(entry)
     }
 
-    async fn resolve_auto(
-        &self,
-        caller_project: &std::path::Path,
-        declared: bool,
-    ) -> ResolveOutcome {
-        // Prefer the caller's own project's sessions; only when that project
-        // has none do we consider the global set, and only a single global
-        // session auto-binds (otherwise the client must choose).
+    async fn resolve_auto(&self, caller_project: Option<&std::path::Path>) -> ResolveOutcome {
+        let resolved_project = match caller_project {
+            Some(raw) => match validate_workspace_path(raw) {
+                Ok(root) => Some(root),
+                Err(message) => return ResolveOutcome::refused_untaxed(message),
+            },
+            None => None,
+        };
+
+        // Prefer the caller's own project's sessions when a project was
+        // declared; only when that project has none do we consider the global
+        // set, and only an undeclared caller auto-binds a lone global session.
         //
         // The lock is released before any overview read: `overview_of` opens a
         // SQLite summary through `spawn_blocking`, and holding the registry
         // mutex across it stalled every control verb for the duration.
         let (mine, total) = {
             let map = self.sessions.lock().await;
-            let mine: Vec<Arc<HostedThread>> = map
-                .values()
-                .filter(|e| e.workspace_root.as_deref() == Some(caller_project))
-                .cloned()
-                .collect();
+            let mine: Vec<Arc<HostedThread>> = match resolved_project.as_deref() {
+                Some(project) => map
+                    .values()
+                    .filter(|e| e.workspace_root.as_deref() == Some(project))
+                    .cloned()
+                    .collect(),
+                None => Vec::new(),
+            };
             (mine, map.len())
         };
         match mine.len() {
@@ -112,18 +146,20 @@ impl ThreadRegistry {
         // A build already in flight in the caller's project is joinable: the
         // second attacher gets the same id and current phase instead of
         // minting a duplicate session.
-        if let Some(pending) = {
-            let map = self.building.lock().await;
-            map.values()
-                .find(|p| p.workspace_root.as_deref() == Some(caller_project))
-                .cloned()
-        } {
+        if let Some(project) = resolved_project.as_deref()
+            && let Some(pending) = {
+                let map = self.building.lock().await;
+                map.values()
+                    .find(|p| p.workspace_root.as_deref() == Some(project))
+                    .cloned()
+            }
+        {
             return ResolveOutcome::Welcome(AttachHandle::Building(pending));
         }
         if total == 0 {
             return self
                 .create_session_outcome(
-                    caller_project.to_path_buf(),
+                    resolved_project,
                     nuo_protocol::ThreadInitOptions::default(),
                 )
                 .await;
@@ -132,11 +168,10 @@ impl ThreadRegistry {
             let map = self.sessions.lock().await;
             map.values().cloned().collect()
         };
-        if total == 1 && !declared {
-            // A legacy client that declared no project keeps the historical
-            // auto-bind: the server cannot distinguish a cross-project attach
-            // from a same-project one. A declared client gets the picker — the
-            // "launched in project A, working in project B" trap.
+        if total == 1 && resolved_project.is_none() {
+            // An undeclared caller (no project specified) auto-binds the lone
+            // hosted session; a declared project gets the picker so we never
+            // silently cross-bind project A into project B.
             return ResolveOutcome::Welcome(AttachHandle::Hosted(entries[0].clone()));
         }
         ResolveOutcome::Pick {
@@ -144,7 +179,7 @@ impl ThreadRegistry {
         }
     }
 
-    async fn resolve_id(&self, id: &str, _caller_project: &std::path::Path) -> ResolveOutcome {
+    async fn resolve_id(&self, id: &str) -> ResolveOutcome {
         if let Some(entry) = self.sessions.lock().await.get(id).cloned() {
             return ResolveOutcome::Welcome(AttachHandle::Hosted(entry));
         }
@@ -591,6 +626,12 @@ impl ThreadRegistry {
         let origin_for_tap = session_id.clone();
         tokio::spawn(async move {
             use futures::FutureExt;
+            // `[INV-FLOW-03]`: publish a row only when it actually changed.
+            // The tracker's projection reads no clock, so equality here is
+            // exactly "something a panel renders is different". A streamed text
+            // delta in a running round folds to the same row and publishes
+            // nothing — the per-token monitor flood stops here.
+            let mut published: Option<nuo_protocol::MonitoredThread> = None;
             // A provider may retain a response sender after driver teardown.
             // The session owns this relay, never the other way around.
             loop {
@@ -609,7 +650,10 @@ impl ThreadRegistry {
                         guard.observe(&r);
                         let row = guard.row();
                         drop(guard);
-                        let _ = monitor_bus.send(MonitorEvent::ThreadUpdated(row));
+                        if published.as_ref() != Some(&row) {
+                            published = Some(row.clone());
+                            let _ = monitor_bus.send(MonitorEvent::ThreadUpdated(row));
+                        }
                     }
                     // Buffer the attach-sync events before broadcasting so a
                     // snapshot built after the driver's startup burst sees

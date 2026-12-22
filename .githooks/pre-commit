@@ -11,7 +11,7 @@ set -eu
 # - In canonical mode (no active patch), validates `Cargo.lock` with
 #   `cargo metadata --locked` whenever a manifest or the lockfile is staged.
 #
-# The workflow is docs/dev/netune-local-development.md; the binding decision is
+# The workflow is docs/dev/local-verification.md; the binding decision is
 # ADR-0012. CI is the backstop: `[INV-WS-01]` fails there because a clean runner
 # has no `.cargo/config.toml` and no sibling checkouts.
 

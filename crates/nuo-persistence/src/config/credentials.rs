@@ -1,7 +1,7 @@
-//! Secret credentials storage, API keys, and web credentials resolution.
+//! Secret credentials storage: connection API keys and plugin secrets.
 use nuo_host::fsutil;
 use nuo_host::paths;
-use nuo_protocol::{SecretString, WebProviderAxis};
+use nuo_protocol::SecretString;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -39,25 +39,19 @@ pub struct Credentials {
     /// API keys keyed by connection id.
     #[serde(default)]
     pub connections: BTreeMap<String, SecretString>,
-    /// Credentials keyed by compiled web provider id, not connection id.
-    #[serde(default, skip_serializing_if = "WebCredentials::is_empty")]
-    pub web: WebCredentials,
-}
-
-/// Web credentials keyed by compiled web provider id.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WebCredentials {
+    /// Plugin secrets keyed by plugin id, then by the secret field id the
+    /// plugin's schema declares:
+    ///
+    /// ```toml
+    /// [plugins.web]
+    /// "search.serper.token" = "sk-..."
+    /// ```
+    ///
+    /// Keying by (plugin, field) keeps one plugin's credentials out of
+    /// another's reach and lets a provider switch retain the keys of the
+    /// providers it moved away from.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub search: BTreeMap<String, SecretString>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub reader: BTreeMap<String, SecretString>,
-}
-
-impl WebCredentials {
-    pub fn is_empty(&self) -> bool {
-        self.search.is_empty() && self.reader.is_empty()
-    }
+    pub plugins: BTreeMap<String, BTreeMap<String, SecretString>>,
 }
 
 impl Credentials {
@@ -65,7 +59,7 @@ impl Credentials {
         paths::get().credentials_file()
     }
 
-    /// Read `credentials.toml` from `$XDG_STATE_HOME/nuo/credentials.toml`.
+    /// Read `credentials.toml` from `$XDG_STATE_HOME/nuo-server/credentials.toml`.
     pub fn load() -> Self {
         let path = Self::path();
         let Ok(content) = fs::read_to_string(&path) else {
@@ -99,36 +93,35 @@ impl Credentials {
             .filter(|k| !k.expose_secret().trim().is_empty())
     }
 
-    pub fn web_credential(
-        &self,
-        axis: WebProviderAxis,
-        provider_id: &str,
-    ) -> Option<&SecretString> {
-        let credentials = match axis {
-            WebProviderAxis::Search => &self.web.search,
-            WebProviderAxis::Reader => &self.web.reader,
-        };
-        credentials
-            .get(provider_id)
+    /// The stored secret for `plugin_id`'s `field_id`, if set and non-empty.
+    pub fn plugin_secret(&self, plugin_id: &str, field_id: &str) -> Option<&SecretString> {
+        self.plugins
+            .get(plugin_id)?
+            .get(field_id)
             .filter(|secret| !secret.expose_secret().trim().is_empty())
     }
 
-    pub fn set_web_credential(
+    /// Set (or clear, with `None` or a blank value) one plugin secret.
+    pub fn set_plugin_secret(
         &mut self,
-        axis: WebProviderAxis,
-        provider_id: &str,
+        plugin_id: &str,
+        field_id: &str,
         secret: Option<SecretString>,
     ) {
-        let credentials = match axis {
-            WebProviderAxis::Search => &mut self.web.search,
-            WebProviderAxis::Reader => &mut self.web.reader,
-        };
         match secret {
             Some(secret) if !secret.expose_secret().trim().is_empty() => {
-                credentials.insert(provider_id.to_string(), secret);
+                self.plugins
+                    .entry(plugin_id.to_string())
+                    .or_default()
+                    .insert(field_id.to_string(), secret);
             }
             _ => {
-                credentials.remove(provider_id);
+                if let Some(fields) = self.plugins.get_mut(plugin_id) {
+                    fields.remove(field_id);
+                    if fields.is_empty() {
+                        self.plugins.remove(plugin_id);
+                    }
+                }
             }
         }
     }

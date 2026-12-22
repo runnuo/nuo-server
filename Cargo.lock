@@ -1800,6 +1800,7 @@ dependencies = [
  "hex",
  "inventory",
  "jiff",
+ "nuo-ui-view",
  "serde",
  "serde_json",
  "sha2",
@@ -1914,6 +1915,7 @@ dependencies = [
  "jsonschema",
  "nuo-protocol",
  "nuo-tool-macros",
+ "nuo-ui-view",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1924,6 +1926,13 @@ dependencies = [
 [[package]]
 name = "nuo-trust"
 version = "0.0.1"
+
+[[package]]
+name = "nuo-ui-view"
+version = "0.0.1"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "nuo-wire-server"

@@ -234,6 +234,13 @@ impl SessionBinding {
         }
     }
 
+    pub fn unbound() -> Self {
+        Self {
+            workspace: None,
+            role: None,
+        }
+    }
+
     pub fn workspace_root(&self) -> Option<PathBuf> {
         self.workspace.as_ref().map(|binding| binding.root.clone())
     }

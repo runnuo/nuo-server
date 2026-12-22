@@ -1,23 +1,4 @@
-//! A sandbox must never forward operator commands to the real user supervisor.
-use std::process::Command;
-
-#[test]
-fn sandbox_refuses_service_operations() -> std::io::Result<()> {
-    let _serial = crate::support::serial();
-    for verb in ["install", "uninstall", "start", "stop", "restart", "status"] {
-        let output = Command::new(super::server_binary())
-            .args(["service", verb])
-            .env("NUO_HOME", std::env::temp_dir())
-            .env("PATH", "")
-            .output()?;
-        assert!(!output.status.success(), "{verb}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("NUO_HOME"),
-            "{verb}"
-        );
-    }
-    Ok(())
-}
+//! CLI/plugin boundary: plugin administration belongs to the server control plane.
 
 #[test]
 fn server_owns_plugin_commands() -> crate::support::Result<()> {

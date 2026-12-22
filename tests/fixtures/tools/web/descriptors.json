@@ -53,10 +53,15 @@
     "supports_cancel": false,
     "timeout_ms": 50000,
     "speculative_safe": true,
-    "availability": "web_reader",
+    "availability": {
+      "config_ready": {
+        "group": "reader"
+      }
+    },
     "timeout_rule": {
-      "kind": "web_request",
-      "grace_ms": 30000
+      "kind": "config_timeout",
+      "field": "timeout_secs",
+      "grace_ms": 60000
     }
   },
   {
@@ -107,10 +112,15 @@
     "supports_cancel": false,
     "timeout_ms": 50000,
     "speculative_safe": true,
-    "availability": "web_search",
+    "availability": {
+      "config_ready": {
+        "group": "search"
+      }
+    },
     "timeout_rule": {
-      "kind": "web_request",
-      "grace_ms": 30000
+      "kind": "config_timeout",
+      "field": "timeout_secs",
+      "grace_ms": 60000
     }
   }
 ]

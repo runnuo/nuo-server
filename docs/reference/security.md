@@ -21,6 +21,18 @@ policy lives in `nuo-agent/crates/nuo-authorization`; wire vocabulary lives in
 | Inter-agent crossing / envelope boundary enforcement | `nuo_server::acp` |
 | Plugin package lifecycle and admission orchestration | `nuo_plugin_host` |
 
+## Project Workspace Layout (`.nuo/`)
+
+All repository-owned Nuo assets live under `.nuo/` (plus root instruction files `AGENTS.md`, `.cursorrules`, `.windsurfrules`). `.agents/` is deliberately not read.
+
+| Path | Trust Domain | Purpose |
+| :--- | :--- | :--- |
+| `.nuo/config.toml` | Per-table projection (`[mcp]`, `[[hooks]]`, `[workspace]`) | Shared project configuration tables |
+| `.nuo/mcp.json` | `Mcp` | Project MCP servers (`mcpServers` JSON, stdio `command` or Streamable HTTP `url`) |
+| `.nuo/skills/` | `Skills` | Project skills (`<name>/SKILL.md`) |
+| `.nuo/instructions/` | `Instructions` | Scoped project instructions (`*.md`) |
+| `.nuo/hooks/` | `Hooks` | Project lifecycle hooks |
+
 ## Trust Ledger
 
 `nuo-persistence` stores workspace trust grants keyed by workspace/domain and

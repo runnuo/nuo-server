@@ -1,7 +1,7 @@
 # Role Plugins
 
 Package a custom agent role as a declarative directory under
-`$XDG_CONFIG_HOME/nuo/roles/<id>/`: identity, the Tool Plugin packages it
+`$XDG_CONFIG_HOME/nuo-server/roles/<id>/`: identity, the Tool Plugin packages it
 depends on, the tool names it selects, and its permission posture. A role
 carries no executable code and no MCP server configuration.
 
@@ -13,7 +13,7 @@ Each Role Plugin is a self-contained directory whose name is a strict kebab-case
 `id` (for example `security-auditor`):
 
 ```text
-~/.config/nuo/roles/security-auditor/
+~/.config/nuo-server/roles/security-auditor/
 ├── role.toml          # Required manifest (schema_version = 4, closed)
 ├── prompt.md          # Optional identity prompt referenced by `prompt_file`
 └── wordmark.txt       # Optional TUI asset referenced by `entry.tui.wordmark_file`

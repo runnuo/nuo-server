@@ -1,7 +1,7 @@
 //! Provider Plugin host bridge.
 //!
 //! Discovers installed Provider Plugins under
-//! `$XDG_CONFIG_HOME/nuo/providers/<id>/`, syncs their
+//! `$XDG_CONFIG_HOME/nuo-server/providers/<id>/`, syncs their
 //! [`nuo_model_routing::ModelProviderSpec`] and declarative `[auth.oauth]` surfaces,
 //! enforces SHA-256 Admission (`__provider_plugins__`) before running any Core
 //! WASM hook, and bridges WASM hooks onto:
@@ -11,7 +11,6 @@
 //! - Data-plane transport middleware (`ProviderPipeline`: `reshape_body`,
 //!   `encode_body`, `sign_request`, `transform_event`)
 
-use nuo_trust::Admission;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -145,7 +144,7 @@ impl OAuthProvider for DeclarativePluginOAuthProvider {
 fn load_admitted_wasm(
     provider_id: &str,
     required_hook: ProviderWasmHook,
-    persistence: Option<&PersistenceHandle>,
+    persistence: &PersistenceHandle,
 ) -> Result<(ResolvedProviderPlugin, Arc<CompiledWasmProvider>), String> {
     let plugin = ProviderPluginRegistry::load_one(provider_id)
         .ok_or_else(|| format!("provider plugin '{provider_id}' is not installed"))?;
@@ -155,11 +154,7 @@ fn load_admitted_wasm(
             required_hook.as_str()
         ));
     }
-    let admission = match persistence {
-        Some(db) => check_provider_plugin_admission(db, &plugin, now_unix_s()),
-        None if !plugin.requires_admission() => Admission::NotRequired,
-        None => Admission::Pending,
-    };
+    let admission = check_provider_plugin_admission(persistence, &plugin, now_unix_s());
     if !admission.is_admitted() {
         return Err(format!(
             "provider plugin '{provider_id}' WASM hook '{}' blocked by Admission ({}); run `/provider approve {provider_id}`",
@@ -258,7 +253,7 @@ pub async fn fetch_plugin_usage(
     base_url: &str,
     api_key: &str,
     project: Option<&str>,
-    persistence: Option<&PersistenceHandle>,
+    persistence: &PersistenceHandle,
 ) -> ConnectionUsageState {
     let (plugin, compiled) =
         match load_admitted_wasm(provider_id, ProviderWasmHook::FetchUsage, persistence) {
@@ -303,7 +298,7 @@ pub async fn fetch_plugin_catalog(
     provider_id: &str,
     base_url: &str,
     api_key: Option<&str>,
-    persistence: Option<&PersistenceHandle>,
+    persistence: &PersistenceHandle,
 ) -> Result<RemoteCatalogUpdate, ModelListError> {
     let (plugin, compiled) =
         load_admitted_wasm(provider_id, ProviderWasmHook::FetchCatalog, persistence)
@@ -870,7 +865,13 @@ mod tests {
             check_guest(&package, id);
             count += 1;
         }
-        assert!(count > 0 && data.path().join("qoder/plugin.wasm").exists());
+        assert!(
+            count > 0
+                && data
+                    .path()
+                    .join("google-antigravity/plugin.wasm")
+                    .exists()
+        );
     }
 
     fn check_guest(package: &std::path::Path, id: &str) {
@@ -878,7 +879,7 @@ mod tests {
         let compiled = compile_provider_plugin(&plugin).unwrap();
         let policy = sandbox_policy_for(&plugin, None, None);
         let mut session = compiled.open_session(&policy).unwrap();
-        if id == "qoder" {
+        if id == "google-antigravity" {
             let result = session
                 .call_hook(ProviderWasmHook::TransformEvent, &json!({"data":"[DONE]"}))
                 .unwrap();

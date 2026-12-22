@@ -7,13 +7,14 @@
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 
-# 2. Compiler Cache (sccache):
-#    Caches dependency and build-script C/C++ object outputs across clean builds.
-#    Requires `sccache` binary in PATH (e.g. `cargo install sccache`).
-[build]
-rustc-wrapper = "sccache"
+# 2. Compiler Cache (sccache) — optional, NOT recommended with incremental builds:
+#    sccache cannot cache rustc incremental sessions (`dev`, `dev_fast`, `test`).
+#    Enable it only when running with `CARGO_INCREMENTAL=0` (as CI does), or on
+#    machines doing frequent clean non-incremental/release builds.
+# [build]
+# rustc-wrapper = "sccache"
 
 # 3. Local sibling-repository overrides for co-development live in their own
 #    committed template: copy `.cargo/local-siblings.toml` to `.cargo/config.toml`
 #    inside a linked `dev` worktree (never in the primary checkout).
-#    See `docs/dev/netune-local-development.md`.
+#    See `docs/dev/local-verification.md`.

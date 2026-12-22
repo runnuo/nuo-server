@@ -11,6 +11,11 @@ pub use nuo_model_routing::spec::{
 
 pub use nuo_model_routing::model_provider_spec;
 
+// Catalog, quota and inference hooks must consult the same instance trust ledger.
+fn plugin_database() -> nuo_persistence::db::PersistenceHandle {
+    nuo_persistence::db::PersistenceHandle::for_instance(&nuo_host::paths::get(), None)
+}
+
 /// Construct the concrete `Provider` for a [`Channel`].
 pub fn build_provider_for_channel(
     channel: &Channel,
@@ -23,13 +28,7 @@ pub fn build_provider_for_channel(
     // Built-in channels need no plugin ledger. Resolve it at most once for
     // a custom channel, including both transport and pipeline admission.
     let writer = std::cell::OnceCell::new();
-    let database = || {
-        writer
-            .get_or_init(|| {
-                nuo_persistence::db::PersistenceHandle::for_instance(&nuo_host::paths::get(), None)
-            })
-            .clone()
-    };
+    let database = || writer.get_or_init(plugin_database).clone();
     let plugin_pipeline = nuo_plugin_host::provider::build_plugin_pipeline(
         database,
         entry_id,
@@ -96,7 +95,7 @@ impl nuo_model_routing::CatalogDiscovery for NuoCatalogDiscovery {
                     plugin_id,
                     request.base_url,
                     Some(request.api_key.expose_secret()),
-                    None,
+                    &plugin_database(),
                 )
                 .await
             }
@@ -180,7 +179,14 @@ pub async fn fetch_provider_usage_ext(
     }
     // A port names a plugin and nothing else, so there is no second dispatch.
     let QuotaPort::Plugin(plugin_id) = port;
-    nuo_plugin_host::provider::fetch_plugin_usage(&plugin_id, base_url, key, project, None).await
+    nuo_plugin_host::provider::fetch_plugin_usage(
+        &plugin_id,
+        base_url,
+        key,
+        project,
+        &plugin_database(),
+    )
+    .await
 }
 
 /// Query provider usage with an explicit HTTP client.
@@ -205,7 +211,14 @@ pub async fn fetch_provider_usage_with_client_ext(
     // Every quota surface is a package's `fetch_usage` hook, so the port names a
     // plugin and nothing else.
     let QuotaPort::Plugin(plugin_id) = port;
-    nuo_plugin_host::provider::fetch_plugin_usage(plugin_id, base_url, api_key, project, None).await
+    nuo_plugin_host::provider::fetch_plugin_usage(
+        plugin_id,
+        base_url,
+        api_key,
+        project,
+        &plugin_database(),
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -565,9 +565,9 @@ mod user_plane_tests {
     fn snapshot_is_read_only_and_never_writes_grants() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ws = dir.path().join("project");
-        std::fs::create_dir_all(ws.join(".agents/skills")).unwrap();
+        std::fs::create_dir_all(ws.join(".nuo/skills")).unwrap();
         std::fs::write(ws.join("AGENTS.md"), "# rules").unwrap();
-        std::fs::write(ws.join(".agents/skills/demo.md"), "# skill").unwrap();
+        std::fs::write(ws.join(".nuo/skills/demo.md"), "# skill").unwrap();
 
         let db_path = dir.path().join("trust.db");
         let store = WorkspaceSecurityStore::load_from(db_path.clone());

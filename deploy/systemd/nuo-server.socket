@@ -10,7 +10,7 @@ Accept=no
 # without a discovery record; the Unix socket is the preferred transport once
 # the server has published one.
 ListenStream=127.0.0.1:9800
-ListenStream=%t/nuo/server.sock
+ListenStream=%t/nuo-server/server.sock
 SocketMode=0600
 DirectoryMode=0700
 RemoveOnStop=yes

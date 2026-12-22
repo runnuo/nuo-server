@@ -9,15 +9,12 @@ use std::fs;
 use std::path::PathBuf;
 
 /// Discovered model lists and fitted capabilities, cached under
-/// `$XDG_STATE_HOME/nuo/remote_catalog.json`.
+/// `$XDG_STATE_HOME/nuo-server/remote_catalog.json`.
 ///
 /// Lives under state (not cache) since the contents — discovered model ids,
 /// ETag revalidation metadata, advertised capability fields — are
 /// program-generated state the user expects to survive restarts rather than
-/// regenerable-from-scratch cache data. A pre-0.43 build wrote this file under
-/// `$XDG_CACHE_HOME/nuo/remote_catalog.json`; that legacy copy is read once
-/// on first load after upgrade and adopted into the state path (see
-/// [`Self::load`]).
+/// regenerable-from-scratch cache data.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteCatalogCache {
     /// Cached discovered model lists, keyed by connection id:
@@ -68,10 +65,8 @@ impl RemoteCatalogCache {
 
     /// Read `remote_catalog.json`, returning an empty value if missing or unparseable.
     ///
-    /// Clean break: no cache-dir migration shim. A file left at
-    /// the retired `$XDG_CACHE_HOME/nuo/remote_catalog.json` location is
-    /// ignored and re-derived — the catalog is program-generated state, so a
-    /// missing read costs one refresh, not correctness.
+    /// The catalog is program-generated state: a missing read costs one
+    /// refresh, not correctness.
     pub fn load() -> Self {
         let path = Self::file_path();
         if let Ok(content) = fs::read_to_string(&path) {
@@ -80,7 +75,7 @@ impl RemoteCatalogCache {
         Self::default()
     }
 
-    /// Persist atomically to `$XDG_STATE_HOME/nuo/remote_catalog.json`.
+    /// Persist atomically to `$XDG_STATE_HOME/nuo-server/remote_catalog.json`.
     pub fn save(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let bytes = serde_json::to_vec_pretty(self)?;
         fsutil::atomic_write_bytes(&Self::file_path(), &bytes)?;

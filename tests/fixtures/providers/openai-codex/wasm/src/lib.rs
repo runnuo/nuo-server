@@ -16,7 +16,7 @@ pub extern "C" fn nuo_provider_call(ptr: i32, len: i32) -> i64 {
                 use_connection_auth: true,
             })?;
             if resp.status >= 400 {
-                return Err(format!("chatgpt-codex catalog HTTP {}: {}", resp.status, resp.body));
+                return Err(format!("openai-codex catalog HTTP {}: {}", resp.status, resp.body));
             }
             let raw: Value = serde_json::from_str(&resp.body).map_err(|e| e.to_string())?;
             let models: Vec<Value> = raw.get("models").and_then(Value::as_array).cloned().unwrap_or_default()

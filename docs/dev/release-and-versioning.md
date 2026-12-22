@@ -12,13 +12,14 @@ declared in `Cargo.toml`; shared library versions live in `../nuo-lib`.
   number changes.
 - Client self-update (`nuo update`) only replaces the CLI image. Server upgrades
   are performed through this repository's binary install and supervisor restart
-  (`scripts/dev/build-install-restart.sh` or an equivalent package deployment).
+  (`scripts/dev/build-and-install.sh` or an equivalent package deployment).
 
 ## Local Build/Install
 
 ```bash
-./scripts/dev/build-install-restart.sh
-./scripts/dev/build-install-restart.sh --no-build
+./scripts/dev/build-and-install.sh            # dev_fast profile (default)
+./scripts/dev/build-and-install.sh --release  # shipping profile
+./scripts/dev/build-and-install.sh --no-build
 ./scripts/dev/uninstall.sh
 ```
 

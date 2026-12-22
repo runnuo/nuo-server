@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Independent Wire 49 consumer. Use scripts/check_wire.py for a private daemon.
+// Independent Wire 50 consumer. Use scripts/check_wire.py for a private daemon.
 const VERSION = process.env.CLIENT_VERSION ?? "0.0.1";
-const PROTOCOL_VERSION = 49;
+const PROTOCOL_VERSION = 50;
 const BASE = (process.env.DAEMON_URL ?? "http://127.0.0.1:9800").replace(/\/+$/, "");
 const WS_URL = BASE.replace(/^http:/, "ws:").replace(/^https:/, "wss:");
 const TOKEN = process.env.DAEMON_TOKEN ?? "";
@@ -108,7 +108,7 @@ async function main() {
     const socket = await connect({ protocol: PROTOCOL_VERSION, version: VERSION });
     const ack = await nextFrame(socket, (f) => f.type === "ServerHello", "server hello");
     if (ack.protocol !== PROTOCOL_VERSION || !["ready", "reloading"].includes(ack.phase.phase)) {
-      fail(step, "expected a ready Wire 49 peer");
+      fail(step, "expected a ready Wire 50 peer");
     }
     return socket;
   }

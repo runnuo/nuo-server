@@ -1,27 +1,36 @@
 use super::*;
 
 impl ThreadRegistry {
-    pub async fn create_session(&self, project: PathBuf) -> Result<String, String> {
+    pub async fn create_session(&self, project: Option<PathBuf>) -> Result<String, String> {
         self.create_session_with_options(project, nuo_protocol::ThreadInitOptions::default())
             .await
     }
 
-    /// Control plane: create a session for `project` with explicit initial posture options.
+    /// Control plane: create a session for an optional server-side `project`
+    /// with explicit initial posture options.
+    ///
+    /// When `project` is `Some`, the server validates that the path exists and
+    /// is a directory on this host before claiming the session. When `None`,
+    /// an unbound session (`workspace: None`) is created rather than guessing
+    /// the daemon's own working directory.
     ///
     /// Claims synchronously, then waits for the visible readiness transition.
     /// The control verb has no Welcome/snapshot stream, so it must not return
     /// an id whose harness is still assembling.
     pub async fn create_session_with_options(
         &self,
-        project: PathBuf,
+        project: Option<PathBuf>,
         options: nuo_protocol::ThreadInitOptions,
     ) -> Result<String, String> {
+        let binding = match project {
+            Some(raw) => {
+                let root = super::resolution::validate_workspace_path(&raw)?;
+                SessionBinding::workspace(root)
+            }
+            None => SessionBinding::unbound(),
+        };
         let handle = self
-            .claim(
-                crate::composition::startup::ThreadStart::Fresh,
-                SessionBinding::workspace(project),
-                options,
-            )
+            .claim(crate::composition::startup::ThreadStart::Fresh, binding, options)
             .await
             .map_err(|e| match e {
                 AssembleErr::NoHost => "this host cannot create sessions".to_string(),
@@ -55,15 +64,18 @@ impl ThreadRegistry {
 
     pub(super) async fn create_session_outcome(
         &self,
-        project: PathBuf,
+        project: Option<PathBuf>,
         options: nuo_protocol::ThreadInitOptions,
     ) -> ResolveOutcome {
+        let binding = match project {
+            Some(raw) => match super::resolution::validate_workspace_path(&raw) {
+                Ok(root) => SessionBinding::workspace(root),
+                Err(message) => return ResolveOutcome::refused_untaxed(message),
+            },
+            None => SessionBinding::unbound(),
+        };
         match self
-            .claim(
-                crate::composition::startup::ThreadStart::Fresh,
-                SessionBinding::workspace(project),
-                options,
-            )
+            .claim(crate::composition::startup::ThreadStart::Fresh, binding, options)
             .await
         {
             Ok(handle) => ResolveOutcome::Welcome(handle),
@@ -260,7 +272,7 @@ impl ThreadRegistry {
             ));
         }
         let status = entry.tracker.lock().await.row().status;
-        if status.is_active() {
+        if status.is_in_flight() {
             return Err(format!(
                 "session '{session_id}' is {} — interrupt it before suspending",
                 status.as_str()
@@ -398,7 +410,7 @@ impl ThreadRegistry {
         // NeedsApproval/NeedsInput also count (parked work dies with the
         // driver too).
         let status = e.tracker.lock().await.row().status;
-        if status.is_active() {
+        if status.is_in_flight() {
             let record = nuo_protocol::RoundInterrupt {
                 reason: nuo_protocol::RoundInterruptReason::Terminated,
                 at_ms: unix_epoch_ms(),

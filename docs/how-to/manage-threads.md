@@ -127,8 +127,8 @@ nuo status
 ```
 
 Set `NUO_TOKEN` for remote probes. To run the host in the foreground, use
-`nuo-server`. On Linux, manage a registered user service from the server
-host with `nuo-server service start`, `stop`, or `restart`.
+`nuo-server`. On Linux, manage the registered user service through the OS
+supervisor (`systemctl --user start|stop|restart nuo-server.service`).
 
 ---
 

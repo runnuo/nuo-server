@@ -62,5 +62,8 @@ pub(crate) async fn build_full_session_snapshot(
             .map(|workspace| workspace.root.to_string_lossy().to_string()),
     });
     snapshot.command_catalog = Some(hosted.command_catalog.clone());
+    if let Some(agent) = hosted.agent_for_session_end.as_ref() {
+        snapshot.tool_display = agent.snapshot_tool_display();
+    }
     snapshot
 }

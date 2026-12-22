@@ -4,8 +4,8 @@
 pub mod handlers_chat;
 pub mod handlers_history;
 pub mod handlers_permission;
+pub mod handlers_plugin_config;
 pub mod handlers_provider;
 pub mod handlers_slash;
 pub mod handlers_thread;
-pub mod handlers_websearch;
 pub mod slash_handler;
