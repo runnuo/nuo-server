@@ -30,7 +30,7 @@
 
 ## 快速上手
 
-Linux 标准安装使用当前用户的 systemd，详见[安装、升级和回滚](deploy/README.md#systemd)。脚本会构建并安装服务端、渲染两个单元并重载 systemd；如果服务正在运行则自动重启。
+Linux 标准安装使用当前用户的 systemd，详见[安装、升级和回滚](deploy/README.md#systemd)。脚本会构建并安装服务端、渲染两个单元并重载 systemd，不会自动启动或重启服务。
 
 ```bash
 ./scripts/dev/build-and-install.sh            # 默认 dev_fast profile

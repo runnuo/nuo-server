@@ -70,6 +70,7 @@ pub(super) fn help_text() -> &'static str {
 
 USAGE:
   nuo-server [run] [OPTIONS]     Run in the foreground
+  nuo-server update [--check] [VERSION]
   nuo-server --print-discovery-path
   nuo-server --print-data-path
   nuo-server --print-protocol-version

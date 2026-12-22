@@ -33,7 +33,7 @@ spending limits and prior usage before enabling budgeted connections.
 
 ## Quick Start
 
-The standard Linux install uses [systemd user units](deploy/README.md#systemd). The installer builds and installs the host, renders both units, reloads systemd, and restarts the service if it is already active.
+The standard Linux install uses [systemd user units](deploy/README.md#systemd). The installer builds and installs the host, renders both units, and reloads systemd without starting or restarting the service.
 
 ```bash
 ./scripts/dev/build-and-install.sh            # dev_fast profile (default)

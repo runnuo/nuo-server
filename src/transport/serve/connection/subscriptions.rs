@@ -398,11 +398,7 @@ pub(super) async fn handle_subscribe_frame(
         return MuxControl::Continue;
     }
 
-    match env
-        .registry
-        .resolve(target, sub_project.as_deref())
-        .await
-    {
+    match env.registry.resolve(target, sub_project.as_deref()).await {
         crate::hosting::registry::ResolveOutcome::Welcome(new_handle) => {
             let tid = new_handle.session_id().await;
             // Subscribe a new receiver before reading the snapshot. Retire

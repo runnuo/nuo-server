@@ -15,10 +15,10 @@ license = "MIT"
 
 [workspace.dependencies]
 nuo-trust = { path = "crates/nuo-trust" }
-nuo-agent-tools = { path = "../nuo-agent/crates/nuo-agent-tools" }
-nuo-skills = { path = "../nuo-agent/crates/nuo-skills" }
-nuo-tool-execution = { path = "../nuo-agent/crates/nuo-tool-execution" }
-nuo-context = { path = "../nuo-agent/crates/nuo-context" }
+nuo-agent-tools = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.1" }
+nuo-skills = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.1" }
+nuo-tool-execution = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.1" }
+nuo-context = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.1" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
@@ -50,17 +50,17 @@ tempfile = "3"
 wasmi = { version = "2", default-features = false, features = ["std", "validate", "auto-dispatch"] }
 wat = "1"
 
-# Shared libraries from `../nuo-lib`
-nuo-protocol = { version = "0.0.1", path = "../nuo-lib/crates/nuo-protocol" }
-nuo-tool-sdk = { version = "0.0.1", path = "../nuo-lib/crates/nuo-tool-sdk" }
-nuo-host = { version = "0.0.1", path = "../nuo-lib/crates/nuo-host" }
+# Shared libraries from `runnuo/nuo-lib`
+nuo-protocol = { version = "0.0.1", git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.1" }
+nuo-tool-sdk = { version = "0.0.1", git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.1" }
+nuo-host = { version = "0.0.1", git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.1" }
 
 # Agent execution domain
-nuo-authorization = { version = "0.0.1", path = "../nuo-agent/crates/nuo-authorization" }
+nuo-authorization = { version = "0.0.1", git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.1" }
 nuo-model-routing = { path = "crates/nuo-model-routing" }
-nuo-model-wire = { path = "../nuo-lib/crates/nuo-model-wire" }
-nuo-workspace = { path = "../nuo-agent/crates/nuo-workspace", features = ["local"] }
-nuo-agent = { version = "0.0.1", path = "../nuo-agent/crates/nuo-agent" }
+nuo-model-wire = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.1" }
+nuo-workspace = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.1", features = ["local"] }
+nuo-agent = { version = "0.0.1", git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.1" }
 
 # Server-owned crates
 nuo-persistence = { version = "0.0.1", path = "crates/nuo-persistence" }
@@ -110,7 +110,7 @@ nuo-context.workspace = true
 tempfile.workspace = true
 nuo-protocol = { workspace = true, features = ["wire"] }
 nuo-persistence = { workspace = true }
-nuo-host = { workspace = true, features = ["image", "fs-watcher"] }
+nuo-host = { workspace = true, features = ["image", "fs-watcher", "update"] }
 nuo-model-routing.workspace = true
 nuo-model-wire.workspace = true
 inventory = { workspace = true }

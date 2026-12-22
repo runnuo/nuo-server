@@ -30,7 +30,11 @@ impl ThreadRegistry {
             None => SessionBinding::unbound(),
         };
         let handle = self
-            .claim(crate::composition::startup::ThreadStart::Fresh, binding, options)
+            .claim(
+                crate::composition::startup::ThreadStart::Fresh,
+                binding,
+                options,
+            )
             .await
             .map_err(|e| match e {
                 AssembleErr::NoHost => "this host cannot create sessions".to_string(),
@@ -75,7 +79,11 @@ impl ThreadRegistry {
             None => SessionBinding::unbound(),
         };
         match self
-            .claim(crate::composition::startup::ThreadStart::Fresh, binding, options)
+            .claim(
+                crate::composition::startup::ThreadStart::Fresh,
+                binding,
+                options,
+            )
             .await
         {
             Ok(handle) => ResolveOutcome::Welcome(handle),

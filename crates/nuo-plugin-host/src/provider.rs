@@ -865,13 +865,7 @@ mod tests {
             check_guest(&package, id);
             count += 1;
         }
-        assert!(
-            count > 0
-                && data
-                    .path()
-                    .join("google-antigravity/plugin.wasm")
-                    .exists()
-        );
+        assert!(count > 0 && data.path().join("google-antigravity/plugin.wasm").exists());
     }
 
     fn check_guest(package: &std::path::Path, id: &str) {

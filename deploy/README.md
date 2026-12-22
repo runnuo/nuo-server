@@ -103,10 +103,11 @@ The standard Linux installation uses the systemd user manager. Run as
 the account that owns the data with `NUO_HOME` unset. From a checkout,
 `./scripts/dev/build-and-install.sh` builds and installs the binary, renders the
 `deploy/systemd/` templates into `~/.config/systemd/user/` with the absolute
-executable path, reloads systemd, and restarts `nuo-server.service` if it is
-already active. Review the backup procedure below before an upgrade. The
+executable path, and reloads systemd without starting or restarting the running
+service. Review the backup procedure below before an upgrade. The
 `nuo-server` binary has no service subcommand and does not render or install
-units; deployment scripts own that contract.
+units; deployment scripts own registration while the OS supervisor owns process
+lifecycle.
 
 ```bash
 ./scripts/dev/build-and-install.sh            # dev_fast profile (default)
@@ -172,10 +173,12 @@ previous Server and use the corresponding pair for rollback.
    off-host copy. Exclude ephemeral sockets and discovery records.
 3. The local dev script `scripts/dev/build-and-install.sh` atomically replaces
    `${PREFIX:-$HOME/.local}/bin/nuo-server`, renders the standard user units,
-   reloads systemd, and restarts `nuo-server.service` when active. It does not
+   and reloads systemd. It does not start or restart the service, nor does it
    perform data snapshots or rollback; take the offline backup in step 2 before
-   upgrading production data. Custom units or paths require a separate
-   supervised rollout.
+   upgrading production data, then restart `nuo-server.service` explicitly via
+   `systemctl --user restart nuo-server.service` (or `enable --now
+   nuo-server.socket` on first install). Custom units or paths require a
+   separate supervised rollout.
 4. Keep clients disconnected through readiness. Verify `/readyz`,
    `nuo status --check --json`, history and a controlled turn. A restart rotates
    the remote token. Refresh the secret before resuming remote traffic.

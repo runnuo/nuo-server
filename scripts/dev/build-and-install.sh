@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Build this checkout, install `nuo-server` and its systemd user units into the
-# per-user prefix, and restart the user service if it is currently active.
+# per-user prefix, and reload the systemd user manager. Process lifecycle
+# (`start`, `stop`, `restart`) belongs to the OS supervisor and is never
+# invoked by this script.
 #
 # Uses the `dev_fast` profile by default (incremental, no LTO, optimized) for
 # fast local iteration. Pass `--release` for the shipping profile, or
@@ -53,19 +55,6 @@ if [[ -L $dst || ( -e $dst && ( ! -f $dst || ! -O $dst ) ) ]]; then
     exit 1
 fi
 
-mkdir -p "$prefix/bin"
-resolved_dst="$(cd -- "$(dirname -- "$dst")" && pwd)/$(basename -- "$dst")"
-if [[ $resolved_dst =~ [[:space:]%\;\"\'\\#] ]]; then
-    echo "Server path contains characters invalid for unquoted systemd ExecStart: $resolved_dst" >&2
-    exit 1
-fi
-
-tmp="$(mktemp "$prefix/bin/.nuo-server-install.XXXXXX")"
-trap 'rm -f -- "$tmp"' EXIT
-install -m 755 "$built" "$tmp"
-mv -f -- "$tmp" "$dst"
-trap - EXIT
-
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 service_unit="$unit_dir/nuo-server.service"
 socket_unit="$unit_dir/nuo-server.socket"
@@ -76,14 +65,25 @@ for unit in "$service_unit" "$socket_unit"; do
     fi
 done
 
-mkdir -p "$unit_dir"
+mkdir -p "$prefix/bin" "$unit_dir"
+resolved_dst="$(cd -- "$(dirname -- "$dst")" && pwd)/$(basename -- "$dst")"
+if [[ $resolved_dst =~ [[:space:]%\;\"\'\\#] ]]; then
+    echo "Server path contains characters invalid for unquoted systemd ExecStart: $resolved_dst" >&2
+    exit 1
+fi
+
 escaped_dst="${resolved_dst//\\/\\\\}"
 escaped_dst="${escaped_dst//&/\\&}"
 escaped_dst="${escaped_dst//|/\\|}"
 
+# Stage binary and rendered unit files completely before replacing any live
+# target so a preflight or render failure never leaves a partial install.
+tmp_bin="$(mktemp "$prefix/bin/.nuo-server-install.XXXXXX")"
 tmp_svc="$(mktemp "$unit_dir/.nuo-server.service.XXXXXX")"
 tmp_sock="$(mktemp "$unit_dir/.nuo-server.socket.XXXXXX")"
-trap 'rm -f -- "$tmp_svc" "$tmp_sock"' EXIT
+trap 'rm -f -- "$tmp_bin" "$tmp_svc" "$tmp_sock"' EXIT
+
+install -m 755 "$built" "$tmp_bin"
 sed "s|^ExecStart=%h/.local/bin/nuo-server\$|ExecStart=$escaped_dst|" \
     "$repo/deploy/systemd/nuo-server.service" > "$tmp_svc"
 if ! grep -qxF "ExecStart=$resolved_dst" "$tmp_svc"; then
@@ -92,6 +92,8 @@ if ! grep -qxF "ExecStart=$resolved_dst" "$tmp_svc"; then
 fi
 cp -- "$repo/deploy/systemd/nuo-server.socket" "$tmp_sock"
 chmod 600 "$tmp_svc" "$tmp_sock"
+
+mv -f -- "$tmp_bin" "$dst"
 mv -f -- "$tmp_svc" "$service_unit"
 mv -f -- "$tmp_sock" "$socket_unit"
 trap - EXIT
@@ -102,8 +104,7 @@ if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/d
     systemctl --user daemon-reload
     state="$(systemctl --user is-active nuo-server.service 2>/dev/null || true)"
     if [[ $state == active || $state == activating || $state == reloading ]]; then
-        systemctl --user restart nuo-server.service
-        echo "Restarted nuo-server.service." >&2
+        echo "nuo-server.service is running (previous binary); restart with: systemctl --user restart nuo-server.service" >&2
     else
         echo "Start with: systemctl --user enable --now nuo-server.socket" >&2
     fi

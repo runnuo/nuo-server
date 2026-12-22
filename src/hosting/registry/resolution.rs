@@ -19,7 +19,10 @@ pub(super) fn validate_workspace_path(raw: &std::path::Path) -> Result<PathBuf, 
     }
     match std::fs::metadata(raw) {
         Ok(meta) if meta.is_dir() => Ok(nuo_host::paths::find_project_root(raw)),
-        Ok(_) => Err(format!("workspace path '{}' is not a directory", raw.display())),
+        Ok(_) => Err(format!(
+            "workspace path '{}' is not a directory",
+            raw.display()
+        )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(format!(
             "workspace path '{}' does not exist on this server",
             raw.display()

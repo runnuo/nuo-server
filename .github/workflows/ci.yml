@@ -86,7 +86,93 @@ jobs:
           tests/author.sh "$NUO_TEST_SERVER_BIN"
           python3 -B tests/recovery.py
           python3 tests/qualification.py --workers 4 --rounds 300
-      - run: python3 scripts/release.py
+      - name: Stage release artifacts and manifest
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, platform, shutil, subprocess, tomllib
+          from pathlib import Path
+
+          ROOT = Path.cwd()
+          CLI = ROOT.parent / "nuo-cli"
+          LIB = ROOT.parent / "nuo-lib"
+          AGENT = ROOT.parent / "nuo-agent"
+          SOURCES = (ROOT, CLI, LIB, AGENT)
+          TRIPLE = "x86_64-unknown-linux-gnu"
+          REPO = os.environ.get("GITHUB_REPOSITORY", "runnuo/nuo-server")
+
+          def digest(path: Path) -> str:
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+          def output(*args) -> str:
+              return subprocess.check_output(args, text=True).strip()
+
+          def version(repo: Path) -> str:
+              return tomllib.loads((repo / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+
+          if platform.system() != "Linux" or platform.machine() != "x86_64":
+              raise SystemExit(f"packaging requires a {TRIPLE} runner")
+
+          versions = {version(repo) for repo in SOURCES}
+          if len(versions) != 1:
+              raise SystemExit(f"workspace versions differ: {sorted(versions)}")
+          ver = versions.pop()
+          tag = f"v{ver}"
+          if os.getenv("GITHUB_REF_TYPE") == "tag" and os.environ["GITHUB_REF_NAME"] != tag:
+              raise SystemExit(f"tag {os.environ['GITHUB_REF_NAME']} differs from package version {tag}")
+
+          server = Path(os.getenv("NUO_TEST_SERVER_BIN", ROOT / "target/release/nuo-server")).resolve()
+          cli = Path(os.getenv("NUO_TEST_BIN", CLI / "target/release/nuo")).resolve()
+          dist = ROOT / "dist"
+          if dist.exists():
+              shutil.rmtree(dist)
+          dist.mkdir(parents=True)
+
+          protocol = int(output(server, "--print-protocol-version"))
+          for binary in (server, cli):
+              got = output(binary, "--version").split()[1]
+              if got != ver:
+                  raise SystemExit(f"wrong binary version in {binary}: expected {ver}, got {got}")
+              shutil.copy2(binary, dist / f"{binary.name}-{TRIPLE}")
+
+          for unit in ("nuo-server.service", "nuo-server.socket"):
+              shutil.copy2(ROOT / "deploy/systemd" / unit, dist / unit)
+
+          base_url = f"https://github.com/{REPO}/releases/download/{tag}"
+          cli_asset = f"nuo-{TRIPLE}"
+          server_asset = f"nuo-server-{TRIPLE}"
+          manifest = {
+              "version": tag,
+              "protocol": protocol,
+              "cli": {
+                  TRIPLE: {
+                      "url": f"{base_url}/{cli_asset}",
+                      "sha256": digest(dist / cli_asset),
+                  }
+              },
+              "server": {
+                  TRIPLE: {
+                      "url": f"{base_url}/{server_asset}",
+                      "sha256": digest(dist / server_asset),
+                  }
+              },
+          }
+          (dist / "nuo-release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+          sources = {}
+          for repo in SOURCES:
+              commit = output("git", "-C", repo, "rev-parse", "HEAD") if (repo / ".git").exists() else None
+              if os.getenv("GITHUB_REF_TYPE") == "tag":
+                  if not commit or output("git", "-C", repo, "status", "--porcelain"):
+                      raise SystemExit(f"release requires a clean checkout of {repo.name}")
+                  if output("git", "-C", repo, "rev-list", "-n", "1", f"refs/tags/{tag}") != commit:
+                      raise SystemExit(f"{repo.name} is not at {tag}")
+              sources[repo.name] = {"revision": commit, "lock_sha256": digest(repo / "Cargo.lock")}
+          (dist / "sources.json").write_text(json.dumps(sources, indent=2) + "\n")
+
+          checks = "".join(f"{digest(p)}  {p.name}\n" for p in sorted(dist.iterdir()))
+          (dist / "SHA256SUMS").write_text(checks)
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x86_64

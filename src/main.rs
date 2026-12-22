@@ -86,6 +86,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         [cmd, rest @ ..] if cmd == "plugin" => return plugin::run(rest),
+        [cmd, rest @ ..] if matches!(cmd.as_str(), "update" | "upgrade") => {
+            return commands::update::run(rest);
+        }
         [cmd] if cmd == "--print-protocol-version" => {
             println!("{}", nuo_protocol::PROTOCOL_VERSION);
             return Ok(());

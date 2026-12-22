@@ -1609,6 +1609,7 @@ dependencies = [
 [[package]]
 name = "nuo-agent"
 version = "0.0.1"
+source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.1#02384466fecc13f6f3b0ec9fdad34cde6b2677f1"
 dependencies = [
  "async-trait",
  "fastrand",
@@ -1633,6 +1634,7 @@ dependencies = [
 [[package]]
 name = "nuo-agent-tools"
 version = "0.0.1"
+source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.1#02384466fecc13f6f3b0ec9fdad34cde6b2677f1"
 dependencies = [
  "async-trait",
  "inventory",
@@ -1645,6 +1647,7 @@ dependencies = [
 [[package]]
 name = "nuo-authorization"
 version = "0.0.1"
+source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.1#02384466fecc13f6f3b0ec9fdad34cde6b2677f1"
 dependencies = [
  "nuo-protocol",
  "nuo-tool-sdk",
@@ -1657,6 +1660,7 @@ dependencies = [
 [[package]]
 name = "nuo-context"
 version = "0.0.1"
+source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.1#02384466fecc13f6f3b0ec9fdad34cde6b2677f1"
 dependencies = [
  "async-trait",
  "nuo-host",
@@ -1672,11 +1676,13 @@ dependencies = [
 [[package]]
 name = "nuo-host"
 version = "0.0.1"
+source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.1#60752d7d30cf90997a2753ccf451772e00926b1e"
 dependencies = [
  "base64",
  "directories",
  "image",
  "libc",
+ "netune",
  "notify",
  "nuo-protocol",
  "serde",
@@ -1716,6 +1722,7 @@ dependencies = [
 [[package]]
 name = "nuo-model-wire"
 version = "0.0.1"
+source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.1#60752d7d30cf90997a2753ccf451772e00926b1e"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1791,6 +1798,7 @@ dependencies = [
 [[package]]
 name = "nuo-protocol"
 version = "0.0.1"
+source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.1#60752d7d30cf90997a2753ccf451772e00926b1e"
 dependencies = [
  "async-trait",
  "base64",
@@ -1872,6 +1880,7 @@ dependencies = [
 [[package]]
 name = "nuo-skills"
 version = "0.0.1"
+source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.1#02384466fecc13f6f3b0ec9fdad34cde6b2677f1"
 dependencies = [
  "async-trait",
  "nuo-protocol",
@@ -1883,6 +1892,7 @@ dependencies = [
 [[package]]
 name = "nuo-tool-execution"
 version = "0.0.1"
+source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.1#02384466fecc13f6f3b0ec9fdad34cde6b2677f1"
 dependencies = [
  "async-trait",
  "futures",
@@ -1899,6 +1909,7 @@ dependencies = [
 [[package]]
 name = "nuo-tool-macros"
 version = "0.0.1"
+source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.1#60752d7d30cf90997a2753ccf451772e00926b1e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1909,6 +1920,7 @@ dependencies = [
 [[package]]
 name = "nuo-tool-sdk"
 version = "0.0.1"
+source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.1#60752d7d30cf90997a2753ccf451772e00926b1e"
 dependencies = [
  "async-trait",
  "inventory",
@@ -1930,6 +1942,7 @@ version = "0.0.1"
 [[package]]
 name = "nuo-ui-view"
 version = "0.0.1"
+source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.1#60752d7d30cf90997a2753ccf451772e00926b1e"
 dependencies = [
  "serde",
 ]
@@ -1953,6 +1966,7 @@ dependencies = [
 [[package]]
 name = "nuo-workspace"
 version = "0.0.1"
+source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.1#02384466fecc13f6f3b0ec9fdad34cde6b2677f1"
 dependencies = [
  "nuo-protocol",
  "nuo-tool-sdk",

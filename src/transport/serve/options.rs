@@ -133,7 +133,7 @@ pub fn protocol_mismatch_error(client: u32, client_version: Option<&str>) -> Str
         format!(
             "client/server wire protocol mismatch: client protocol {client} is older \
              than this server's protocol {current}. \
-             Please update your nuo client to build {server} or newer{builds}.",
+             Please run `nuo update` to upgrade your client to build {server} or newer{builds}.",
             current = PROTOCOL_VERSION,
             server = server_version()
         )
@@ -141,8 +141,8 @@ pub fn protocol_mismatch_error(client: u32, client_version: Option<&str>) -> Str
         format!(
             "client/server wire protocol mismatch: client protocol {client} is newer \
              than this server's protocol {current}. \
-             Update the host and restart it with its supervisor, then rerun \
-             this command{builds}.",
+             Run `nuo-server update` on the server host and restart it with its supervisor, \
+             then rerun this command{builds}.",
             current = PROTOCOL_VERSION
         )
     }

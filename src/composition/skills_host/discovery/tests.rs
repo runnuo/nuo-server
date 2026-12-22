@@ -52,9 +52,7 @@ fn redirected_nuo_directory_is_neither_scanned_nor_watched() {
         ..Default::default()
     };
     assert_eq!(project_roots(&config).count(), 0);
-    assert!(
-        !discoverable_skill_directories(&config).contains(&project.path().join(".nuo/skills"))
-    );
+    assert!(!discoverable_skill_directories(&config).contains(&project.path().join(".nuo/skills")));
     let store = super::super::WorkspaceSecurityStore::load_from(project.path().join("trust.db"));
     assert!(
         store
