@@ -47,7 +47,7 @@ fn asset(dir: &Path, rel: &str) -> Result<PathBuf> {
     }
     Ok(path)
 }
-pub fn inspect(dir: &Path, kind: Kind, id: &str) -> Result<Package> {
+fn read_manifest(dir: &Path, kind: Kind, id: &str) -> Result<(PathBuf, String, Value)> {
     if !is_valid_role_id(id) || dir.is_symlink() {
         return Err(format!("invalid package {id}"));
     }
@@ -61,6 +61,11 @@ pub fn inspect(dir: &Path, kind: Kind, id: &str) -> Result<Package> {
     if m["id"] != id {
         return Err(format!("manifest ID differs from {id}"));
     }
+    Ok((dir, raw, m))
+}
+
+pub fn inspect(dir: &Path, kind: Kind, id: &str) -> Result<Package> {
+    let (dir, raw, m) = read_manifest(dir, kind, id)?;
     let mut files = vec![kind.manifest().to_owned()];
     let digest = match kind {
         Kind::Provider => {
@@ -74,9 +79,6 @@ pub fn inspect(dir: &Path, kind: Kind, id: &str) -> Result<Package> {
             let plugin = roles::load_plugin_package(&dir, id)?;
             if let Some(p) = plugin.manifest.prompt_file.as_deref() {
                 files.push(p.to_owned())
-            }
-            if let Some(w) = plugin.manifest.wordmark_file() {
-                files.push(w.to_owned())
             }
             plugin.content_digest
         }
@@ -212,10 +214,11 @@ pub fn installed_tool_config_schemas() -> Vec<(String, PluginConfigSchema)> {
     schemas
 }
 
+fn tool_domain(id: &str) -> String {
+    format!("tool_plugin:{id}")
+}
+
 impl Package {
-    fn domain(&self) -> String {
-        format!("tool_plugin:{}", self.id)
-    }
     pub fn admission(&self, db: &PersistenceHandle) -> Result<&'static str> {
         Ok(match self.kind {
             Kind::Provider => providers::check_provider_plugin_admission(
@@ -234,7 +237,7 @@ impl Package {
                 let grants = db
                     .load_workspace_trust_grants_blocking(TOOL_SCOPE)
                     .map_err(error)?;
-                let domain = self.domain();
+                let domain = tool_domain(&self.id);
                 Admission::evaluate(
                     grants.iter().find(|g| g.domain == domain),
                     &self.digest,
@@ -276,7 +279,7 @@ impl Package {
                 };
                 db.upsert_workspace_trust_grant_blocking(
                     TOOL_SCOPE.into(),
-                    self.domain(),
+                    tool_domain(&self.id),
                     effect,
                     self.digest.clone(),
                     effect.expires_at(now()),
@@ -490,10 +493,25 @@ impl Executable {
     }
 }
 
+/// A retired role cannot pass admission inspection. Its bounded manifest
+/// still identifies the installed directory for an explicit removal or
+/// replacement. Never use this check on the incoming package or for grants.
+fn check_removal(dir: &Path, kind: Kind, id: &str, force: bool) -> Result<()> {
+    if force && kind == Kind::Role {
+        let (_, _, manifest) = read_manifest(dir, kind, id)?;
+        if let Some(version) = manifest["schema_version"].as_u64()
+            && (1..u64::from(nuo_protocol::ROLE_PLUGIN_SCHEMA_VERSION)).contains(&version)
+        {
+            return Ok(());
+        }
+    }
+    inspect(dir, kind, id).map(|_| ())
+}
+
 fn uninstall(db: &PersistenceHandle, kind: Kind, id: &str, force: bool) -> Result<()> {
     let dir = root(kind);
     let original = dir.join(id);
-    let pkg = inspect(&original, kind, id)?;
+    check_removal(&original, kind, id, force)?;
     if kind == Kind::Tool && !force {
         let mut dependents = Vec::new();
         let roles = root(Kind::Role);
@@ -530,7 +548,7 @@ fn uninstall(db: &PersistenceHandle, kind: Kind, id: &str, force: bool) -> Resul
             providers::PROVIDER_PLUGIN_TRUST_SCOPE,
             providers::provider_plugin_trust_domain(id),
         ),
-        Kind::Tool => (TOOL_SCOPE, pkg.domain()),
+        Kind::Tool => (TOOL_SCOPE, tool_domain(id)),
     };
     let staging = tempfile::tempdir_in(&dir).map_err(error)?;
     let backup = staging.path().join(id);
@@ -583,7 +601,7 @@ pub fn manage(
                 if !force {
                     return Err("already installed, use --force to replace".into());
                 }
-                inspect(&dest.join(id), kind, id)?;
+                check_removal(&dest.join(id), kind, id, force)?;
             }
             pkg.publish(&dest, None)?;
             let admission = pkg.admission(db)?;

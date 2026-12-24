@@ -6,9 +6,8 @@
 //!
 //! ```text
 //! roles/<role-id>/
-//!   role.toml          # Required RolePluginManifest (schema v4, closed)
+//!   role.toml          # Required RolePluginManifest (schema v5, closed)
 //!   prompt.md          # Optional prompt_file
-//!   wordmark.txt       # Optional TUI wordmark asset
 //! ```
 //!
 //! The legacy flat `roles.toml` file is retired (`[INV-ROLEPLUG-01]`).
@@ -275,23 +274,6 @@ pub fn load_plugin_package(plugin_dir: &Path, dir_id: &str) -> Result<ResolvedRo
         manifest.instructions.clone()
     };
 
-    if let Some(rel) = manifest.wordmark_file().map(str::to_owned) {
-        let file = plugin_dir
-            .join(&rel)
-            .canonicalize()
-            .map_err(|e| e.to_string())?;
-        if !file.starts_with(&canonical_root) {
-            return Err("wordmark escapes package".into());
-        }
-        let bytes = read_bounded_file(&file, MAX_ROLE_PROMPT_BYTES, "wordmark")?;
-        std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
-        hasher.update(b"wordmark:");
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(&bytes);
-        hasher.update(b"\0");
-    }
-
     let content_digest = hex::encode(hasher.finalize());
     Ok(ResolvedRolePlugin {
         manifest,
@@ -365,10 +347,9 @@ mod tests {
         let plugin_dir = dir.join(id);
         std::fs::create_dir_all(&plugin_dir).unwrap();
         std::fs::write(plugin_dir.join("prompt.md"), "You are a strict auditor.").unwrap();
-        std::fs::write(plugin_dir.join("wordmark.txt"), "AUDITOR").unwrap();
         let toml = format!(
             r#"
-schema_version = 4
+schema_version = 5
 id = "{id}"
 name = "Security Auditor"
 description = "Audits codebases"
@@ -384,13 +365,6 @@ tools = ["read", "search_text"]
 [permissions]
 confined = {confined}
 deny = ["execute_command"]
-
-[entry]
-tagline = "Audit"
-accent = "focus"
-
-[entry.tui]
-wordmark_file = "wordmark.txt"
 "#
         );
         std::fs::write(plugin_dir.join("role.toml"), toml).unwrap();
@@ -412,8 +386,18 @@ wordmark_file = "wordmark.txt"
         assert!(!plugin.requires_admission());
         let first_digest = plugin.content_digest.clone();
 
-        // Mutating referenced assets changes the digest deterministically.
+        // Unreferenced presentation files have no influence on server grants.
         std::fs::write(temp.path().join("sec-auditor/wordmark.txt"), "NEW").unwrap();
+        let same = RolePluginRegistry::load_from_dir(temp.path());
+        assert_eq!(
+            first_digest,
+            same.get("sec-auditor").unwrap().content_digest
+        );
+        std::fs::write(
+            temp.path().join("sec-auditor/prompt.md"),
+            "New instructions",
+        )
+        .unwrap();
         let reg2 = RolePluginRegistry::load_from_dir(temp.path());
         let plugin2 = reg2.get("sec-auditor").expect("reloaded");
         assert_ne!(first_digest, plugin2.content_digest);
@@ -501,7 +485,7 @@ wordmark_file = "wordmark.txt"
 
     #[cfg(unix)]
     #[test]
-    fn rejects_symlink_escape_for_prompt_and_wordmark() {
+    fn rejects_symlink_escape_for_prompt() {
         use std::os::unix::fs::symlink;
 
         let temp = tempfile::tempdir().unwrap();
@@ -515,7 +499,7 @@ wordmark_file = "wordmark.txt"
         std::fs::write(
             plugin_dir.join("role.toml"),
             r#"
-schema_version = 4
+schema_version = 5
 id = "sneaky-role"
 name = "Sneaky"
 prompt_file = "prompt.md"

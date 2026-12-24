@@ -1,4 +1,6 @@
-# Plugin Configuration
+# Server Plugin Configuration
+
+This control plane handles server packages only. Local CLI and Desktop plugins have independent configuration directories, activation and diagnostics.
 
 How an installed plugin's settings are declared, stored, validated, hot-applied
 and rendered.

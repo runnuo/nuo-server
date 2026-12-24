@@ -1,9 +1,9 @@
 //! Auxiliary request-family handlers for [`DriverCtx`] (MCP, input history,
-//! web-search/UI settings, and server endpoint inspection).
+//! server plugin configuration, and server endpoint inspection).
 
 use std::sync::Arc;
 
-use nuo_protocol::{AgentRequest, AgentResponse};
+use nuo_protocol::AgentRequest;
 
 use super::DriverCtx;
 
@@ -102,8 +102,8 @@ impl DriverCtx {
         }
     }
 
-    /// TUI layout/color and plugin-configuration requests.
-    pub(super) async fn handle_plugin_config_ui(
+    /// Server plugin configuration requests.
+    pub(super) async fn handle_plugin_config(
         &mut self,
         req: AgentRequest,
         config: &mut nuo_persistence::config::Config,
@@ -111,12 +111,6 @@ impl DriverCtx {
         let resp_tx = self.resp_tx.clone();
         let plugin_config = self.plugin_config.clone();
         match req {
-            AgentRequest::UpdateTuiLayout(layout) => {
-                let _ = resp_tx.send(AgentResponse::TuiLayoutUpdated(layout));
-            }
-            AgentRequest::UpdateTuiColorScheme { name, custom } => {
-                let _ = resp_tx.send(AgentResponse::TuiColorSchemeUpdated { name, custom });
-            }
             AgentRequest::QueryPluginConfig => {
                 crate::handlers::handlers_plugin_config::query(&*config, &plugin_config, &resp_tx);
             }
@@ -129,7 +123,7 @@ impl DriverCtx {
                 )
                 .await;
             }
-            other => unreachable!("plugin config/UI request routed to wrong handler: {other:?}"),
+            other => unreachable!("plugin config request routed to wrong handler: {other:?}"),
         }
     }
 }

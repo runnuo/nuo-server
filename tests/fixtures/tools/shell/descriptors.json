@@ -44,11 +44,10 @@
       "exec.shell"
     ],
     "presentation": {
+      "category": "terminal",
       "verb": "Run",
-      "summary_template": "$ {command}",
+      "summary_template": "Run {command}",
       "primary_arg": "command",
-      "result_kind": "command",
-      "arg_layout": "command",
       "default_expanded": false
     },
     "scope_rule": {

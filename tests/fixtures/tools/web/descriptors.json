@@ -34,11 +34,10 @@
       "web.read"
     ],
     "presentation": {
+      "category": "markdown",
       "verb": "Fetch",
       "summary_template": "Fetch {url}",
       "primary_arg": "url",
-      "result_kind": "web_article",
-      "arg_layout": "none",
       "default_expanded": false
     },
     "scope_rule": {
@@ -93,11 +92,10 @@
       "web.search"
     ],
     "presentation": {
+      "category": "list",
       "verb": "WebSearch",
       "summary_template": "Search web: {query}",
       "primary_arg": "query",
-      "result_kind": "web_search",
-      "arg_layout": "none",
       "default_expanded": false
     },
     "scope_rule": {

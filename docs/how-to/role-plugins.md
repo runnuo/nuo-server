@@ -7,6 +7,20 @@ carries no executable code and no MCP server configuration.
 
 ---
 
+## Migrate from schema 4
+
+Upgrade the server and the role packages together. Set `schema_version = 5`, remove the entire `[entry]` and `[entry.tui]` tables and omit the wordmark asset. Keep identity in `name`, `description` and the role prompt. The CLI supports local art via `logo.txt` or a CLI plugin's `renderers.wordmark`. A role no longer selects any client settings.
+
+Rebuild the package in a separate directory. Back up any local edits in the installed role before replacing it. From the rebuilt role's source checkout, with the upgraded local daemon running, use the following commands for an existing installation of `developer`.
+
+```sh
+nuo-server plugin check dist/developer
+nuo-server plugin install dist/developer --force
+nuo-server plugin reload role
+```
+
+Use the correct ID for each package. Omit `--force` for a first install. An older installed manifest can identify its directory for explicit replacement or removal (`nuo-server plugin uninstall role ID --force`). It cannot be loaded, newly installed or approved. The new manifest has a different digest. Review unconfined roles before approving them again. Thread snapshots use their own format and require no conversion.
+
 ## 1. Package Layout
 
 Each Role Plugin is a self-contained directory whose name is a strict kebab-case
@@ -14,15 +28,14 @@ Each Role Plugin is a self-contained directory whose name is a strict kebab-case
 
 ```text
 ~/.config/nuo-server/roles/security-auditor/
-├── role.toml          # Required manifest (schema_version = 4, closed)
-├── prompt.md          # Optional identity prompt referenced by `prompt_file`
-└── wordmark.txt       # Optional TUI asset referenced by `entry.tui.wordmark_file`
+├── role.toml          # Required manifest (schema_version = 5, closed)
+└── prompt.md          # Optional identity prompt referenced by `prompt_file`
 ```
 
 - `/role` management verbs (`approve`, `revoke`, `list`, `inspect`) are reserved
   and cannot be used as role ids. Domain roles such as `philosophist` and
   `operator` are installed as regular Role Plugins.
-- All relative asset paths (`prompt_file`, `entry.tui.wordmark_file`) are
+- The relative `prompt_file` path is
   validated lexically and canonically to stay strictly inside the package
   directory (symlinks escaping the directory are rejected).
 - Unknown keys are rejected. Removed fields such as `[[capabilities.wasm]]`,
@@ -33,7 +46,7 @@ Each Role Plugin is a self-contained directory whose name is a strict kebab-case
 ## 2. Manifest Format (`role.toml`)
 
 ```toml
-schema_version = 4
+schema_version = 5
 id = "security-auditor"
 name = "Security Auditor"
 version = "0.1.0"
@@ -70,14 +83,6 @@ producers = ["memory"]
 top_k = 6
 budget_tokens = 800
 max_latency_ms = 800
-
-# Optional presentation metadata.
-[entry]
-tagline = "Security review in your repository"
-accent = "focus"
-
-[entry.tui]
-wordmark_file = "wordmark.txt"
 ```
 
 A role's only elevation is requesting `confined = false`. Code that implements
@@ -98,6 +103,6 @@ role.
   to its confined posture.
 
 Confined roles require no admission approval. Whenever any referenced file in an
-admitted package changes (`role.toml`, `prompt_file`, or the wordmark), its
+admitted package changes (`role.toml` or `prompt_file`), its
 SHA-256 digest shifts and Nuo fails closed (`changed`) until you run
 `/role approve <id>` again.

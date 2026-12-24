@@ -210,6 +210,20 @@ async function main() {
   const obsolete = await nextFrame(session, (f) => f.type === "Error", "legacy request");
   if (obsolete.code !== "invalid_frame") fail(step, "accepted a legacy request");
   ok("obsolete completion request refused");
+  step = "client preferences";
+  for (const request of [
+    { UpdateTuiLayout: "local-layout" },
+    { UpdateTuiColorScheme: { name: "local-theme", custom: { accent: "local-color" } } },
+  ]) {
+    send({ type: "Request", thread_id: first.thread_id, request });
+    const result = await nextFrame(session, (f) =>
+      f.type === "Response" && f.thread_id === first.thread_id && f.generation === first.generation &&
+      (f.response?.Error || f.response?.TuiLayoutUpdated || f.response?.TuiColorSchemeUpdated), step);
+    if (result.response.Error !== "Terminal preferences are local to the client") {
+      fail(step, "expected a refusal without echoing client preferences");
+    }
+  }
+  ok("retired terminal preference requests refused");
   await complete(first, 7);
   ok("composer completion");
   step = "resubscribe";

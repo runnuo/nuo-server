@@ -14,7 +14,7 @@
 - **[nuo-server](https://github.com/runnuo/nuo-server)** (this repo): headless daemon host.
 - **[nuo-cli](https://github.com/runnuo/nuo-cli)**: standalone terminal client (CLI + TUI).
 - **[nuo-desktop](https://github.com/runnuo/nuo-desktop)**: native desktop host.
-- Each plugin owns its repository under `nuo-provider-<id>`, `nuo-tool-<id>`, `nuo-role-<id>`.
+- Each server plugin owns its repository under `nuo-provider-<id>`, `nuo-tool-<id>`, `nuo-role-<id>`.
 
 ## What This Repository Owns
 

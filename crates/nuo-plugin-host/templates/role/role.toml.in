@@ -1,4 +1,4 @@
-schema_version = 4
+schema_version = 5
 id = "@ID@"
 name = "@ID@"
 version = "0.1.0"
@@ -18,7 +18,3 @@ tools = ["read", "find_files", "search_text", "todo", "ask_user"]
 [permissions]
 confined = true
 deny = []
-
-[entry]
-tagline = "A custom role"
-accent = "neutral"

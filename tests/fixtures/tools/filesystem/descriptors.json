@@ -44,11 +44,10 @@
       "fs.read"
     ],
     "presentation": {
+      "category": "code",
       "verb": "Read",
       "summary_template": "Read {path}",
       "primary_arg": "path",
-      "result_kind": "auto",
-      "arg_layout": "none",
       "default_expanded": false
     },
     "scope_rule": {
@@ -112,12 +111,11 @@
       "fs.write"
     ],
     "presentation": {
+      "category": "diff",
       "verb": "Write",
       "summary_template": "Write {path}",
       "primary_arg": "path",
-      "result_kind": "diff",
-      "arg_layout": "none",
-      "default_expanded": false
+      "default_expanded": true
     },
     "scope_rule": {
       "kind": "path_arg",
@@ -190,12 +188,11 @@
       "fs.edit"
     ],
     "presentation": {
+      "category": "diff",
       "verb": "Edit",
       "summary_template": "Edit {path}",
       "primary_arg": "path",
-      "result_kind": "diff",
-      "arg_layout": "none",
-      "default_expanded": false
+      "default_expanded": true
     },
     "scope_rule": {
       "kind": "path_arg",
@@ -295,11 +292,10 @@
       "fs.list"
     ],
     "presentation": {
+      "category": "list",
       "verb": "List",
       "summary_template": "Find {pattern} in {path}",
       "primary_arg": "path",
-      "result_kind": "listing",
-      "arg_layout": "none",
       "default_expanded": false
     },
     "scope_rule": {
@@ -383,11 +379,10 @@
       "fs.search"
     ],
     "presentation": {
+      "category": "list",
       "verb": "Search",
       "summary_template": "Search \"{query}\" in {path}",
       "primary_arg": "query",
-      "result_kind": "matches",
-      "arg_layout": "none",
       "default_expanded": false
     },
     "scope_rule": {

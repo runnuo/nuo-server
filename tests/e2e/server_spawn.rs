@@ -313,7 +313,7 @@ async fn thread_ls_and_rm_are_role_scoped_and_durable() {
     std::fs::create_dir_all(&reviewer_role_dir).unwrap();
     std::fs::write(
         reviewer_role_dir.join("role.toml"),
-        "schema_version = 4\nid = \"code-reviewer\"\nname = \"Code Reviewer\"\n",
+        "schema_version = 5\nid = \"code-reviewer\"\nname = \"Code Reviewer\"\n",
     )
     .unwrap();
 

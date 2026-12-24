@@ -1,4 +1,4 @@
-schema_version = 4
+schema_version = 5
 id = "philosophist"
 name = "Philosophist"
 version = "0.0.1"
@@ -26,10 +26,3 @@ producers = ["memory"]
 top_k = 6
 budget_tokens = 800
 max_latency_ms = 800
-
-[entry]
-tagline = "Philosophical inquiry with long-term memory"
-accent = "calm"
-
-[entry.tui]
-wordmark_file = "wordmark.txt"

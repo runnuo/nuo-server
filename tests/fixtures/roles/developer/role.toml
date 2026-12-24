@@ -1,4 +1,4 @@
-schema_version = 4
+schema_version = 5
 id = "developer"
 name = "Software Developer"
 version = "0.0.1"
@@ -40,10 +40,3 @@ strategy = "hybrid"
 [retrieval]
 auto = false
 producers = ["memory"]
-
-[entry]
-tagline = "Software engineering in your repository"
-accent = "focus"
-
-[entry.tui]
-wordmark_file = "wordmark.txt"

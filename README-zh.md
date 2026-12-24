@@ -14,7 +14,7 @@
 - **[nuo-server](https://github.com/runnuo/nuo-server)**（本仓库）：无头 daemon 宿主。
 - **[nuo-cli](https://github.com/runnuo/nuo-cli)**：独立终端客户端（CLI + TUI）。
 - **[nuo-desktop](https://github.com/runnuo/nuo-desktop)**：原生桌面宿主。
-- 插件按包独立建仓，包括 `nuo-provider-<id>`、`nuo-tool-<id>` 和 `nuo-role-<id>`。
+- 服务端插件按包独立建仓，包括 `nuo-provider-<id>`、`nuo-tool-<id>` 和 `nuo-role-<id>`。
 
 ## 本仓库职责
 

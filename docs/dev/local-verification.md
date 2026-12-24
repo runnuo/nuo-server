@@ -395,3 +395,22 @@ boundary.
 
 - [Release & Versioning](release-and-versioning.md): dependency clusters, tag
   playbooks, and the pre-release checklist.
+
+## Cross-repository plugin verification
+
+For changes to server packages, the shared view contract or role schema 5, test against matching `nuo-lib` and `nuo-agent` checkouts. Use disposable copies of the server and CLI beside the libraries. Cargo updates the copies' lockfiles for path overrides. Keep published lockfiles pinned to release tags.
+
+Run the following in the server copy with the role sources in the adjacent `roles` directory.
+
+```sh
+cargo test --config scripts/dev/nuo-siblings.toml --lib -p nuo-plugin-host -p nuo-server
+cargo test --config scripts/dev/nuo-siblings.toml -p nuo-plugin-host --test role_migration
+cargo build --config scripts/dev/nuo-siblings.toml --bin nuo-server
+export NUO_TEST_SERVER_BIN="$PWD/target/debug/nuo-server"
+for role in developer operator philosophist
+do
+    (cd "../roles/$role" && python3 ../../nuo-lib/scripts/plugin.py test)
+done
+python3 scripts/check_wire.py
+(cd ../nuo-cli && cargo test --config scripts/dev/nuo-siblings.toml --workspace)
+```

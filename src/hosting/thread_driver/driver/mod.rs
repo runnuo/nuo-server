@@ -872,11 +872,14 @@ impl DriverCtx {
             | AgentRequest::DeleteInputHistoryEntry { .. }
             | AgentRequest::QueryRouteSettings { .. }
             | AgentRequest::SearchHistory { .. } => self.handle_history(req).await,
-            AgentRequest::UpdateTuiLayout(_)
-            | AgentRequest::UpdateTuiColorScheme { .. }
-            | AgentRequest::QueryPluginConfig
-            | AgentRequest::UpdatePluginConfig(_) => {
-                self.handle_plugin_config_ui(req, config).await
+            AgentRequest::UpdateTuiLayout(_) | AgentRequest::UpdateTuiColorScheme { .. } => {
+                // Retired Wire 50 requests. Never echo client data or acknowledge a save.
+                let _ = self.resp_tx.send(AgentResponse::Error(
+                    "Terminal preferences are local to the client".into(),
+                ));
+            }
+            AgentRequest::QueryPluginConfig | AgentRequest::UpdatePluginConfig(_) => {
+                self.handle_plugin_config(req, config).await
             }
         }
     }

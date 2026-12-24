@@ -36,7 +36,7 @@ fn native_stdio() {
     let role = home.join("dist/roles/developer");
     fs::create_dir_all(tool.join("bin")).unwrap();
     fs::create_dir_all(&role).unwrap();
-    for f in ["role.toml", "prompt.md", "wordmark.txt"] {
+    for f in ["role.toml", "prompt.md"] {
         fs::copy(src.join("roles/developer").join(f), role.join(f)).unwrap();
     }
     fs::copy(package.join("tool.toml"), tool.join("tool.toml")).unwrap();

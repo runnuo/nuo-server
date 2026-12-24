@@ -1,4 +1,4 @@
-schema_version = 4
+schema_version = 5
 id = "operator"
 name = "Systems Operator"
 version = "0.0.1"
@@ -33,10 +33,3 @@ confined = false
 [memory]
 scope = "none"
 write = "off"
-
-[entry]
-tagline = "Infrastructure, sysadmin & remote operations"
-accent = "alert"
-
-[entry.tui]
-wordmark_file = "wordmark.txt"
