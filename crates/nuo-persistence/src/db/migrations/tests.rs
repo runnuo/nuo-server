@@ -556,7 +556,7 @@ fn role_memory_uses_the_same_baseline_and_ledger_contract() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(ledger_rows, 1);
+    assert_eq!(ledger_rows, super::role_memory::MIGRATIONS.len() as i64);
     assert_eq!(
         super::role_memory::MIGRATIONS[0].checksum(),
         super::role_memory::BASELINE_CHECKSUM

@@ -106,3 +106,58 @@ Confined roles require no admission approval. Whenever any referenced file in an
 admitted package changes (`role.toml` or `prompt_file`), its
 SHA-256 digest shifts and Nuo fails closed (`changed`) until you run
 `/role approve <id>` again.
+
+## 4. Automatic retrieval
+
+Add the package to dependencies, select its reader explicitly and declare the qualified producer. Keep any existing tools needed by the role.
+
+```toml
+[dependencies]
+tools = ["philosophy-corpus"]
+
+[capabilities]
+tools = ["search_philosophy", "recall_memory"]
+
+[memory]
+scope = "role"
+write = "turn"
+strategy = "hybrid"
+
+[retrieval]
+auto = true
+producers = ["memory", "philosophy-corpus/search_philosophy"]
+top_k = 6
+budget_tokens = 1600
+max_latency_ms = 800
+```
+
+The plugin receives the current visible prompt automatically. Only admit trusted local readers. The descriptor must opt in with `retrieval.local.v1`, declare read-only risk, no effects or scope target, always available and safe for speculative use. User input, vision, control flow, child agents and path access are excluded. The package must declare confinement and omit network, execution and filesystem permissions. A missing or failed producer contributes no passages.
+
+Select 1–8 distinct producers. Set top_k to 1–20, budget_tokens to 1–8192 and max_latency_ms to 1–5000. Queries over 16 KiB skip automatic retrieval. The hybrid dialogue strategy combines lexical search, optional local embeddings and memory ranking. Project scope requires a workspace. With write off, history remains readable. To disable dialogue memory set scope to none, turn writes and profiles off and remove the memory producer.
+
+Existing threads retain their saved declaration. After installing a new package, reload plugins and select the role again or start a fresh thread. See [ADR-0014](../adr/0014-round-retrieval.md) for failure and privacy semantics.
+
+## Personal memory
+
+Enable `profile = true` in `[memory]` with a nonempty scope. It defaults to false. Role scope shares the local user's memory across threads in this server instance. Project and session scopes restrict both profile and dialogue. The model provider sees the active profile with each eligible question, even when automatic search is off. Inspect provenance and expiration with `/memory`. The model cannot issue these settings through the recall tool.
+
+```text
+/memory pin language 默认用中文
+/memory set occupation 软件工程师
+/memory
+/memory forget occupation
+/memory clear confirm
+```
+
+A repeated key replaces its previous value. Turn writes also recognize short self-descriptions such as “我正在研究自由意志”. Use the matching slot name to correct an observation. Forget deletes linked exchanges. Clear affects the current memory scope. Conversation history, legacy copies and backups remain separate. See [ADR-0015](../adr/0015-personal-memory.md) for lifecycle and limitations.
+
+### Optional offline semantic search
+
+Run from the server checkout with Python 3.11+, NumPy and the intended instance's environment. This preparation step downloads and verifies the pinned model and tokenizer. Use a persistent download cache if preferred.
+
+```sh
+data="$(nuo-server --print-data-path)"
+python3 scripts/dev/prepare-memory-model.py "$(mktemp -d)" "$data/models"
+```
+
+Restart the server after installation. Check `/memory` after warmup. Without the weights the profile, keyword search and context reads still work. Developers can set `NUO_TEST_MEMORY_MODEL="$data/models/potion-128m-v1.bin"` for the real Chinese recall and cache test.

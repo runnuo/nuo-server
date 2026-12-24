@@ -9,7 +9,9 @@
 //! dispatched entry point so the router keeps addressing `commands::<name>`.
 
 mod automation;
+mod memory;
 mod misc;
+pub(crate) use memory::memory;
 mod provider;
 mod security;
 mod thread;

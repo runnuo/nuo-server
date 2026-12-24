@@ -560,13 +560,28 @@ impl Tool for MountedTool {
         _events: Box<dyn FnMut(nuo_tool_sdk::events::SubagentEvent) + Send + 'a>,
         stream: &mut (dyn FnMut(ToolStream) + Send + 'a),
     ) -> nuo_tool_sdk::Result<ToolOutput> {
-        self.invoke(ctx, call, stream).await.map_err(|error| {
-            if ctx.is_cancelled() {
-                ToolError::cancelled(self.name())
-            } else {
-                ToolError::execution(self.name(), error)
-            }
-        })
+        self.invoke(ctx, call, stream)
+            .await
+            .map(|mut output| {
+                if let ToolOutput::View { view, .. } = &mut output {
+                    let declared = self
+                        .descriptor
+                        .presentation
+                        .as_ref()
+                        .and_then(|p| p.ui.as_ref());
+                    if view.contract.as_ref() != declared.map(|ui| &ui.contract) {
+                        view.contract = None;
+                    }
+                }
+                output
+            })
+            .map_err(|error| {
+                if ctx.is_cancelled() {
+                    ToolError::cancelled(self.name())
+                } else {
+                    ToolError::execution(self.name(), error)
+                }
+            })
     }
 }
 
@@ -576,10 +591,13 @@ impl Tool for MountedTool {
 /// role registry; the active role narrows visibility through `ToolSelection`.
 /// A package that fails Admission, initialization, or descriptor validation is
 /// skipped with a warning, never partially mounted.
-pub async fn mount(session: ToolPluginSession) -> ToolSet {
+pub async fn mount(
+    session: ToolPluginSession,
+) -> (ToolSet, std::collections::HashMap<String, Arc<dyn Tool>>) {
+    let mut readers = std::collections::HashMap::new();
     let root = lifecycle::root(PluginKind::Tool);
     let Ok(entries) = std::fs::read_dir(&root) else {
-        return ToolSet::default();
+        return (ToolSet::default(), readers);
     };
     let mut ids: Vec<String> = entries
         .filter_map(Result::ok)
@@ -634,7 +652,15 @@ pub async fn mount(session: ToolPluginSession) -> ToolSet {
             io: Mutex::new(Some(process)),
             config_schema,
         });
-        for descriptor in descriptors {
+        for mut descriptor in descriptors {
+            // Initialize cannot add or redirect installation suggestions.
+            let ui = broker.exe.package.ui.get(&descriptor.name).cloned();
+            if descriptor.presentation.is_some() || ui.is_some() {
+                descriptor
+                    .presentation
+                    .get_or_insert_with(Default::default)
+                    .ui = ui;
+            }
             if tools.variants_of(&descriptor.name).is_some() {
                 tracing::warn!(
                     plugin = %id,
@@ -643,11 +669,67 @@ pub async fn mount(session: ToolPluginSession) -> ToolSet {
                 );
                 continue;
             }
-            tools.insert(Arc::new(MountedTool {
+            let reader = local_reader(&descriptor, &broker.exe.package.manifest["permissions"]);
+            let tool: Arc<dyn Tool> = Arc::new(MountedTool {
                 broker: Arc::clone(&broker),
                 descriptor,
-            }));
+            });
+            if reader {
+                readers.insert(format!("{id}/{}", tool.name()), tool.clone());
+            }
+            tools.insert(tool);
         }
     }
-    tools
+    (tools, readers)
+}
+
+// Automatic calls can receive the current prompt. Require a dedicated contract,
+// a target-free local reader and an independently admitted native package.
+fn local_reader(d: &ToolDescriptor, permissions: &Value) -> bool {
+    d.capability_tags
+        .iter()
+        .any(|t| t == nuo_tool_sdk::plugin_protocol::LOCAL_RETRIEVAL_V1)
+        && d.risk_profile == nuo_tool_sdk::RiskProfile::ReadOnly
+        && d.effect_class == nuo_tool_sdk::EffectClass::None
+        && matches!(
+            d.scope_rule,
+            nuo_tool_sdk::plugin_protocol::ToolScopeRule::None
+        )
+        && matches!(d.availability, ToolAvailabilityRule::Always)
+        && !d.requires_user
+        && !d.requires_vision
+        && !d.path_bound
+        && !d.affects_control_flow
+        && !d.spawns_subagent
+        && d.speculative_safe
+        && permissions["confined"] == true
+        && ["network", "exec", "fs_read", "fs_write"]
+            .iter()
+            .all(|k| permissions[*k] != true)
+}
+
+#[cfg(test)]
+mod retrieval_tests {
+    use super::*;
+    #[test]
+    fn automatic_reader_requires_double_opt_in() {
+        let mut d: ToolDescriptor = serde_json::from_value(serde_json::json!({
+            "name":"search","description":"fixture","parameters_schema":{},
+            "risk_profile":"read_only","effect_class":"none","exposure":"direct",
+            "speculative_safe":true,"capability_tags":["retrieval.local.v1"]
+        }))
+        .unwrap();
+        let confined = serde_json::json!({"confined":true});
+        assert!(local_reader(&d, &confined));
+        for grant in ["network", "exec", "fs_read", "fs_write"] {
+            let mut permissions = confined.clone();
+            permissions[grant] = true.into();
+            assert!(!local_reader(&d, &permissions));
+        }
+        d.requires_user = true;
+        assert!(!local_reader(&d, &confined));
+        d.requires_user = false;
+        d.capability_tags.clear();
+        assert!(!local_reader(&d, &confined));
+    }
 }

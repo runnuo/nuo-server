@@ -6,16 +6,26 @@
 use super::catalog::{Body, Migration};
 use super::schema::Schema;
 
-pub const CURRENT_DB_VERSION: u32 = 1;
+pub const CURRENT_DB_VERSION: u32 = 2;
 
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "baseline",
-    code_revision: 1,
-    body: Body::Sql(include_str!(
-        "../../../migrations/role_memory/0001_baseline.sql"
-    )),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "baseline",
+        code_revision: 1,
+        body: Body::Sql(include_str!(
+            "../../../migrations/role_memory/0001_baseline.sql"
+        )),
+    },
+    Migration {
+        version: 2,
+        name: "profile",
+        code_revision: 1,
+        body: Body::Sql(include_str!(
+            "../../../migrations/role_memory/0002_profile.sql"
+        )),
+    },
+];
 
 pub static ROLE_MEMORY_SCHEMA: Schema =
     Schema::new("role_memory.db", MIGRATIONS, CURRENT_DB_VERSION);

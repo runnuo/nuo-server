@@ -420,6 +420,20 @@ impl ThreadSession {
         id
     }
 
+    /// Read identity, role and workspace together so a thread switch cannot
+    /// combine the policy of one conversation with another conversation's key.
+    pub async fn role_binding(
+        &self,
+    ) -> Option<(String, nuo_protocol::ThreadRoleManifest, Option<PathBuf>)> {
+        let state = self.state.lock().await;
+        let data = &state.data;
+        Some((
+            data.id.clone(),
+            data.role_manifest.clone()?,
+            data.workspace.as_ref().map(|w| w.root.clone()),
+        ))
+    }
+
     /// The immutable role manifest snapshot captured for this session, if any.
     pub async fn role_manifest(&self) -> Option<nuo_protocol::ThreadRoleManifest> {
         self.state.lock().await.data.role_manifest.clone()

@@ -673,6 +673,7 @@ impl Assembler {
         // so both see the same declared roles, the same path policy, and the same
         // dialogue memory.
         let agent_kernel_host = crate::composition::kernel_host::kernel_host(
+            self.session.clone(),
             Arc::clone(&workspace_security),
             self.shared_provider_usage.read().await.quotas.clone(),
             self.session.persistence().clone(),
@@ -680,10 +681,7 @@ impl Assembler {
         let tool_ctx = {
             let mut builder = ToolFactoryContextBuilder::new();
             builder.provide(skills_registry.clone());
-            // The host's dialogue memory reaches the recall tool as a service
-            // the tool holds the port, the product decides where the
-            // memory lives. The same host the agent is built with, so there is one
-            // memory per process rather than one per construction site.
+            // Automatic and explicit reads share this session's memory binding.
             builder.provide(nuo_agent_tools::recall_memory::RecallMemoryService::new(
                 agent_kernel_host.memory_arc(),
             ));
@@ -754,7 +752,7 @@ impl Assembler {
             .workspace_root
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        let mounted_tools =
+        let (mounted_tools, readers) =
             nuo_plugin_host::tool::mount(nuo_plugin_host::tool::ToolPluginSession {
                 database: self.session.persistence().clone(),
                 workspace: effective_tool_root,
@@ -765,6 +763,11 @@ impl Assembler {
                 resolver: offstream_reg,
             })
             .await;
+        let agent_kernel_host =
+            agent_kernel_host.with_retrieval(Arc::new(super::retrieval::Retrieval {
+                session: self.session.clone(),
+                readers,
+            }));
         for tool in mounted_tools.default_view() {
             if toolset.variants_of(tool.name()).is_some() {
                 tracing::warn!(

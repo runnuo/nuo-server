@@ -13,3 +13,9 @@ config = true
 
 [provides]
 tools = ["read_url", "search_web"]
+
+[ui.search_web]
+contract = "web.search@1"
+[ui.search_web.extensions]
+cli = "web-cli"
+desktop = "web-desktop"

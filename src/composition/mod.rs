@@ -9,6 +9,7 @@ pub mod provider_baselines;
 pub mod provider_registry;
 
 pub(crate) mod plugin_config;
+pub(crate) mod retrieval;
 pub mod role_plugins;
 pub mod skills_host;
 pub mod startup;

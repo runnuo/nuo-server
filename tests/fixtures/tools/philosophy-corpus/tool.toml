@@ -1,0 +1,13 @@
+schema_version = 1
+id = "philosophy-corpus"
+name = "Philosophy Corpus"
+version = "0.0.1"
+description = "Search local philosophy passages by concept and citation"
+runtime = "stdio"
+command = ["bin/nuo-tool-philosophy-corpus"]
+
+[permissions]
+confined = true
+
+[provides]
+tools = ["search_philosophy"]

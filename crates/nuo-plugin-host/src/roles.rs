@@ -336,6 +336,8 @@ pub fn manifest_for_plugin(plugin: &ResolvedRolePlugin) -> ThreadRoleManifest {
         admit_mcp: vec!["*".to_string()],
         permissions: plugin.manifest.permissions.clone(),
         created_at_s: now_s,
+        memory: plugin.manifest.memory.clone(),
+        retrieval: plugin.manifest.retrieval.clone(),
     }
 }
 

@@ -414,3 +414,30 @@ done
 python3 scripts/check_wire.py
 (cd ../nuo-cli && cargo test --config scripts/dev/nuo-siblings.toml --workspace)
 ```
+
+## Cross-repository retrieval verification
+
+During development before the matching SDK and agent tags are published, use adjacent `nuo-lib`, `nuo-agent`, `nuo-server`, `tools/philosophy-corpus` and `roles/philosophist` checkouts. Run from an isolated server worktree. Cargo updates its local lockfile for path overrides. Keep release lockfiles pinned to published versions.
+
+```sh
+cargo build --config scripts/dev/nuo-siblings.toml --bin nuo-server
+export NUO_TEST_SERVER_BIN="$PWD/target/debug/nuo-server"
+(cd ../tools/philosophy-corpus && python3 ../../nuo-lib/scripts/plugin.py test)
+(cd ../roles/philosophist && python3 ../../nuo-lib/scripts/plugin.py test)
+export NUO_TEST_CORPUS_BIN="$PWD/../tools/philosophy-corpus/dist/philosophy-corpus/bin/nuo-tool-philosophy-corpus"
+cargo test --config scripts/dev/nuo-siblings.toml --lib test_philosophist
+```
+
+The assembly test uses the supplied binary in a disposable home. Without the variable it uses a hermetic stdio fixture. The provider projection test lives in the agent suite and uses an offline provider.
+
+### Tool UI recommendations
+
+Build the Web package with the local SDK and point the native mount test at its staged server directory. The test runs under a temporary home, checks both recommended IDs on search and verifies that the URL reader has no recommendation. No network query is issued.
+
+```sh
+NUO_TEST_WEB_PACKAGE="$PWD/../tools/web/dist/web" \
+  cargo test --config scripts/dev/nuo-siblings.toml -p nuo-plugin-host \
+  --test native_stdio -- --ignored --exact web_recommendations
+```
+
+Run the Web repository's `cargo test --locked --test extensions` separately to verify the companion artifacts against the search projection. Install them from the Web checkout with the client commands documented there.

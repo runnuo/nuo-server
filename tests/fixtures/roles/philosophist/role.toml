@@ -7,10 +7,10 @@ prompt_file = "prompt.md"
 workspace = "unbound"
 
 [dependencies]
-tools = ["web"]
+tools = ["web", "philosophy-corpus"]
 
 [capabilities]
-tools = ["read_url", "search_web", "recall_memory", "ask_user"]
+tools = ["read_url", "search_web", "search_philosophy", "recall_memory", "ask_user"]
 
 [permissions]
 confined = true
@@ -19,10 +19,11 @@ confined = true
 scope = "role"
 write = "turn"
 strategy = "hybrid"
+profile = true
 
 [retrieval]
 auto = true
-producers = ["memory"]
+producers = ["memory", "philosophy-corpus/search_philosophy"]
 top_k = 6
-budget_tokens = 800
+budget_tokens = 1600
 max_latency_ms = 800

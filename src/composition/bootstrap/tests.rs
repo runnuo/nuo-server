@@ -403,7 +403,7 @@ async fn install_role_fixture(id: &'static str) {
         }
         let database = crate::test_support::database();
         nuo_plugin_host::lifecycle::decide(&database, Kind::Role, id, true).unwrap();
-        for name in ["filesystem", "shell", "web"] {
+        for name in ["filesystem", "shell", "web", "philosophy-corpus"] {
             let dir = nuo_plugin_host::lifecycle::root(Kind::Tool).join(name);
             fs::create_dir_all(dir.join("bin")).unwrap();
             fs::copy(
@@ -433,7 +433,36 @@ async fn install_role_fixture(id: &'static str) {
                 "#!/bin/sh\nIFS= read -r _\ncat <<'__NUO__'\n{response}\n__NUO__\nsleep 30\n"
             );
             let bin = dir.join(format!("bin/nuo-tool-{name}"));
-            fs::write(&bin, script).unwrap();
+            if name == "philosophy-corpus" {
+                if let Some(exe) = std::env::var_os("NUO_TEST_CORPUS_BIN") {
+                    fs::copy(exe, &bin).unwrap();
+                } else {
+                    use nuo_tool_sdk::plugin_protocol::*;
+                    let value = serde_json::json!([{"citation":"康德","text":"自律"}]);
+                    let reply = serde_json::to_string(&ToolHostFrame::Response {
+                        id: 1,
+                        outcome: ToolHostOutcome::Ok {
+                            result: ToolHostResponse::Execute {
+                                output: nuo_tool_sdk::ToolOutput::structured(
+                                    value.to_string(),
+                                    value,
+                                ),
+                            },
+                        },
+                    })
+                    .unwrap();
+                    fs::write(
+                        &bin,
+                        script.replace(
+                            "sleep 30",
+                            &format!("while IFS= read -r _; do echo '{reply}'; done"),
+                        ),
+                    )
+                    .unwrap();
+                }
+            } else {
+                fs::write(&bin, script).unwrap();
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -547,11 +576,9 @@ async fn test_philosophist_role_assembles_with_only_philosophist_tools() {
         "philosophist",
         nuo_protocol::AgentIdentity::from_directive("Role: philosophist. Engage in inquiry."),
     )
-    .with_tools(nuo_protocol::ToolSelection::only_builtin([
-        nuo_tool_sdk::BuiltinTool::ReadUrl,
-        nuo_tool_sdk::BuiltinTool::SearchWeb,
-        nuo_tool_sdk::BuiltinTool::RecallMemory,
-    ]));
+    .with_tools(nuo_protocol::ToolSelection::from_allowlist(
+        &nuo_plugin_host::roles::resolve_role_manifest(Some("philosophist")).tools,
+    ));
     let params = BootstrapParams {
         human_channel: None,
         identity: base_identity,
@@ -592,6 +619,56 @@ async fn test_philosophist_role_assembles_with_only_philosophist_tools() {
         tool_names.contains("recall_memory"),
         "philosophist must have recall_memory"
     );
+
+    let id = boot.session.id().await;
+    let (reply, mut responses) = tokio::sync::mpsc::unbounded_channel();
+    use crate::handlers::handlers_slash::commands::memory;
+    let before = boot.session.commands().await.len();
+    memory(&boot.session, &reply, "pin language 中文优先").await;
+    responses.try_recv().unwrap();
+    memory(&boot.session, &reply, "").await;
+    let result = responses.try_recv().unwrap();
+    assert!(serde_json::to_string(&result).unwrap().contains("中文优先"));
+    let ledger = boot.session.commands().await;
+    assert_eq!(ledger.len(), before + 1);
+    assert_eq!(ledger[before].args, "pin");
+    assert!(!serde_json::to_string(&ledger).unwrap().contains("中文优先"));
+    boot.agent
+        .host
+        .memory()
+        .record("philosophist", Some(&id), "康德", "my previous view", false)
+        .unwrap();
+    boot.agent
+        .host
+        .memory()
+        .record("philosophist", Some(&id), "我正在研究自由意志", "ok", true)
+        .unwrap();
+    let material = boot
+        .agent
+        .prepare_round_material(&id, "康德如何理解自律？")
+        .await;
+    assert_eq!(material.write_key.as_deref(), Some("philosophist"));
+    let evidence = material.evidence.expect("automatic local retrieval");
+    assert!(
+        material.update_profile && evidence.contains("自由意志") && evidence.contains("中文优先")
+    );
+    assert!(evidence.contains("my previous view"), "{evidence}");
+    assert!(evidence.contains("philosophy-corpus/search_philosophy") && evidence.contains("康德"));
+    let mut frozen = boot.session.role_manifest().await.unwrap();
+    frozen.memory.as_mut().unwrap().write = nuo_protocol::RoleMemoryWrite::Off;
+    frozen.permissions.deny.push("search_philosophy".into());
+    boot.session.set_role(frozen).await.unwrap();
+    let restricted = boot.agent.prepare_round_material(&id, "康德").await;
+    assert!(restricted.write_key.is_none());
+    assert!(!restricted.evidence.unwrap().contains("philosophy-corpus"));
+    let mut frozen = boot.session.role_manifest().await.unwrap();
+    frozen.retrieval = None;
+    boot.session.set_role(frozen).await.unwrap();
+    let only_profile = boot.agent.prepare_round_material(&id, "你好").await;
+    assert!(!only_profile.update_profile && only_profile.evidence.unwrap().contains("自由意志"));
+    boot.agent.set_active_role(Some("operator".into()));
+    let other = boot.agent.prepare_round_material(&id, "康德").await;
+    assert!(other.evidence.is_none() && other.write_key.is_none());
 
     // System operations and fs tools must NOT be admitted to philosophist:
     assert!(

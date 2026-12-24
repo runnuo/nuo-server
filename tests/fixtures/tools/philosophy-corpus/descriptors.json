@@ -1,0 +1,49 @@
+[
+  {
+    "name": "search_philosophy",
+    "aliases": [],
+    "description": "Search Analects, Kant, Plato and Epictetus by concept, author or exact passage ID. Bracketed IDs retrieve a single source. Editorial notes are labeled.",
+    "parameters_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "maximum": 20,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "query": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "variant": "",
+    "risk_profile": "read_only",
+    "effect_class": "none",
+    "exposure": "direct",
+    "scopes": [
+      "read_only"
+    ],
+    "capability_tags": [
+      "retrieval.local.v1"
+    ],
+    "scope_rule": {
+      "kind": "none"
+    },
+    "path_bound": false,
+    "requires_user": false,
+    "requires_vision": false,
+    "spawns_subagent": false,
+    "affects_control_flow": false,
+    "supports_preview": false,
+    "supports_cancel": false,
+    "speculative_safe": true,
+    "availability": "always",
+    "timeout_rule": {
+      "kind": "fixed"
+    }
+  }
+]

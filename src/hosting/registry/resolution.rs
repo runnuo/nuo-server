@@ -320,11 +320,7 @@ impl ThreadRegistry {
                 manifest.role_id.clone(),
                 role_identity.clone(),
             );
-            let mut admitted_tools = manifest.tools.clone();
-            if manifest.role_id == "developer" {
-                admitted_tools.retain(|t| t != "recall_memory");
-            }
-            role.tools = nuo_protocol::ToolSelection::from_allowlist(&admitted_tools);
+            role.tools = nuo_protocol::ToolSelection::from_allowlist(&manifest.tools);
             role.admit_mcp = manifest.admit_mcp.clone();
             role.permissions = manifest.permissions.clone();
             identity = role_identity;

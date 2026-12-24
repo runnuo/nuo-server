@@ -37,6 +37,7 @@ pub struct Package {
     pub digest: String,
     pub dir: PathBuf,
     pub manifest: Value,
+    pub(crate) ui: std::collections::BTreeMap<String, nuo_protocol::ToolUi>,
     files: Vec<String>,
 }
 fn asset(dir: &Path, rel: &str) -> Result<PathBuf> {
@@ -67,6 +68,7 @@ fn read_manifest(dir: &Path, kind: Kind, id: &str) -> Result<(PathBuf, String, V
 pub fn inspect(dir: &Path, kind: Kind, id: &str) -> Result<Package> {
     let (dir, raw, m) = read_manifest(dir, kind, id)?;
     let mut files = vec![kind.manifest().to_owned()];
+    let mut ui = Default::default();
     let digest = match kind {
         Kind::Provider => {
             let plugin = providers::load_plugin_package(&dir, id)?;
@@ -115,6 +117,7 @@ pub fn inspect(dir: &Path, kind: Kind, id: &str) -> Result<Package> {
             // from it, so a half-valid schema is refused at install time
             // rather than surfaced as a broken settings page later.
             config_schema(&m)?;
+            ui = tool_ui(&m)?;
             let mut hash = Sha256::new();
             hash.update(b"tool.toml\0");
             hash.update(raw.as_bytes());
@@ -140,8 +143,25 @@ pub fn inspect(dir: &Path, kind: Kind, id: &str) -> Result<Package> {
         digest,
         dir,
         manifest: m,
+        ui,
         files,
     })
+}
+
+/// Recommendations belong to canonical tool names in the admitted manifest.
+fn tool_ui(m: &Value) -> Result<std::collections::BTreeMap<String, nuo_protocol::ToolUi>> {
+    let Some(ui) = m.get("ui") else {
+        return Ok(Default::default());
+    };
+    let entries: std::collections::BTreeMap<String, nuo_protocol::ToolUi> =
+        serde_json::from_value(ui.clone()).map_err(error)?;
+    let tools = m["provides"]["tools"].as_array().ok_or("missing tools")?;
+    for (name, entry) in &entries {
+        if !tools.iter().any(|tool| tool.as_str() == Some(name)) || !entry.is_valid() {
+            return Err(format!("invalid UI contract for {name}"));
+        }
+    }
+    Ok(entries)
 }
 
 /// Parse the configuration schema a package manifest declares.
@@ -630,4 +650,34 @@ pub fn manage(
     }
     let inventory: Value = serde_json::from_str(&inventory(db)?).map_err(error)?;
     Ok(json!({"summary":summary,"inventory":inventory}).to_string())
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    #[test]
+    fn recommendations_only_bind_provided_tools_and_canonical_identifiers() {
+        let mut manifest: Value =
+            toml::from_str(include_str!("../../../tests/fixtures/tools/web/tool.toml")).unwrap();
+        let specs = tool_ui(&manifest).unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs["search_web"].extensions["desktop"], "web-desktop");
+        let mut unknown = manifest.clone();
+        unknown["provides"]["tools"] = json!(["read_url"]);
+        assert!(tool_ui(&unknown).is_err());
+        for invalid in [
+            "web.search",
+            "web@1",
+            "web.search@0",
+            "web.search@01",
+            "WEB.search@1",
+        ] {
+            let mut bad = manifest.clone();
+            bad["ui"]["search_web"]["contract"] = json!(invalid);
+            assert!(tool_ui(&bad).is_err());
+        }
+        manifest["ui"]["search_web"]["extensions"]["cli"] = json!("https://example.com/tool");
+        assert!(tool_ui(&manifest).is_err());
+        assert!(tool_ui(&json!({})).unwrap().is_empty());
+    }
 }

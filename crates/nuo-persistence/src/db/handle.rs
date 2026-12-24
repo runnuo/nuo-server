@@ -1314,7 +1314,23 @@ impl PersistenceHandle {
                     None
                 }
             });
-        if let Some(rm_path) = role_memory_path {
+        let mut memory_paths: Vec<_> = role_memory_path.into_iter().collect();
+        if let Some(root) = self.db_path.parent()
+            && !root.join("roles").is_symlink()
+            && let Ok(entries) = std::fs::read_dir(root.join("roles"))
+        {
+            for entry in entries.flatten() {
+                let file = entry.path().join("memory.db");
+                if entry.file_type().is_ok_and(|t| t.is_dir())
+                    && nuo_protocol::is_valid_role_id(&entry.file_name().to_string_lossy())
+                    && !file.is_symlink()
+                    && file.is_file()
+                {
+                    memory_paths.push(file);
+                }
+            }
+        }
+        for rm_path in memory_paths {
             let rm_backup_mgr =
                 super::backup::BackupManager::new(rm_path.with_extension("backups"));
             match rm_backup_mgr.create_rolling_backup_with_pruned(&rm_path, retention_limit) {

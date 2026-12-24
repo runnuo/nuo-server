@@ -1,4 +1,5 @@
 //! SQLite transactions, full-text lookup and durable role memory records.
+pub mod profile;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -27,8 +28,12 @@ pub struct RoleMemoryStore {
 impl RoleMemoryStore {
     /// Open or create the role dialogue memory database on disk.
     pub fn open(db_path: &Path) -> rusqlite::Result<Self> {
-        if let Some(parent) = db_path.parent() {
-            let _ = crate::fs_privacy::ensure_private_dir(parent);
+        if let Some(parent) = db_path.parent()
+            && !parent.exists()
+            && !parent.as_os_str().is_empty()
+        {
+            crate::fs_privacy::ensure_private_dir(parent)
+                .map_err(|_| rusqlite::Error::InvalidPath(parent.into()))?;
         }
         let conn = Connection::open(db_path)?;
         crate::fs_privacy::restrict_private_file(db_path);
@@ -41,10 +46,60 @@ impl RoleMemoryStore {
         Self::init_connection(conn, None)
     }
 
-    /// Open the standard user-global role memory database.
-    pub fn open_default() -> rusqlite::Result<Self> {
-        let path = nuo_host::paths::get().role_memory_db();
-        Self::open(&path)
+    /// Import only this role and its scoped keys. Mark completion in the same
+    /// transaction as the copy so a later erase cannot replay the old archive.
+    pub fn open_role(dirs: &nuo_host::paths::Dirs, role: &str) -> Result<Self, String> {
+        if !nuo_protocol::is_valid_role_id(role) {
+            return Err("invalid role id".into());
+        }
+        let path = dirs.role_memory_file(role);
+        for part in [
+            dirs.data_dir.join("roles"),
+            dirs.role_data_dir(role),
+            path.clone(),
+        ] {
+            if part.is_symlink() {
+                return Err("role storage cannot be a symlink".into());
+            }
+        }
+        crate::fs_privacy::ensure_private_dir(&dirs.role_data_dir(role))
+            .map_err(|e| e.to_string())?;
+        let store = Self::open(&path).map_err(|e| e.to_string())?;
+        let legacy = dirs.role_memory_db();
+        if legacy.is_symlink() {
+            return Err("legacy memory cannot be a symlink".into());
+        }
+        if legacy.is_file() {
+            let imported = store.transaction(|tx| {
+                tx.0.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM imported_roles WHERE role=?1)",
+                    [role],
+                    |r| r.get::<_, bool>(0),
+                )
+            })?;
+            if !imported {
+                let legacy_path = legacy.to_str().ok_or("legacy memory path is not UTF-8")?;
+                let mut conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
+                conn.execute("ATTACH DATABASE ?1 AS legacy", [legacy_path])
+                    .map_err(|e| e.to_string())?;
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| e.to_string())?;
+                if tx
+                    .execute("INSERT OR IGNORE INTO imported_roles VALUES (?1)", [role])
+                    .map_err(|e| e.to_string())?
+                    == 1
+                {
+                    tx.execute("INSERT INTO main.role_memories (id,role,session_id,user_prompt,role_response,created_at_s,last_accessed_at_s,access_count,strength,importance)
+                        SELECT id,role,session_id,user_prompt,role_response,created_at_s,last_accessed_at_s,access_count,strength,importance FROM legacy.role_memories
+                        WHERE role=?1 OR substr(role,1,length(?1)+1)=?1||':'",[role]).map_err(|e|e.to_string())?;
+                }
+                tx.commit().map_err(|e| e.to_string())?;
+                conn.execute_batch("DETACH DATABASE legacy")
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(store)
     }
 
     fn init_connection(mut conn: Connection, db_path: Option<&Path>) -> rusqlite::Result<Self> {
@@ -78,14 +133,8 @@ impl RoleMemoryStore {
         Ok(result)
     }
 
-    /// Clear all dialogue memories for a role.
-    pub fn clear_role_memories(&self, role: &str) -> rusqlite::Result<usize> {
-        let role = role.trim().to_lowercase();
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let count = conn
-            .prepare_cached("DELETE FROM role_memories WHERE role = ?1")?
-            .execute(params![role])?;
-        Ok(count)
+    pub fn prepare_cache(path: &Path) -> std::io::Result<()> {
+        crate::fs_privacy::ensure_private_dir(path)
     }
 }
 
@@ -131,7 +180,7 @@ impl MemoryTransaction<'_> {
     ) -> rusqlite::Result<Option<String>> {
         self.0
             .prepare_cached(
-                "SELECT id FROM role_memories WHERE role = ?1 AND user_prompt = ?2 AND role_response = ?3 AND created_at_s > ?4 ORDER BY created_at_s DESC LIMIT 1",
+                "SELECT id FROM role_memories WHERE role = ?1 AND retired=0 AND user_prompt = ?2 AND role_response = ?3 AND created_at_s > ?4 ORDER BY created_at_s DESC LIMIT 1",
             )?
             .query_row(params![role, user_prompt, role_response, after], |r| {
                 r.get(0)
@@ -183,7 +232,7 @@ impl MemoryTransaction<'_> {
             let mut stmt = conn.prepare_cached(
                 "SELECT memory_id, bm25(fts_role_memories) AS score
                  FROM fts_role_memories
-                 WHERE fts_role_memories MATCH ?1 AND role = ?2
+                 WHERE fts_role_memories MATCH ?1 AND role = ?2 AND memory_id IN (SELECT id FROM current_memories WHERE role=?2)
                  ORDER BY score ASC LIMIT ?3",
             )?;
             let rows = stmt.query_map(params![fts_query, role, (limit * 3) as i64], |row| {
@@ -223,7 +272,7 @@ impl MemoryTransaction<'_> {
         for chunk in &cjk_chunks {
             let pattern = format!("%{chunk}%");
             let mut stmt = conn.prepare_cached(
-                "SELECT id FROM role_memories
+                "SELECT id FROM current_memories
                  WHERE role = ?1 AND (user_prompt LIKE ?2 OR role_response LIKE ?2)
                  ORDER BY last_accessed_at_s DESC LIMIT ?3",
             )?;
@@ -237,10 +286,19 @@ impl MemoryTransaction<'_> {
         }
         let mut candidates = Vec::new();
         for id in &candidate_ids {
-            let entry: Option<RoleMemoryEntry> = conn
+            let entry = self.entry(role, id)?;
+            if let Some(entry) = entry {
+                let relevance = fts_scores.get(id).copied().unwrap_or(1.0);
+                candidates.push((entry, relevance));
+            }
+        }
+        Ok(candidates)
+    }
+    pub fn entry(&self, role: &str, id: &str) -> rusqlite::Result<Option<RoleMemoryEntry>> {
+        self.0
                 .prepare_cached(
                     "SELECT id, role, session_id, user_prompt, role_response, created_at_s, last_accessed_at_s, access_count, strength, importance
-                     FROM role_memories WHERE id = ?1 AND role = ?2",
+                     FROM current_memories WHERE id = ?1 AND role = ?2",
                 )?
                 .query_row(params![id,role], |row| {
                     Ok(RoleMemoryEntry {
@@ -256,14 +314,7 @@ impl MemoryTransaction<'_> {
                         importance: row.get(9)?,
                     })
                 })
-                .optional()?;
-
-            if let Some(entry) = entry {
-                let relevance = fts_scores.get(id).copied().unwrap_or(1.0);
-                candidates.push((entry, relevance));
-            }
-        }
-        Ok(candidates)
+                .optional()
     }
     pub fn stats(&self, role: &str) -> rusqlite::Result<Vec<MemoryStats>> {
         let conn = self.0;

@@ -58,7 +58,18 @@ pub async fn dispatch(cmd: String, env: SlashEnv<'_>) {
     // thread's transcript, which is a placement question the client answers from
     // `occupies_a_row` and not from this bracket.
     let mark = if effect.is_durable() {
-        Some(LedgerMark::of(&session, name, args).await)
+        Some(
+            LedgerMark::of(
+                &session,
+                name,
+                if name == "memory" {
+                    memory_verb(args)
+                } else {
+                    args
+                },
+            )
+            .await,
+        )
     } else {
         None
     };
@@ -93,6 +104,10 @@ pub async fn dispatch(cmd: String, env: SlashEnv<'_>) {
         }
         Some(BuiltinCmd::Role) => {
             commands::role(env, name, args, &parts).await;
+            Routed::Handler
+        }
+        Some(BuiltinCmd::Memory) => {
+            commands::memory(env.session, env.resp_tx, args).await;
             Routed::Handler
         }
         Some(BuiltinCmd::Search) => {
@@ -242,6 +257,14 @@ impl<'a> LedgerMark<'a> {
         if let Err(error) = session.mutate_commands(|ledger| ledger.push(record)).await {
             tracing::warn!(?error, "could not write the completeness-net record");
         }
+    }
+}
+
+pub(super) fn memory_verb(args: &str) -> &str {
+    match args.split_whitespace().next() {
+        Some(v @ ("pin" | "forget" | "clear" | "set")) => v,
+        None => "",
+        _ => "invalid",
     }
 }
 

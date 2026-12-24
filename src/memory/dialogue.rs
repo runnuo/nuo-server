@@ -16,7 +16,7 @@ const FORGETTING_THRESHOLD: f64 = 0.05;
 /// Default capacity cap per role to prevent unbounded memory growth.
 const DEFAULT_MAX_MEMORIES_PER_ROLE: usize = 1000;
 
-fn current_time_s() -> i64 {
+pub(super) fn current_time_s() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -41,22 +41,40 @@ fn calculate_retention(elapsed_s: i64, strength: f64, tau_days: f64) -> f64 {
 }
 
 pub(crate) struct DialogueMemory {
-    store: RoleMemoryStore,
+    pub(super) store: RoleMemoryStore,
+    pub(super) semantic: Option<super::semantic::Index>,
     capacity: usize,
 }
 impl DialogueMemory {
+    pub(crate) fn open(dirs: &nuo_host::paths::Dirs, role: &str) -> Result<Self, String> {
+        let mut m = Self::new(RoleMemoryStore::open_role(dirs, role)?);
+        m.semantic = Some(super::semantic::Index::new(dirs, role));
+        Ok(m)
+    }
     pub(crate) fn new(store: RoleMemoryStore) -> Self {
         Self {
             store,
+            semantic: None,
             capacity: DEFAULT_MAX_MEMORIES_PER_ROLE,
         }
     }
+    #[cfg(test)]
     pub fn record_dialogue(
+        &self,
+        role: &str,
+        id: Option<&str>,
+        q: &str,
+        a: &str,
+    ) -> Result<Option<RoleMemoryEntry>, String> {
+        self.record_turn(role, id, q, a, false)
+    }
+    pub fn record_turn(
         &self,
         role: &str,
         session_id: Option<&str>,
         user_prompt: &str,
         role_response: &str,
+        update_profile: bool,
     ) -> Result<Option<RoleMemoryEntry>, String> {
         let user_prompt = user_prompt.trim();
         let role_response = role_response.trim();
@@ -96,11 +114,22 @@ impl DialogueMemory {
         };
 
         self.store.transaction(|tx| {
-            if let Some(id) = tx.duplicate_since(&role, user_prompt, role_response, now_s - 60)? {
+            let observation = if update_profile {
+                super::profile::observe(user_prompt, &entry_id, now_s)
+            } else {
+                None
+            };
+            if observation.is_none()
+                && let Some(id) =
+                    tx.duplicate_since(&role, user_prompt, role_response, now_s - 60)?
+            {
                 tx.touch(&id, now_s, 0.0, 0)?;
                 return Ok(None);
             }
             tx.insert(&entry)?;
+            if let Some(item) = observation {
+                tx.put_profile(&role, &item)?;
+            }
             if tx.count(&role)? > self.capacity {
                 for id in eviction_ids(tx.stats(&role)?, now_s, self.capacity) {
                     tx.delete(&id)?;
@@ -115,6 +144,16 @@ impl DialogueMemory {
         query: &str,
         limit: usize,
     ) -> Result<Vec<(RoleMemoryEntry, f64)>, String> {
+        self.lookup(role, query, limit, true)
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        role: &str,
+        query: &str,
+        limit: usize,
+        reinforce: bool,
+    ) -> Result<Vec<(RoleMemoryEntry, f64)>, String> {
         let query = query.trim();
         if query.is_empty() {
             return Ok(Vec::new());
@@ -124,16 +163,80 @@ impl DialogueMemory {
         let now_s = current_time_s();
         let limit = limit.clamp(1, 20);
 
+        if let Some(id) = query.strip_prefix("context:")
+            && uuid::Uuid::parse_str(id).is_ok()
+        {
+            return self.store.transaction(|tx| {
+                Ok(tx
+                    .neighbors(&role, id)?
+                    .into_iter()
+                    .map(|e| (e, 1.))
+                    .collect())
+            });
+        }
+        let terms = search_terms(query);
+        let dense = self
+            .semantic
+            .as_ref()
+            .map(|idx| idx.search(&self.store, &role, query, limit))
+            .unwrap_or_default();
         self.store.transaction(|tx| {
-            let mut hits = rank(tx.search(&role, query, limit)?, query, now_s);
+            let mut candidates = tx.search(&role, &terms, limit)?;
+            for (id, score) in dense {
+                if let Some((_, weight)) = candidates.iter_mut().find(|(e, _)| e.id == id) {
+                    *weight += score;
+                } else if let Some(e) = tx.entry(&role, &id)? {
+                    candidates.push((e, score));
+                }
+            }
+            let mut hits = rank(candidates, &terms, now_s);
             hits.truncate(limit);
-            for (item, _) in &hits {
-                tx.touch(&item.id, now_s, 1.0, 1)?;
+            // Passive reads may time out or be dropped from the prompt.
+            if reinforce {
+                for (item, _) in &hits {
+                    tx.touch(&item.id, now_s, 1.0, 1)?;
+                }
             }
             Ok(hits)
         })
     }
 }
+// Full prompts often contain uninterrupted Han text. Keep the number of
+// fallback LIKE scans bounded and use overlapping pairs for partial matches.
+fn search_terms(query: &str) -> String {
+    let mut terms = Vec::new();
+    let is_han = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
+    for word in query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+    {
+        let mut previous = None;
+        let mut paired = false;
+        for ch in word.chars() {
+            if is_han(ch)
+                && let Some(prev) = previous
+            {
+                paired = true;
+                let pair = format!("{prev}{ch}");
+                if !terms.contains(&pair) {
+                    terms.push(pair)
+                }
+                if terms.len() == 24 {
+                    return terms.join(" ");
+                }
+            }
+            previous = is_han(ch).then_some(ch);
+        }
+        if !paired || !word.chars().all(is_han) {
+            terms.push(word.to_string())
+        }
+        if terms.len() == 24 {
+            break;
+        }
+    }
+    terms.join(" ")
+}
+
 fn rank(
     entries: Vec<(RoleMemoryEntry, f64)>,
     query: &str,
@@ -339,6 +442,12 @@ mod tests {
         let hits = store.recall("philosophist", "存在主义 自由", 5).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].0.role_response.contains("存在先于本质"));
+
+        let passive = store
+            .lookup("philosophist", "我们上次说的存在主义是什么？", 5, false)
+            .unwrap();
+        let again = store.lookup("philosophist", "存在主义", 5, false).unwrap();
+        assert_eq!(passive[0].0.access_count, again[0].0.access_count);
 
         // Single character CJK search should also match cleanly
         let hits_single = store.recall("philosophist", "美", 5).unwrap();

@@ -360,6 +360,20 @@ define_builtin_commands! {
             ("revoke", "revoke admission for an installed role plugin", Mutation),
         ],
     },
+    Memory = "/memory" : {
+        summary: "Inspect or update the active role's personal memory",
+        usage: ["/memory", "/memory pin|set <key> <value>", "/memory forget <key>", "/memory clear confirm"],
+        examples: [("/memory pin language 默认用中文", "Save a response preference")],
+        intent_keywords: ["memory","preferences","profile"],
+        effect: { bare: Reading, verb: Mutation },
+        category: Agent,
+        subcommands: [
+            ("pin", "save an instruction", Mutation),
+            ("set", "save a fact", Mutation),
+            ("forget", "erase a slot and linked exchanges", Mutation),
+            ("clear", "erase current scope with confirmation", Mutation),
+        ],
+    },
     Search = "/search" : {
         summary: "Semantic search over session history",
         usage: ["/search <query>"],

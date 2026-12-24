@@ -245,20 +245,6 @@ mod acp_fabric_tests {
         assert!(registry.fabric().dispatch(envelope).await.is_err());
     }
 
-    #[test]
-    fn resumed_developer_manifest_strips_legacy_recall_memory() {
-        let mut manifest = nuo_protocol::ThreadRoleManifest::developer();
-        manifest.tools.push("recall_memory".to_string());
-        assert!(manifest.tools.contains(&"recall_memory".to_string()));
-
-        let mut admitted_tools = manifest.tools.clone();
-        if manifest.role_id == "developer" {
-            admitted_tools.retain(|t| t != "recall_memory");
-        }
-        let selection = nuo_protocol::ToolSelection::from_allowlist(&admitted_tools);
-        assert!(!selection.scope.admits("recall_memory"));
-    }
-
     #[tokio::test]
     async fn cancelled_claim_closes_existing_and_late_subscriptions_without_touching_replacement() {
         let registry = ThreadRegistry::prehost_only(crate::test_support::database());
