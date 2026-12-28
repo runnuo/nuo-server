@@ -53,6 +53,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-machete,cargo-deny,cargo-nextest
+      - run: python3 -B tests/installer.py
       - run: python3 scripts/check_architecture.py
       - run: cargo deny check
       - run: cargo machete

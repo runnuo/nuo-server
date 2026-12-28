@@ -8,7 +8,7 @@
 
 ## 生态仓库
 
-- **[nuo](https://github.com/runnuo/nuo)**：纯文档组织门面。
+- [Nuo 组织首页](https://github.com/runnuo)提供桌面应用、终端客户端、服务端和共享库的入口。
 - **nuo-agent** 负责执行流程和授权检查。
 - **[nuo-lib](https://github.com/runnuo/nuo-lib)**：共享 Rust 库。
 - **[nuo-server](https://github.com/runnuo/nuo-server)**（本仓库）：无头 daemon 宿主。
@@ -29,6 +29,10 @@
 路由偏好和用量计费以当前 SQLite 记录为准。服务端不再读取或删除 `route_settings.json` 和 `connection_usage.json`，也不再从旧模型目录缓存提取偏好。仅存于旧文件的历史用量不会计入预算。启用受预算限制的连接前，请核对历史用量和额度。
 
 ## 快速上手
+
+如有适用的 Linux x86-64 [发行包](https://github.com/runnuo/nuo-server/releases)，请先查看 [install.sh](install.sh)，再运行 `sh install.sh` 同时安装客户端与服务端。可用 `--cli-only` 或 `--server-only` 单独安装其中一个，运行 `sh install.sh --help` 查看全部选项。如无适用的发行包，请按下文从源码构建。
+
+### 从源码构建
 
 Linux 标准安装使用当前用户的 systemd，详见[安装、升级和回滚](deploy/README.md#systemd)。脚本会构建并安装服务端、渲染两个单元并重载 systemd，不会自动启动或重启服务。
 

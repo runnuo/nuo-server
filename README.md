@@ -8,7 +8,7 @@
 
 ## Ecosystem Repositories
 
-- **[nuo](https://github.com/runnuo/nuo)**: documentation-only front door.
+- [Nuo](https://github.com/runnuo) brings together the desktop app, terminal client, server and libraries.
 - **nuo-agent** — sibling checkout for execution and authorization gates.
 - **[nuo-lib](https://github.com/runnuo/nuo-lib)**: shared Rust libraries.
 - **[nuo-server](https://github.com/runnuo/nuo-server)** (this repo): headless daemon host.
@@ -32,6 +32,14 @@ preferences in old catalog caches. File-only history will be absent. Verify
 spending limits and prior usage before enabling budgeted connections.
 
 ## Quick Start
+
+For a published Linux x86-64 [release](https://github.com/runnuo/nuo-server/releases),
+review [install.sh](install.sh) and run `sh install.sh` to install both the CLI
+and server. Choose `--cli-only` or `--server-only` for a single component.
+Run `sh install.sh --help` for all options. If no release matches your system,
+build from source using the steps below.
+
+### Build from source
 
 The standard Linux install uses [systemd user units](deploy/README.md#systemd). The installer builds and installs the host, renders both units, and reloads systemd without starting or restarting the service.
 

@@ -27,5 +27,26 @@ declared in `Cargo.toml`; shared library versions live in `../nuo-lib`.
 ./scripts/dev/uninstall.sh
 ```
 
-No script in this repository builds or installs other repositories; plugins are
-installed through the server's public control plane.
+These development scripts build and install the server from the checkout.
+Install plugins through the server's public control plane.
+
+## Release installer
+
+The [release installer](../../install.sh) downloads the server and CLI from
+the same release manifest. It requires curl, Python 3 or jq, and sha256sum
+or shasum. The release workflow currently packages Linux x86-64 binaries.
+Download the script, inspect it, then run it from the download directory.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/runnuo/nuo-server/main/install.sh -o install.sh
+sh install.sh --help
+sh install.sh
+```
+
+Use `--version vX.Y.Z` for a published tag, `--cli-only` or `--server-only` to
+select a component, and `--no-systemd` to leave user units untouched.
+Use the same prefix and component options with `--uninstall` to remove them.
+The installer checks all requested binary digests before replacing any binary.
+
+Run `python3 -B tests/installer.py` to exercise the installer without network
+access or changes to the developer's home directory.
