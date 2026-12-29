@@ -128,7 +128,6 @@ http = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
-thiserror = { workspace = true }
 netune = { workspace = true }
 walkdir = "2"
 ignore = { workspace = true }
