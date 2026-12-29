@@ -1,10 +1,8 @@
-//! Standalone deterministic workflow runtime (`WASM`, `pipeline`, `parallel`)
-//! decoupled from background scheduling.
+//! Deterministic workflow execution for WASM, pipeline and parallel packages.
 //!
-//! - [`attestation`]: host-side anti-forgery verification for `StructuredReport`
-//! - [`runner`]: single-cycle [`WorkflowRunner`] and shared action validation
-//! - [`tool`]: interactive [`RunWorkflowTool`] (`run_workflow`) gated by
-//!   `[collaboration].workflows`
+//! The runtime validates each action and verifies `StructuredReport` results.
+//! Interactive sessions can use `run_workflow` for workflows enabled in
+//! `[collaboration].workflows` without creating a background schedule.
 
 pub(crate) mod attestation;
 pub(crate) mod runner;
