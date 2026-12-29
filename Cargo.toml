@@ -8,7 +8,7 @@ exclude = ["tests/fixtures/providers"]
 resolver = "2"
 
 [workspace.package]
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -66,7 +66,7 @@ nuo-workspace = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.3
 nuo-agent = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.3" }
 
 # Server-owned crates
-nuo-persistence = { version = "0.0.2", path = "crates/nuo-persistence" }
+nuo-persistence = { version = "0.0.3", path = "crates/nuo-persistence" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

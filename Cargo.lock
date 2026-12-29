@@ -1705,7 +1705,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-model-routing"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "async-trait",
  "base64",
@@ -1751,7 +1751,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-persistence"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "crc32c",
  "futures",
@@ -1776,7 +1776,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-plugin-host"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "async-trait",
  "base64",
@@ -1834,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-server"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "async-trait",
  "base64",
@@ -1887,7 +1887,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-sessions"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "nuo-protocol",
  "serde_json",
@@ -1953,7 +1953,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-trust"
-version = "0.0.2"
+version = "0.0.3"
 
 [[package]]
 name = "nuo-ui-view"
@@ -1965,7 +1965,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-wire-server"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "futures",
  "nuo-host",
