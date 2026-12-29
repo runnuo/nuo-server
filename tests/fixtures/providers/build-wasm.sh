@@ -7,6 +7,10 @@ output="$PWD/../../../target/fixture-wasm"
 mkdir -p "$output"
 # Cargo searches the invocation directory for config. The host's patches
 # would add unused entries to the independent guests' locked manifests.
+# Resolve rustup here so leaving the workspace keeps the toolchain that
+# received the WebAssembly target, even when the user's default differs.
+toolchain=$(rustup show active-toolchain)
+export RUSTUP_TOOLCHAIN="${toolchain%% *}"
 fixtures=$PWD
 scratch=$(mktemp -d)
 trap 'rmdir -- "$scratch"' EXIT

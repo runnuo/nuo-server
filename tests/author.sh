@@ -2,10 +2,12 @@
 # Compile, package and exercise generated examples in a disposable directory.
 set -euo pipefail
 server=$(realpath "$1")
-root=$(cd "$(dirname "$0")/../.." && pwd)
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+root=$(cd ../.. && pwd)
+toolchain=$(rustup show active-toolchain)
+export RUSTUP_TOOLCHAIN="${toolchain%% *}"
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
-export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.100.0}"
 export NUO_HOME="$scratch/home" NUO_DEV=0
 export CARGO_TARGET_DIR="$root/target/template-test" CARGO_PROFILE_DEV_DEBUG=0
 cd "$scratch"
