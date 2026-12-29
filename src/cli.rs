@@ -4,6 +4,8 @@ pub(super) struct ServerCli {
     pub(super) public: bool,
     pub(super) no_local_auth: bool,
     pub(super) zero_tcp: bool,
+    #[cfg(unix)]
+    pub(super) instance_alias: Option<std::path::PathBuf>,
     pub(super) idle_exit_minutes: Option<u64>,
     pub(super) shutdown_grace_secs: Option<u64>,
     pub(super) show_help: bool,
@@ -39,6 +41,13 @@ pub(super) fn parse_args(args: &[String]) -> Result<ServerCli, String> {
             "--public" => cli.public = true,
             "--no-local-auth" => cli.no_local_auth = true,
             "--zero-tcp" => cli.zero_tcp = true,
+            #[cfg(unix)]
+            "--instance-alias" => {
+                let path = iter.next().ok_or("--instance-alias requires a directory")?;
+                if cli.instance_alias.replace(path.into()).is_some() {
+                    return Err("duplicate --instance-alias".into());
+                }
+            }
             "--idle-exit" => {
                 let raw = iter
                     .next()
@@ -63,6 +72,27 @@ pub(super) fn parse_args(args: &[String]) -> Result<ServerCli, String> {
         }
     }
     Ok(cli)
+}
+
+/// A launcher can shorten a Unix socket path without moving the profile or
+/// creating a second lock domain for the same database.
+#[cfg(unix)]
+pub(super) fn with_instance_alias(
+    mut dirs: nuo_host::paths::Dirs,
+    alias: &std::path::Path,
+) -> std::io::Result<nuo_host::paths::Dirs> {
+    if !alias.is_absolute()
+        || !alias.is_dir()
+        || alias.canonicalize()? != dirs.instance_dir().canonicalize()?
+        || alias.join("server.sock").as_os_str().len() >= 104
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--instance-alias requires a short absolute path to the existing instance directory",
+        ));
+    }
+    dirs.runtime_dir = Some(alias.to_owned());
+    Ok(dirs)
 }
 
 pub(super) fn help_text() -> &'static str {
@@ -120,6 +150,7 @@ OPTIONS:
       --public               Bind 0.0.0.0 with mandatory bearer authentication
       --no-local-auth        Disable loopback bearer token requirement
       --zero-tcp             Disable TCP listener (local UDS/IPC only)
+      --instance-alias DIR   Short absolute path to the same IPC directory (Unix)
       --idle-exit <MINUTES>  Exit after MINUTES of idleness (0 = never, default)
       --grace <SECONDS>      Graceful shutdown drain budget in seconds
   -V, --version              Print version
@@ -130,6 +161,42 @@ OPTIONS:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn instance_alias_requires_one_path() {
+        for args in [
+            vec!["--instance-alias".into()],
+            vec![
+                "--instance-alias".into(),
+                "/a".into(),
+                "--instance-alias".into(),
+                "/b".into(),
+            ],
+        ] {
+            assert!(parse_args(&args).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instance_alias_preserves_the_profile_and_cannot_redirect_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let instance = tmp.path().join("long-profile-".repeat(10));
+        std::fs::create_dir(&instance).unwrap();
+        let mut dirs = nuo_host::paths::get();
+        dirs.runtime_dir = Some(instance.clone());
+        assert!(with_instance_alias(dirs.clone(), tmp.path()).is_err());
+        assert!(with_instance_alias(dirs.clone(), &instance).is_err());
+        let alias = tmp.path().join("short");
+        std::os::unix::fs::symlink(&instance, &alias).unwrap();
+        let resolved = with_instance_alias(dirs.clone(), &alias).unwrap();
+        assert_eq!(resolved.instance_dir(), alias);
+        assert_eq!(resolved.data_dir, dirs.data_dir);
+        assert_eq!(resolved.state_dir, dirs.state_dir);
+        assert_eq!(resolved.config_dir, dirs.config_dir);
+        assert_eq!(resolved.cache_dir, dirs.cache_dir);
+    }
+
     #[test]
     fn project_scaffolding_is_not_a_daemon_command() {
         assert!(parse_args(&["init".into()]).is_err());

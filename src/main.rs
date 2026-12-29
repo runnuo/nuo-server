@@ -237,6 +237,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    #[cfg(unix)]
+    if let Some(alias) = &cli.instance_alias {
+        let dirs = cli::with_instance_alias(nuo_host::paths::get(), alias)?;
+        if !matches!(nuo_host::paths::set_default(dirs), Ok(None)) {
+            return Err("server paths already initialized".into());
+        }
+    }
     #[cfg(target_os = "linux")]
     let supervisor = activation::capture(&cli)?;
     #[cfg(not(target_os = "linux"))]

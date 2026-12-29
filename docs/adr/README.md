@@ -48,4 +48,4 @@ See [ADR-0013](0013-daemon-composition.md) for daemon composition and [ADR-0014]
 | [ADR-0053](0053-session-journal-checkpoints.md) | Recoverable checkpoints for all session journal records | Proposed | 2026-12-29 |
 | [ADR-0054](0054-journal-backup-generations.md) | Independent rolling journal backups with verified file reuse | Proposed | 2026-12-29 |
 | [ADR-0055](0055-live-thread-capabilities.md) | Live thread skills and MCP controls | Proposed | 2026-12-29 |
-| [ADR-0056](0056-portable-skill-installation.md) | Portable skill installation and bundle receipts | Proposed | 2026-12-29 |
+| [ADR-0056](0056-portable-skill-installation.md) | Portable skill installation and bundle receipts | Accepted | 2026-12-29 |

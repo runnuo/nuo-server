@@ -1,7 +1,7 @@
 ---
 id: ADR-0056
 title: "Portable skill installation and bundle receipts"
-status: draft
+status: accepted
 date: 2026-12-29
 scope: [nuo-server, nuo-host, nuo-protocol]
 superseded_by: null
@@ -9,7 +9,7 @@ superseded_by: null
 
 # 0056. Portable skill installation and bundle receipts
 
-Proposed on 2026-12-29. Implemented locally, pending maintainer review.
+Accepted on 2026-12-29.
 
 ## Context
 
@@ -43,6 +43,13 @@ and verifies the staging tree before publication. Receipt files live in
 private server state, outside scanned directories. Refuse to replace a
 user-authored skill or remove changed content. A modified skill remains
 visible in the managed inventory so the owner can inspect it.
+
+Install paths and receipt keys must remain stable across restarts. A Unix
+launcher with a long profile path can pass `--instance-alias DIR` for IPC.
+The server checks that this absolute path resolves to the existing instance
+directory. The lock and discovery record stay in that directory and the
+profile keeps its original data, state, configuration and cache paths.
+The server rejects a different directory even when it is empty.
 
 ## Alternatives and consequences
 
