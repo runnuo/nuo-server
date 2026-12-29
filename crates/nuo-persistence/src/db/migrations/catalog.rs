@@ -8,7 +8,7 @@
 use sha2::{Digest, Sha256};
 
 /// Current durable schema version. A new migration bumps this to its version.
-pub const CURRENT_DB_VERSION: u32 = 13;
+pub const CURRENT_DB_VERSION: u32 = 15;
 
 /// One immutable schema step.
 pub struct Migration {
@@ -159,6 +159,22 @@ pub const MIGRATIONS: &[Migration] = &[
             "../../../migrations/0013_provider_plugin_state.sql"
         )),
     },
+    Migration {
+        version: 14,
+        name: "thread_room_config",
+        code_revision: 1,
+        body: Body::Sql(include_str!(
+            "../../../migrations/0014_thread_room_config.sql"
+        )),
+    },
+    Migration {
+        version: 15,
+        name: "journal_checkpoints",
+        code_revision: 1,
+        body: Body::Sql(include_str!(
+            "../../../migrations/0015_journal_checkpoints.sql"
+        )),
+    },
 ];
 
 /// Immutability guard for the baseline file. The ledger checksum already
@@ -233,6 +249,16 @@ pub const SHIPPED_CHECKSUMS: &[(u32, &str, &str)] = &[
         13,
         "provider_plugin_state",
         "20aeb1c2465a80626f48a9d23672402c49e81664b456003780996a0d232101ed",
+    ),
+    (
+        14,
+        "thread_room_config",
+        "6b79a9f1fa7567d0321aac36bbd1ecdf07baeb930dc41999eaf1335ef3364111",
+    ),
+    (
+        15,
+        "journal_checkpoints",
+        "69808c1a05e278b47f2c9f5fc6132d2c250efefca02d5468a526cd54728097ac",
     ),
 ];
 

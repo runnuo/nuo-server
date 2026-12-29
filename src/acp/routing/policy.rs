@@ -1,37 +1,85 @@
-//! Routing access control and topology policy evaluation.
+//! Host-defined rights on live agent addresses. A link conveys no ownership,
+//! spawn permission, cancellation right, or access to the other agent's files.
 
-use crate::acp::envelope::AgentEnvelope;
-use std::fmt::Debug;
+use crate::acp::{AgentAddress, AgentEnvelope, ChannelId};
+use std::{fmt::Debug, path::Path};
 
-/// Outcome of evaluating a routing decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoutingDecision {
-    /// Allow the envelope to be routed to its intended target.
     Allow,
-    /// Deny the envelope with an explanatory violation reason.
     Deny { reason: String },
 }
 
-/// Pluggable policy governing inter-agent envelope dispatch and communication topology.
-///
-/// Implements Access Control (RBAC), hierarchical supervision constraints
-/// (e.g. subagents cannot steer siblings or masters), and intent blacklisting.
-pub trait RoutingPolicy: Send + Sync + Debug {
-    /// Evaluates whether `envelope` is permitted to be routed.
-    fn evaluate(&self, envelope: &AgentEnvelope) -> RoutingDecision;
+/// A trusted local binding supplied by the router, never by the envelope.
+#[derive(Clone, Copy, Debug)]
+pub struct MemberRef<'a> {
+    pub address: &'a AgentAddress,
+    pub workspace: Option<&'a Path>,
 }
 
-/// A permissive policy allowing all envelopes without restriction (default).
+#[derive(Clone, Copy, Debug)]
+pub enum ChannelAction {
+    Read,
+    Publish,
+    Subscribe,
+    Coordinate,
+    Open,
+}
+
+/// Limits apply to whole path segments, so `a/b` cannot address `a/bc`.
+#[derive(Debug, Clone)]
+pub enum ChannelAccess {
+    All,
+    Roots(Vec<ChannelId>),
+}
+
+impl ChannelAccess {
+    pub fn allows(&self, id: &ChannelId) -> bool {
+        match self {
+            Self::All => true,
+            Self::Roots(roots) => roots.iter().any(|root| id == root || id.is_within(root)),
+        }
+    }
+}
+
+/// Host policy controls both discovery and actual delivery. New policies must
+/// explicitly expose peers and boards. Suppressing discovery alone never
+/// protects a guessed address.
+pub trait RoutingPolicy: Send + Sync + Debug {
+    fn evaluate(
+        &self,
+        envelope: &AgentEnvelope,
+        from: MemberRef<'_>,
+        to: MemberRef<'_>,
+    ) -> RoutingDecision;
+
+    fn discover(&self, _from: MemberRef<'_>, _to: MemberRef<'_>) -> bool {
+        false
+    }
+
+    fn channels(&self, _member: MemberRef<'_>, _action: ChannelAction) -> ChannelAccess {
+        ChannelAccess::Roots(Vec::new())
+    }
+}
+
+/// Explicit opt-in for a trusted, single-room fabric.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AllowAllPolicy;
 
 impl RoutingPolicy for AllowAllPolicy {
-    fn evaluate(&self, _envelope: &AgentEnvelope) -> RoutingDecision {
+    fn evaluate(&self, _: &AgentEnvelope, _: MemberRef<'_>, _: MemberRef<'_>) -> RoutingDecision {
         RoutingDecision::Allow
+    }
+
+    fn discover(&self, _: MemberRef<'_>, _: MemberRef<'_>) -> bool {
+        true
+    }
+
+    fn channels(&self, _: MemberRef<'_>, _: ChannelAction) -> ChannelAccess {
+        ChannelAccess::All
     }
 }
 
-/// Closure-based routing policy adapter.
 pub struct FnRoutingPolicy<F> {
     evaluator: F,
 }
@@ -52,7 +100,12 @@ impl<F> RoutingPolicy for FnRoutingPolicy<F>
 where
     F: Fn(&AgentEnvelope) -> RoutingDecision + Send + Sync,
 {
-    fn evaluate(&self, envelope: &AgentEnvelope) -> RoutingDecision {
+    fn evaluate(
+        &self,
+        envelope: &AgentEnvelope,
+        _: MemberRef<'_>,
+        _: MemberRef<'_>,
+    ) -> RoutingDecision {
         (self.evaluator)(envelope)
     }
 }

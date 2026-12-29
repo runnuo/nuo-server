@@ -1,6 +1,6 @@
 //! Canonical inter-agent communication, addressing, envelopes, and collaborative channels.
 //!
-//! The crate defines *how agents find each other, address each other, communicate, and
+//! The module defines *how agents find each other, address each other, communicate, and
 //! delegate work in natural language* — and nothing else. It carries no
 //! cognitive logic, no model client, and no I/O beyond in-process channels.
 //!
@@ -14,9 +14,17 @@
 //! - [`routing`] — mailboxes, the router, and collaborative [`channel::Channel`]s.
 //! - [`transport`] — the seam for moving envelopes between hosts.
 //!
+//! # Trust boundary
+//!
+//! The host owns registration, routing and raw channel handles. Model-facing
+//! tools use the active mailbox binding and scoped `Fabric` operations.
+//! [`CollaborationPolicy`] grants same-workspace directed delegation or
+//! group participation. Group boards are bounded and local to one fabric.
+//! [`TaskAction`] transitions apply only to explicitly posted tasks.
+//!
 //! # Correlation model
 //!
-//! Every request/reply exchange is correlated by envelope id. A
+//! Every request/reply exchange is correlated by envelope ID and expected peer. A
 //! [`routing::Mailbox`] keeps in-flight request subscriptions separate from
 //! unsolicited traffic, so awaiting a reply can never consume — or discard — an
 //! unrelated delegation arriving at the same agent.
@@ -29,12 +37,12 @@
 // Unit tests assert by panicking: a failed `unwrap`/`expect`/`panic!` *is* the
 // test result. `cfg_attr(test, ..)` scopes that exemption to the test build only,
 // so the shipped graph stays under the workspace `deny` for these lints.
-pub mod address;
+pub use nuo_protocol::acp::address;
 pub mod channel;
-pub mod envelope;
-pub mod error;
-pub mod intent;
-pub mod manifest;
+pub use nuo_protocol::acp::envelope;
+pub use nuo_protocol::acp::error;
+pub use nuo_protocol::acp::intent;
+pub use nuo_protocol::acp::manifest;
 pub mod routing;
 pub mod signature;
 pub mod tools;
@@ -42,8 +50,8 @@ pub mod transport;
 
 pub use address::{AddressSelector, AgentAddress};
 pub use channel::{
-    Channel, ChannelId, ChannelMessage, MAX_CHANNEL_ID_LEN, NotificationDecision, NotifyReason,
-    Subscription, SubscriptionFilter, SubscriptionMode,
+    BoardTask, Channel, ChannelId, ChannelMessage, MAX_CHANNEL_ID_LEN, NotificationDecision,
+    NotifyReason, Subscription, SubscriptionFilter, SubscriptionMode, TaskAction,
 };
 pub use envelope::{AgentEnvelope, DEFAULT_MAX_HOPS, DelegationBudget, PendingRequest};
 pub use error::{ProtocolError, Result};
@@ -55,9 +63,9 @@ pub use intent::{
 };
 pub use manifest::AgentManifest;
 pub use routing::{
-    AgentPresence, AgentRouter, AllowAllPolicy, BoundaryEnforcement, Fabric, FabricMember,
-    FnRoutingPolicy, Mailbox, MailboxCore, MailboxHandle, PresenceTracker, RoutingDecision,
-    RoutingPolicy,
+    AgentPresence, AgentRouter, AllowAllPolicy, BoundaryEnforcement, ChannelAccess, ChannelAction,
+    CollaborationPolicy, Fabric, FabricMember, FnRoutingPolicy, LinkAction, Mailbox, MailboxCore,
+    MailboxHandle, MemberRef, PresenceTracker, RoutingDecision, RoutingPolicy,
 };
 pub type Timeline = Channel;
 pub use signature::{
@@ -67,7 +75,7 @@ pub use signature::{
 pub use tools::{
     AcpToolContext, DelegateToPeerTool, DelegationContext, ListChannelsTool, ListPeersTool,
     OpenChannelTool, PublishToChannelTool, ReadChannelTool, SubscribeChannelTool,
-    create_acp_direct_tools, create_acp_tools,
+    UpdateChannelTaskTool, create_acp_direct_tools, create_acp_tools,
 };
 pub use transport::{
     ChannelReceiver, ChannelSender, TransportBridge, TransportLink, TransportReceiver,

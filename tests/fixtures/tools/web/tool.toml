@@ -1,8 +1,8 @@
 schema_version = 1
 id = "web"
-name = "Web"
+name = "Web Search & Page Reader"
 version = "0.0.1"
-description = "SSRF-safe URL reader and web search tools"
+description = "Search the web and read the contents of public web pages."
 runtime = "stdio"
 command = ["bin/nuo-tool-web"]
 

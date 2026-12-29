@@ -64,7 +64,7 @@ pub fn build_archivist(
     );
 
     let agent = Arc::new(Agent::new(provider, tools, identity));
-    agent.set_kind(nuo_protocol::AgentKind::Root);
+    agent.set_relation(nuo_protocol::AgentRelation::Root);
     agent
 }
 

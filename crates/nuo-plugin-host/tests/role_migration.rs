@@ -6,11 +6,11 @@ use nuo_host::paths::{Dirs, TestDirsGuard};
 use nuo_persistence::db::PersistenceHandle;
 use nuo_plugin_host::lifecycle::{decide, inspect, manage, root};
 use nuo_plugin_host::roles::{ROLE_PLUGIN_TRUST_SCOPE, role_plugin_trust_domain};
-use nuo_protocol::{ControlRequest, PluginKind};
+use nuo_protocol::{ControlRequest, PluginAdmission, PluginKind};
 use nuo_trust::TrustEffect;
 
 const OLD: &str = "schema_version = 4\nid = 'review'\n[entry.tui]\nwordmark_file = 'logo.txt'\n";
-const NEW: &str = "schema_version = 5\nid = 'review'\n[permissions]\nconfined = false\n";
+const NEW: &str = "schema_version = 5\nid = 'review'\nname = 'Review'\nversion = '1.0.0'\ndescription = 'Evaluate a change'\nkeywords = ['audit']\n[permissions]\nconfined = false\n";
 
 #[test]
 fn replacing_a_retired_role_requires_force_and_a_fresh_admission() {
@@ -25,7 +25,7 @@ fn replacing_a_retired_role_requires_force_and_a_fresh_admission() {
     };
     let _guard = TestDirsGuard::install(dirs.clone());
     let db = PersistenceHandle::open(&dirs, None).unwrap();
-    let kind = PluginKind::Role;
+    let kind = PluginKind::Agent;
     let installed = root(kind).join("review");
     let source = base.join("source/review");
     fs::create_dir_all(&installed).unwrap();
@@ -67,12 +67,17 @@ fn replacing_a_retired_role_requires_force_and_a_fresh_admission() {
         assert_eq!(fs::read_to_string(&manifest).unwrap(), invalid);
     }
     fs::write(&manifest, OLD).unwrap();
-    install(true).unwrap();
+    let receipt = install(true).unwrap();
+    let report: nuo_protocol::PluginActionReport = serde_json::from_str(&receipt).unwrap();
+    let entry = &report.inventory.entries[0];
+    assert_eq!(entry.description.as_deref(), Some("Evaluate a change"));
+    assert_eq!(entry.metadata.keywords, ["audit"]);
+    assert_eq!(entry.schema_version, Some(5));
     assert!(!installed.join("logo.txt").exists());
     let role = inspect(&installed, kind, "review").unwrap();
-    assert_eq!(role.admission(&db).unwrap(), "changed");
+    assert_eq!(role.admission(&db).unwrap(), PluginAdmission::DigestChanged);
     decide(&db, kind, "review", true).unwrap();
-    assert_eq!(role.admission(&db).unwrap(), "trusted");
+    assert_eq!(role.admission(&db).unwrap(), PluginAdmission::Trusted);
 
     fs::write(&manifest, OLD).unwrap();
     let uninstall = |force| {
@@ -90,5 +95,19 @@ fn replacing_a_retired_role_requires_force_and_a_fresh_admission() {
     uninstall(true).unwrap();
     assert!(!installed.exists());
     install(false).unwrap();
-    assert_eq!(role.admission(&db).unwrap(), "pending");
+    assert_eq!(role.admission(&db).unwrap(), PluginAdmission::Pending);
+}
+
+#[test]
+fn agent_and_legacy_manifests_are_exclusive_and_digest_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("review");
+    fs::create_dir(&source).unwrap();
+    let load = || inspect(&source, PluginKind::Agent, "review");
+    fs::write(source.join("agent.toml"), NEW).unwrap();
+    let current = load().unwrap();
+    fs::write(source.join("role.toml"), NEW).unwrap();
+    assert!(load().is_err());
+    fs::remove_file(source.join("agent.toml")).unwrap();
+    assert_ne!(current.digest, load().unwrap().digest);
 }

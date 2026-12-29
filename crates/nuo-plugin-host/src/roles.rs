@@ -1,4 +1,4 @@
-//! Role Plugin discovery, deterministic content digesting, and Admission
+//! agent definition discovery, deterministic content digesting, and Admission
 //! evaluation.
 //!
 //! Roles are self-contained declarative package directories under
@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! roles/<role-id>/
-//!   role.toml          # Required RolePluginManifest (schema v5, closed)
+//!   agent.toml         # Required AgentDefinitionManifest (schema v5, closed)
 //!   prompt.md          # Optional prompt_file
 //! ```
 //!
@@ -19,18 +19,42 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use nuo_protocol::{
-    MainAgentRole, ResolvedRolePlugin, RolePluginManifest, ThreadRoleManifest, is_valid_role_id,
+    AgentDefinitionManifest, AgentSelection, ResolvedAgentDefinition, ThreadAgentSnapshot,
+    is_valid_agent_definition_id,
 };
 use sha2::{Digest, Sha256};
 
 use nuo_persistence::db::PersistenceHandle;
 use nuo_trust::{StoredTrustGrant, TrustEffect};
 
-/// Dedicated `workspace_trust_grants.workspace_key` for Role Plugin Admission.
+/// Dedicated `workspace_trust_grants.workspace_key` for agent definition Admission.
 pub const ROLE_PLUGIN_TRUST_SCOPE: &str = "__role_plugins__";
 
 const MAX_ROLE_MANIFEST_BYTES: u64 = 256 * 1024;
 const MAX_ROLE_PROMPT_BYTES: u64 = 512 * 1024;
+
+/// Storage stays under roles/ so existing admissions and sessions resolve
+/// the same definition. Never pick one of two competing manifests.
+pub(crate) fn manifest_name(dir: &Path) -> Result<&'static str, String> {
+    let present = |file: &str| match dir.join(file).symlink_metadata() {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(format!("expected regular {file}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
+    };
+    match (present("agent.toml")?, present("role.toml")?) {
+        (true, false) => Ok("agent.toml"),
+        (false, true) => Ok("role.toml"),
+        (true, true) => Err("ambiguous agent manifests".into()),
+        _ => Err("missing agent.toml".into()),
+    }
+}
+
+pub(crate) fn has_manifest(dir: &Path) -> bool {
+    ["agent.toml", "role.toml"]
+        .iter()
+        .any(|name| dir.join(name).is_file())
+}
 
 fn read_bounded_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
     let meta = std::fs::metadata(path)
@@ -52,39 +76,50 @@ fn read_bounded_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>
         .map_err(|error| format!("failed to read {label} ({}): {error}", path.display()))
 }
 
-/// Trust domain key for one Role Plugin inside [`ROLE_PLUGIN_TRUST_SCOPE`].
+/// Trust domain key for one agent definition inside [`ROLE_PLUGIN_TRUST_SCOPE`].
 #[must_use]
 pub fn role_plugin_trust_domain(role_id: &str) -> String {
     format!("role_plugin:{role_id}")
 }
 
-/// Evaluate one Role Plugin's Admission state against stored grants (`[INV-ROLEPLUG-04]`).
+/// Evaluate one agent definition's Admission state against stored grants (`[INV-ROLEPLUG-04]`).
 #[must_use]
 pub fn evaluate_role_plugin_admission(
-    plugin: &ResolvedRolePlugin,
+    plugin: &ResolvedAgentDefinition,
     grants: &[StoredTrustGrant],
     now_s: u64,
 ) -> Admission {
+    let domain = role_plugin_trust_domain(&plugin.manifest.id);
+    let grant = grants.iter().find(|g| g.domain == domain);
+    // Denials follow the runtime ID across replacements. Only affirmative
+    // grants are scoped to a particular digest.
+    if grant.is_some_and(|g| g.effect == TrustEffect::Denied) {
+        return Admission::Denied;
+    }
     if !plugin.requires_admission() {
         return Admission::NotRequired;
     }
-    let domain = role_plugin_trust_domain(&plugin.manifest.id);
-    Admission::evaluate(
-        grants.iter().find(|g| g.domain == domain),
-        &plugin.content_digest,
-        now_s,
-    )
+    Admission::evaluate(grant, &plugin.content_digest, now_s)
 }
 
-/// Check a Role Plugin's live Admission state from the SQLite trust ledger.
+/// Offline distribution installs must preserve an explicit denial and abort
+/// if the ledger is unavailable. Denials have no expiry.
+pub(crate) fn role_plugin_revoked(
+    persistence: &PersistenceHandle,
+    plugin: &ResolvedAgentDefinition,
+) -> Result<bool, String> {
+    let grants = persistence
+        .load_workspace_trust_grants_blocking(ROLE_PLUGIN_TRUST_SCOPE)
+        .map_err(|_| "role plugin authorization unavailable".to_string())?;
+    Ok(evaluate_role_plugin_admission(plugin, &grants, 0) == Admission::Denied)
+}
+
+/// Check an agent definition's live Admission state from the SQLite trust ledger.
 pub fn check_role_plugin_admission(
     persistence: &PersistenceHandle,
-    plugin: &ResolvedRolePlugin,
+    plugin: &ResolvedAgentDefinition,
     now_s: u64,
 ) -> Admission {
-    if !plugin.requires_admission() {
-        return Admission::NotRequired;
-    }
     let grants = match persistence.load_workspace_trust_grants_blocking(ROLE_PLUGIN_TRUST_SCOPE) {
         Ok(rows) => rows,
         Err(error) => {
@@ -95,12 +130,21 @@ pub fn check_role_plugin_admission(
     evaluate_role_plugin_admission(plugin, &grants, now_s)
 }
 
-/// Approve (admit) a Role Plugin's current `content_digest` in one SQL statement.
+/// Re-enable a confined agent or approve the current digest for elevation.
 pub fn approve_role_plugin(
     persistence: &PersistenceHandle,
-    plugin: &ResolvedRolePlugin,
+    plugin: &ResolvedAgentDefinition,
     now_s: u64,
 ) -> Result<(), String> {
+    if !plugin.requires_admission() {
+        return persistence
+            .delete_trust_domain_blocking(
+                ROLE_PLUGIN_TRUST_SCOPE.to_owned(),
+                role_plugin_trust_domain(&plugin.manifest.id),
+            )
+            .map(|_| ())
+            .map_err(|error| format!("failed to clear role plugin denial: {error}"));
+    }
     let expires_at_s = TrustEffect::Granted.expires_at(now_s);
     persistence
         .upsert_workspace_trust_grant_blocking(
@@ -113,10 +157,10 @@ pub fn approve_role_plugin(
         .map_err(|error| format!("failed to record role plugin approval: {error}"))
 }
 
-/// Deny / revoke a Role Plugin's current `content_digest` in one SQL statement.
+/// Revoke an agent by runtime ID, recording the digest at the time of denial.
 pub fn deny_role_plugin(
     persistence: &PersistenceHandle,
-    plugin: &ResolvedRolePlugin,
+    plugin: &ResolvedAgentDefinition,
 ) -> Result<(), String> {
     persistence
         .upsert_workspace_trust_grant_blocking(
@@ -129,37 +173,37 @@ pub fn deny_role_plugin(
         .map_err(|error| format!("failed to record role plugin denial: {error}"))
 }
 
-/// Registry of discovered, validated Role Plugin packages.
+/// Registry of discovered, validated agent definition packages.
 #[derive(Debug, Clone, Default)]
-pub struct RolePluginRegistry {
-    pub plugins: BTreeMap<String, ResolvedRolePlugin>,
+pub struct AgentDefinitionRegistry {
+    pub plugins: BTreeMap<String, ResolvedAgentDefinition>,
 }
 
-impl RolePluginRegistry {
-    /// Discover all valid Role Plugins under `$XDG_CONFIG_HOME/nuo-server/roles/`.
+impl AgentDefinitionRegistry {
+    /// Discover all valid agent definitions under `$XDG_CONFIG_HOME/nuo-server/roles/`.
     /// Absent directory = empty registry. Invalid packages are logged and skipped.
     pub fn load() -> Self {
         let dir = nuo_host::paths::get().roles_dir();
         Self::load_from_dir(&dir)
     }
 
-    /// Load a single Role Plugin by `role_id` from `$XDG_CONFIG_HOME/nuo-server/roles/<role_id>/`
+    /// Load a single agent definition by `role_id` from `$XDG_CONFIG_HOME/nuo-server/roles/<role_id>/`
     /// without scanning or hashing unrelated plugin directories.
     #[must_use]
-    pub fn load_one(role_id: &str) -> Option<ResolvedRolePlugin> {
+    pub fn load_one(role_id: &str) -> Option<ResolvedAgentDefinition> {
         let dir = nuo_host::paths::get().roles_dir();
         Self::load_one_from_dir(&dir, role_id)
     }
 
-    /// Load a single Role Plugin by `role_id` from an explicit directory (test seam).
+    /// Load a single agent definition by `role_id` from an explicit directory (test seam).
     #[must_use]
-    pub fn load_one_from_dir(roles_dir: &Path, role_id: &str) -> Option<ResolvedRolePlugin> {
+    pub fn load_one_from_dir(roles_dir: &Path, role_id: &str) -> Option<ResolvedAgentDefinition> {
         let trimmed = role_id.trim();
-        if !is_valid_role_id(trimmed) {
+        if !is_valid_agent_definition_id(trimmed) {
             return None;
         }
         let path = roles_dir.join(trimmed);
-        if !path.is_dir() || !path.join("role.toml").is_file() {
+        if !path.is_dir() || !has_manifest(&path) {
             return None;
         }
         match load_plugin_package(&path, trimmed) {
@@ -175,7 +219,7 @@ impl RolePluginRegistry {
         }
     }
 
-    /// Discover all valid Role Plugins under an explicit directory (test seam).
+    /// Discover all valid agent definitions under an explicit directory (test seam).
     pub fn load_from_dir(roles_dir: &Path) -> Self {
         let Ok(entries) = std::fs::read_dir(roles_dir) else {
             return Self::default();
@@ -186,8 +230,7 @@ impl RolePluginRegistry {
             if !path.is_dir() {
                 continue;
             }
-            let manifest_path = path.join("role.toml");
-            if !manifest_path.is_file() {
+            if !has_manifest(&path) {
                 continue;
             }
             let Some(dir_id) = entry.file_name().to_str().map(str::to_string) else {
@@ -210,7 +253,7 @@ impl RolePluginRegistry {
     }
 
     #[must_use]
-    pub fn get(&self, id: &str) -> Option<&ResolvedRolePlugin> {
+    pub fn get(&self, id: &str) -> Option<&ResolvedAgentDefinition> {
         self.plugins.get(id)
     }
 
@@ -224,27 +267,32 @@ impl RolePluginRegistry {
     }
 }
 
-/// Load, validate, and digest a single Role Plugin package directory.
-pub fn load_plugin_package(plugin_dir: &Path, dir_id: &str) -> Result<ResolvedRolePlugin, String> {
-    if !is_valid_role_id(dir_id) {
+/// Load, validate, and digest a single agent definition package directory.
+pub fn load_plugin_package(
+    plugin_dir: &Path,
+    dir_id: &str,
+) -> Result<ResolvedAgentDefinition, String> {
+    if !is_valid_agent_definition_id(dir_id) {
         return Err(format!(
             "invalid role directory '{dir_id}': must be strict kebab-case"
         ));
     }
-    let manifest_path = plugin_dir.join("role.toml");
-    let raw_manifest = read_bounded_file(&manifest_path, MAX_ROLE_MANIFEST_BYTES, "role.toml")?;
+    let name = manifest_name(plugin_dir)?;
+    let manifest_path = plugin_dir.join(name);
+    let raw_manifest = read_bounded_file(&manifest_path, MAX_ROLE_MANIFEST_BYTES, name)?;
     let raw_str = std::str::from_utf8(&raw_manifest)
         .map_err(|error| format!("{} is not valid UTF-8: {error}", manifest_path.display()))?;
 
-    let mut manifest: RolePluginManifest =
-        toml::from_str(raw_str).map_err(|error| format!("role.toml parse error: {error}"))?;
+    let mut manifest: AgentDefinitionManifest =
+        toml::from_str(raw_str).map_err(|error| format!("{name} parse error: {error}"))?;
     manifest.validate(dir_id)?;
 
     let canonical_root = std::fs::canonicalize(plugin_dir)
         .map_err(|error| format!("failed to canonicalize plugin dir: {error}"))?;
 
     let mut hasher = Sha256::new();
-    hasher.update(b"role.toml\0");
+    hasher.update(name.as_bytes());
+    hasher.update([0]);
     hasher.update(&raw_manifest);
     hasher.update(b"\0");
 
@@ -274,8 +322,11 @@ pub fn load_plugin_package(plugin_dir: &Path, dir_id: &str) -> Result<ResolvedRo
         manifest.instructions.clone()
     };
 
+    if manifest.metadata.icon.is_some() {
+        crate::metadata::hash_icon(&mut hasher, plugin_dir)?;
+    }
     let content_digest = hex::encode(hasher.finalize());
-    Ok(ResolvedRolePlugin {
+    Ok(ResolvedAgentDefinition {
         manifest,
         resolved_instructions,
         root_dir: canonical_root,
@@ -283,36 +334,36 @@ pub fn load_plugin_package(plugin_dir: &Path, dir_id: &str) -> Result<ResolvedRo
     })
 }
 
-/// Canonicalize a role id against installed Role Plugins and built-in roles.
+/// Canonicalize a role id against installed agent definitions and built-in roles.
 pub fn canonical_role_id(role_id: &str) -> Result<String, String> {
     let trimmed = role_id.trim();
     if trimmed.is_empty() {
         return Ok("developer".to_string());
     }
-    if RolePluginRegistry::load_one(trimmed).is_some() {
+    if AgentDefinitionRegistry::load_one(trimmed).is_some() {
         return Ok(trimmed.to_string());
     }
-    MainAgentRole::parse(trimmed)
+    AgentSelection::parse(trimmed)
         .map(|role| role.as_str().to_string())
         .ok_or_else(|| {
             format!(
-                "unknown role '{trimmed}'; install a role plugin under roles/{trimmed}/role.toml \
+                "unknown agent '{trimmed}'; install an agent under roles/{trimmed}/agent.toml \
                  or use the built-in `developer` role"
             )
         })
 }
 
-/// Resolve a self-contained [`ThreadRoleManifest`] for a role ID.
-pub fn resolve_role_manifest(role_id: Option<&str>) -> ThreadRoleManifest {
+/// Resolve a self-contained [`ThreadAgentSnapshot`] for a role ID.
+pub fn resolve_role_manifest(role_id: Option<&str>) -> ThreadAgentSnapshot {
     let role_id = role_id.unwrap_or("developer");
-    if let Some(plugin) = RolePluginRegistry::load_one(role_id) {
+    if let Some(plugin) = AgentDefinitionRegistry::load_one(role_id) {
         manifest_for_plugin(&plugin)
-    } else if let Some(builtin) = MainAgentRole::parse(role_id) {
+    } else if let Some(builtin) = AgentSelection::parse(role_id) {
         match builtin {
-            MainAgentRole::Developer => ThreadRoleManifest::developer(),
+            AgentSelection::Developer => ThreadAgentSnapshot::developer(),
         }
     } else {
-        let mut manifest = ThreadRoleManifest::developer();
+        let mut manifest = ThreadAgentSnapshot::developer();
         manifest.role_id = role_id.to_string();
         manifest.name = role_id.to_string();
         manifest
@@ -320,19 +371,20 @@ pub fn resolve_role_manifest(role_id: Option<&str>) -> ThreadRoleManifest {
 }
 
 /// Freeze the exact package used for activation, even if the registry changes.
-pub fn manifest_for_plugin(plugin: &ResolvedRolePlugin) -> ThreadRoleManifest {
+pub fn manifest_for_plugin(plugin: &ResolvedAgentDefinition) -> ThreadAgentSnapshot {
     let identity = plugin.identity();
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    ThreadRoleManifest {
+    ThreadAgentSnapshot {
         role_id: plugin.manifest.id.clone(),
         name: plugin.manifest.name.clone(),
         description: plugin.manifest.description.clone(),
         instructions: plugin.resolved_instructions.clone(),
         identity,
         tools: plugin.manifest.capabilities.tools.clone(),
+        bindings: plugin.manifest.bindings.clone(),
         admit_mcp: vec!["*".to_string()],
         permissions: plugin.manifest.permissions.clone(),
         created_at_s: now_s,
@@ -377,7 +429,7 @@ deny = ["execute_command"]
         let temp = tempfile::tempdir().unwrap();
         write_sample_plugin(temp.path(), "sec-auditor", true);
 
-        let reg = RolePluginRegistry::load_from_dir(temp.path());
+        let reg = AgentDefinitionRegistry::load_from_dir(temp.path());
         let plugin = reg.get("sec-auditor").expect("plugin loaded");
         assert_eq!(plugin.manifest.name, "Security Auditor");
         assert_eq!(
@@ -390,7 +442,7 @@ deny = ["execute_command"]
 
         // Unreferenced presentation files have no influence on server grants.
         std::fs::write(temp.path().join("sec-auditor/wordmark.txt"), "NEW").unwrap();
-        let same = RolePluginRegistry::load_from_dir(temp.path());
+        let same = AgentDefinitionRegistry::load_from_dir(temp.path());
         assert_eq!(
             first_digest,
             same.get("sec-auditor").unwrap().content_digest
@@ -400,7 +452,7 @@ deny = ["execute_command"]
             "New instructions",
         )
         .unwrap();
-        let reg2 = RolePluginRegistry::load_from_dir(temp.path());
+        let reg2 = AgentDefinitionRegistry::load_from_dir(temp.path());
         let plugin2 = reg2.get("sec-auditor").expect("reloaded");
         assert_ne!(first_digest, plugin2.content_digest);
     }
@@ -409,7 +461,7 @@ deny = ["execute_command"]
     fn admission_fails_closed_on_pending_changed_denied_and_expired() {
         let temp = tempfile::tempdir().unwrap();
         write_sample_plugin(temp.path(), "sec-auditor", false);
-        let reg = RolePluginRegistry::load_from_dir(temp.path());
+        let reg = AgentDefinitionRegistry::load_from_dir(temp.path());
         let plugin = reg.get("sec-auditor").unwrap();
         assert!(plugin.requires_admission());
 
@@ -476,12 +528,49 @@ deny = ["execute_command"]
     fn confined_role_requires_no_admission() {
         let temp = tempfile::tempdir().unwrap();
         write_sample_plugin(temp.path(), "prompt-only", true);
-        let reg = RolePluginRegistry::load_from_dir(temp.path());
+        let reg = AgentDefinitionRegistry::load_from_dir(temp.path());
         let plugin = reg.get("prompt-only").unwrap();
         assert!(!plugin.requires_admission());
         assert_eq!(
             evaluate_role_plugin_admission(plugin, &[], 100),
             Admission::NotRequired
+        );
+    }
+
+    #[test]
+    fn confined_revocation_survives_replacement_until_owner_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = PersistenceHandle::spawn(tmp.path().join("trust.db"), None);
+        let id = "sec-auditor";
+        let package = tmp.path().join(id);
+        let load = || load_plugin_package(&package, id).unwrap();
+        let admission = |p| check_role_plugin_admission(&db, p, 100);
+
+        write_sample_plugin(tmp.path(), id, true);
+        let original = load();
+        assert_eq!(admission(&original), Admission::NotRequired);
+        deny_role_plugin(&db, &original).unwrap();
+        assert_eq!(admission(&original), Admission::Denied);
+
+        write_sample_plugin(tmp.path(), id, false);
+        let elevated = load();
+        assert!(elevated.requires_admission());
+        assert_eq!(admission(&elevated), Admission::Denied);
+        assert!(role_plugin_revoked(&db, &elevated).unwrap());
+
+        write_sample_plugin(tmp.path(), id, true);
+        std::fs::write(package.join("prompt.md"), "Updated instructions").unwrap();
+        let replacement = load();
+        assert_ne!(original.content_digest, replacement.content_digest);
+        assert_eq!(admission(&replacement), Admission::Denied);
+        approve_role_plugin(&db, &replacement, 100).unwrap();
+        assert_eq!(admission(&replacement), Admission::NotRequired);
+        assert_eq!(admission(&elevated), Admission::Pending);
+        assert!(!role_plugin_revoked(&db, &elevated).unwrap());
+        assert!(
+            db.load_workspace_trust_grants_blocking(ROLE_PLUGIN_TRUST_SCOPE)
+                .unwrap()
+                .is_empty()
         );
     }
 

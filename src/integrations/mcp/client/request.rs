@@ -6,30 +6,59 @@
 
 use super::*;
 
+// The harness can drop a tool future without polling it again. Retire the
+// waiter synchronously and notify only the client that allocated this ID.
+// A replacement connection can reuse IDs starting at one.
+struct PendingCall<'a> {
+    client: &'a Arc<McpClient>,
+    id: u64,
+    cancel_on_drop: bool,
+}
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        self.client.inflight.remove(self.id);
+        if self.cancel_on_drop
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let client = Arc::clone(self.client);
+            let id = self.id;
+            runtime.spawn(async move { client.cancel_call(id, "cancelled").await });
+        }
+    }
+}
+
 impl McpClient {
-    pub(super) async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
-        self.request_with(method, params, None, None, None).await
+    async fn cancel_call(&self, id: u64, reason: &str) {
+        let _ = timeout(
+            Duration::from_secs(1),
+            self.notify(
+                "notifications/cancelled",
+                json!({"requestId": id, "reason": reason}),
+            ),
+        )
+        .await;
     }
 
-    /// One request with optional cancellation, progress, and request-id
-    /// observation.
-    ///
-    /// `request_id` is stored as soon as the id is allocated. A caller that
-    /// spawns a cancellation watcher can therefore send
-    /// `notifications/cancelled` even when this future is dropped by a timeout
-    /// before the transport read returns.
+    pub(super) async fn request(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, McpError> {
+        self.request_with(method, params, None, None).await
+    }
+
     pub(super) async fn request_with(
-        &self,
+        self: &Arc<Self>,
         method: &str,
         mut params: Value,
         cancel: Option<&CancellationToken>,
         on_progress: Option<&mut (dyn FnMut(nuo_tool_sdk::ToolProgress) + Send)>,
-        request_id: Option<&Arc<AtomicU64>>,
     ) -> Result<Value, McpError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if let Some(slot) = request_id {
-            slot.store(id, Ordering::Relaxed);
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(McpError::Cancelled);
         }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let progress_token = on_progress.as_ref().map(|_| format!("nuo-{id}"));
 
         // The 2026-07-28 revision carries the protocol version, client
@@ -68,13 +97,28 @@ impl McpClient {
             "params": params,
         });
 
-        if let Some(http) = self.http_transport().await {
-            return self
-                .request_http(method, id, &payload, &http, cancel, on_progress)
-                .await;
+        let mut call = PendingCall {
+            client: self,
+            id,
+            cancel_on_drop: method != "initialize",
+        };
+        let result = if let Some(http) = self.http_transport().await {
+            self.request_http(method, id, &payload, &http, cancel, on_progress)
+                .await
+        } else {
+            self.request_stdio(method, id, &payload, cancel, on_progress)
+                .await
+        };
+        call.cancel_on_drop = false;
+        drop(call);
+        if method != "initialize" {
+            match &result {
+                Err(McpError::Cancelled) => self.cancel_call(id, "cancelled").await,
+                Err(McpError::Timeout(_)) => self.cancel_call(id, "timeout").await,
+                _ => {}
+            }
         }
-        self.request_stdio(method, id, &payload, cancel, on_progress)
-            .await
+        result
     }
 
     /// Send one Streamable-HTTP request without holding the transport lock.
@@ -148,14 +192,12 @@ impl McpClient {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    self.cancel_http(method, id, "cancelled").await;
                     return Err(McpError::Cancelled);
                 }
                 result = tokio::time::timeout(MCP_REQUEST_TIMEOUT, exchange) => {
                     match result {
                         Ok(response) => response,
                         Err(_) => {
-                            self.cancel_http(method, id, "timeout").await;
                             return Err(McpError::Timeout(format!(
                                 "MCP {method} timed out after {}s",
                                 MCP_REQUEST_TIMEOUT.as_secs()
@@ -168,7 +210,6 @@ impl McpClient {
             match tokio::time::timeout(MCP_REQUEST_TIMEOUT, exchange).await {
                 Ok(response) => response,
                 Err(_) => {
-                    self.cancel_http(method, id, "timeout").await;
                     return Err(McpError::Timeout(format!(
                         "MCP {method} timed out after {}s",
                         MCP_REQUEST_TIMEOUT.as_secs()
@@ -250,11 +291,9 @@ impl McpClient {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    self.cancel_http(method, id, "cancelled").await;
                     return Err(McpError::Cancelled);
                 }
                 _ = &mut deadline => {
-                    self.cancel_http(method, id, "timeout").await;
                     return Err(McpError::Timeout(format!(
                         "MCP {method} body timed out after {}s",
                         MCP_REQUEST_TIMEOUT.as_secs()
@@ -266,7 +305,6 @@ impl McpClient {
             tokio::select! {
                 biased;
                 _ = &mut deadline => {
-                    self.cancel_http(method, id, "timeout").await;
                     return Err(McpError::Timeout(format!(
                         "MCP {method} body timed out after {}s",
                         MCP_REQUEST_TIMEOUT.as_secs()
@@ -368,7 +406,7 @@ impl McpClient {
         let response: Value = serde_json::from_slice(&bytes).map_err(|error| {
             McpError::Protocol(format!("MCP initialize invalid JSON body: {error}"))
         })?;
-        extract_response("initialize", response)?;
+        self.record_capabilities(&extract_response("initialize", response)?);
         self.notify_http(
             "notifications/initialized",
             &json!({
@@ -380,19 +418,6 @@ impl McpClient {
         )
         .await?;
         Ok(())
-    }
-
-    /// Best-effort protocol cancellation for an HTTP request. The request body
-    /// is a separate HTTP call, so this does not need the transport lock and can
-    /// run alongside another request from the same server.
-    async fn cancel_http(&self, method: &str, id: u64, reason: &str) {
-        let _ = self
-            .notify(
-                "notifications/cancelled",
-                json!({"requestId": id, "reason": reason}),
-            )
-            .await;
-        tracing::debug!(method, id, reason, "sent MCP HTTP cancellation");
     }
 
     /// Stream an SSE response, forwarding progress frames and returning the
@@ -636,14 +661,12 @@ impl McpClient {
                 McpConnection::Stdio(transport) => {
                     let mut stdin = transport.stdin.lock().await;
                     if let Err(msg) = write_message(&mut stdin, payload).await {
-                        self.inflight.remove(id);
                         return Err(McpError::Transport(format!(
                             "MCP {method} write failed: {msg}"
                         )));
                     }
                 }
                 McpConnection::Http(_) => {
-                    self.inflight.remove(id);
                     return Err(McpError::Transport(
                         "MCP request routed to a non-stdio connection".to_string(),
                     ));
@@ -683,28 +706,7 @@ impl McpClient {
                 response = &mut response_rx => break Some(response),
             }
         };
-        // A response and a final progress notification can be readable in the
-        // same poll. Drain the progress queue before retiring the waiter so a
-        // terminal tick is not lost to select ordering.
-        if let Some(receiver) = progress_rx.as_mut() {
-            while let Ok(tick) = receiver.try_recv() {
-                if let Some(callback) = on_progress.as_mut() {
-                    (**callback)(tick);
-                }
-            }
-        }
-        self.inflight.remove(id);
-
         let Some(result) = result else {
-            let _ = self
-                .notify(
-                    "notifications/cancelled",
-                    json!({
-                        "requestId": id,
-                        "reason": if timed_out { "timeout" } else { "cancelled" }
-                    }),
-                )
-                .await;
             return Err(if timed_out {
                 McpError::Timeout(format!(
                     "MCP {method} timed out after {}s",
@@ -714,6 +716,15 @@ impl McpClient {
                 McpError::Cancelled
             });
         };
+        // Drain the final progress tick only after a reply. A cancelled
+        // request can still have a live sender flooding this queue.
+        if let Some(receiver) = progress_rx.as_mut() {
+            while let Ok(tick) = receiver.try_recv() {
+                if let Some(callback) = on_progress.as_mut() {
+                    (**callback)(tick);
+                }
+            }
+        }
         let response = result
             .map_err(|_| McpError::Transport("MCP response waiter dropped".to_string()))??;
         extract_response(method, response)

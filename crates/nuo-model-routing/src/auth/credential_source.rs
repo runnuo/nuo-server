@@ -173,9 +173,8 @@ impl OAuthCredentialSource {
             Err(error) => {
                 if error.is_permanent_grant_error() {
                     tracing::error!(
-                        provider = %self.connection_id,
-                        error = %error,
-                        "OAuth refresh token is permanently invalid; removing exact connection credential"
+                        provider = %state.oauth.config().provider_id,
+                        "OAuth refresh grant rejected permanently. Removing the connection credential."
                     );
                     session.remove(&self.connection_id);
                     session.commit().await.map_err(|save_error| {

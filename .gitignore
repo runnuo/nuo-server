@@ -6,8 +6,8 @@
 .env
 /.nuo
 /.cargo/*
+!/.cargo/nuo-local.toml
 !/.cargo/config.toml.example
-!/.cargo/local-siblings.toml
 
 # Databases & runtime session artifacts
 *.db
@@ -17,3 +17,6 @@
 **/sessions/
 
 .commandcode/
+
+# Python test bytecode
+__pycache__/

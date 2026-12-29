@@ -1,16 +1,8 @@
-# Architectural Decision Records (ADR) Standards
+# Architecture decision records
 
-This document establishes the qualification criteria, lifecycle progression, frontmatter schema, and canonical template for Architectural Decision Records (ADRs).
+## 1. Scope
 
----
-
-## 1. Intent & Qualification (The 3-Question Test)
-
-To prevent ADR inflation and maintain a high-signal registry, author an ADR only if a proposal meets **at least two** of these criteria:
-
-1. **High Reversal Cost**: Would reversing this decision require multi-week refactoring or breaking migration paths?
-2. **Cross-Boundary Blast Radius**: Does it alter subsystem boundaries, public API protocols, data layouts, or non-functional SLAs (latency, security)?
-3. **Generates Binding Red-Lines**: Does it establish hard structural boundaries that developers and AI assistants must follow?
+Apply the [project decision criteria](../../governance.md#decisions). This standard defines the local record format and lifecycle.
 
 ### Anti-Patterns to Reject
 - **The Triviality Smear**: Authoring ADRs for routine implementation choices (e.g., choosing a serializer or renaming an internal helper).
@@ -172,9 +164,7 @@ A citation is a promise that the reader can inspect the decision. Three rules fo
 2. **Self-Contained Rationale & Code Citation Discipline**:
    - **Never Naked Citations**: A code comment or document must state the operational constraint or rationale in plain prose before citing the ADR (e.g., `// Headless container: zero presentation dependencies (ADR-0011)`). A naked citation like `// ADR-0011` without context degrades readability and forces reader context switches.
    - **Active Successor Discipline**: When citing decisions in production code, point to the active invariant or ratified successor ADR; avoid pointing readers to superseded decisions without noting the active successor.
-3. **Cite the Owning Document, Not a User-Owned File**: Repository doctrine lives in `docs/adr/` and `docs/dev/standards/`. A user-owned surface such as `AGENTS.md` is untrusted workspace input loaded by the product behind the trust gate, so it is never the authority a repository document cites ([ADR-0141](../../adr/README.md), [`taxonomy.md`](taxonomy.md) §3).
-   - **Nomination**: mention the file as an inline code span, never as bare prose. A bare filename is indistinguishable from an authority claim.
-   - **Citation**: a code-styled mention qualified by a section number (for example the string `AGENTS.md §3`) is a citation of the file's content and is rejected. Quote a whole citation as one code span to discuss the defect itself; cite the standards document that owns the rule to state it.
+3. **Cite the owning document.** Link to the accepted decision or engineering standard that defines the rule.
 4. **Amendment backlinks are for contradictions, not for the graph.** The
    amender's `Amends:` line is authoritative. When the target's body asserts
    something the amendment makes false, add an `Amended by:` line to the target

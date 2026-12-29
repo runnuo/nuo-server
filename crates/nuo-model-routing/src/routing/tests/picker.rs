@@ -8,7 +8,7 @@ use super::*;
 fn build_picker_state_reflects_instances() {
     let _sandbox = sandboxed_paths();
     let instances = Connections {
-        connections: vec![instance("deepseek", Some("deepseek"))],
+        connections: vec![instance("deepseek", Some("deepseek-api"))],
     };
     instances.save().unwrap();
     let config = Config {
@@ -27,7 +27,7 @@ fn build_picker_state_reflects_instances() {
         .find(|r| r.id == "deepseek")
         .expect("deepseek row");
     assert_eq!(row.name, "deepseek");
-    assert_eq!(row.provider, "deepseek");
+    assert_eq!(row.provider, "deepseek-api");
     assert!(row.models.contains(&"deepseek-flash".to_string()));
 }
 

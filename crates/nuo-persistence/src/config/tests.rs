@@ -1,5 +1,8 @@
 use super::*;
 
+mod strategy;
+mod watch;
+
 #[test]
 fn agent_table_round_trips_through_domain_file() {
     let _sandbox = sandbox_config_dir();
@@ -397,10 +400,10 @@ fn catalog_cache_and_remote_round_trip() {
 fn config_save_writes_domain_files_only() {
     let sandbox = sandbox_config_dir();
     let mut cfg = Config::load();
-    cfg.default_connection = "glm-coding-cn".to_string();
+    cfg.default_connection = "glm-coding-plan-cn".to_string();
     cfg.save().unwrap();
     let client = std::fs::read_to_string(Config::client_config_file_path()).unwrap();
-    assert!(client.contains("default_connection = \"glm-coding-cn\""));
+    assert!(client.contains("default_connection = \"glm-coding-plan-cn\""));
     assert!(!sandbox.path().join("config.toml").exists());
 }
 
@@ -1001,4 +1004,1037 @@ fn execution_limits_round_trip_independently_of_turn_budget() {
                 .is_err()
         );
     }
+}
+
+#[test]
+fn host_collaboration_grants_are_explicit_and_round_trip() {
+    let _sandbox = sandbox_config_dir();
+    let source = r#"[collaboration]
+spawn = []
+groups = [["a","b","c"]]
+links = [["c","d"]]
+"#;
+    std::fs::write(Config::server_config_file_path(), source).unwrap();
+    let cfg = Config::load();
+    assert_eq!(cfg.collaboration.spawn, Some(vec![]));
+    assert_eq!(cfg.collaboration.links[0], ["c", "d"]);
+    assert_eq!(cfg.collaboration.groups[0], ["a", "b", "c"]);
+    cfg.save_domain_files().unwrap();
+    assert_eq!(Config::load().collaboration, cfg.collaboration);
+    assert!(
+        Config::validate_domain_source("server.toml", "[collaboration]\nlinks = [['a']]").is_err()
+    );
+}
+
+#[test]
+fn schedules_are_strict_and_round_trip_with_grants() {
+    let _sandbox = sandbox_config_dir();
+    let source = r#"[collaboration]
+spawn = ["scout"]
+[[schedules]]
+id = "watch"
+role = "scout"
+session = "thread-1"
+prompt = "Collect updates"
+at = "2026-06-01T06:00:00+08:00"
+every_secs = 600
+max_runs = 12
+enabled = false
+"#;
+    std::fs::write(Config::server_config_file_path(), source).unwrap();
+    let config = Config::load();
+    assert_eq!(config.schedules.len(), 1);
+    let plan = &config.schedules[0];
+    assert!(plan.goal.is_none());
+    assert!(plan.team.is_none());
+    assert_eq!(plan.at.unwrap().to_string(), "2026-05-31T22:00:00Z");
+    assert!(!plan.enabled);
+    assert_eq!(plan.timeout_secs, 300);
+    config.save_domain_files().unwrap();
+    let restored = Config::load();
+    assert_eq!(restored.schedules, config.schedules);
+    assert_eq!(restored.collaboration, config.collaboration);
+    for (from, to) in [
+        ("600", "0"),
+        ("600", "59"),
+        ("watch", "bad/id"),
+        ("scout", "debug"),
+        ("thread-1", ""),
+        ("Collect updates", " "),
+        ("max_runs = 12", "max_runs = 0"),
+        ("enabled = false", "timeout_secs = 3601"),
+        ("+08:00", ""),
+        ("enabled", "enable"),
+    ] {
+        assert!(
+            Config::validate_domain_source("server.toml", &source.replace(from, to)).is_err(),
+            "{from} => {to}"
+        );
+    }
+    let section = &source[source.find("[[schedules]]").unwrap()..];
+    assert!(Config::validate_domain_source("server.toml", &section.repeat(2)).is_err());
+    assert!(
+        Config::validate_domain_source("server.toml", section.split("at =").next().unwrap())
+            .is_err()
+    );
+}
+
+#[test]
+fn event_plans_validate_whole_graph_and_survive_a_save() {
+    let _sandbox = sandbox_config_dir();
+    let source = r#"
+[[schedules]]
+id = "review"
+session = "team"
+role = "explore"
+prompt = "Check the changes"
+on_change = "watch"
+max_runs = 4
+cooldown_secs = 30
+tracking = { notify = "off" }
+
+[[schedules]]
+id = "watch"
+session = "team"
+role = "explore"
+prompt = "Review release notes"
+on_event = "publish"
+tracking = { notify = "high" }
+"#;
+    std::fs::write(Config::server_config_file_path(), source).unwrap();
+    let cfg = Config::load();
+    assert_eq!(
+        cfg.schedules[1].tracking.unwrap().notify,
+        super::Notify::High
+    );
+    assert_eq!(
+        cfg.schedules[0].tracking.unwrap().notify,
+        super::Notify::Off
+    );
+    cfg.save_domain_files().unwrap();
+    assert_eq!(Config::load().schedules, cfg.schedules);
+    for (old, new) in [
+        ("session = \"team\"", "session = \"another\""),
+        ("on_change = \"watch\"", "on_change = \"ghost\""),
+        ("on_event = \"publish\"", "on_change = \"review\""),
+        ("on_event = \"publish\"", "on_change = \"watch\""),
+        (
+            "on_event = \"publish\"",
+            "on_event = \"publish\"\nevery_secs = 600",
+        ),
+        (
+            "on_event = \"publish\"",
+            "on_event = \"publish\"\non_change = \"watch\"",
+        ),
+        ("publish", "../publish"),
+        ("high", "unknown"),
+        ("cooldown_secs = 30", "cooldown_secs = 0"),
+        ("tracking = { notify = \"high\" }", ""),
+    ] {
+        assert!(
+            Config::validate_domain_source("server.toml", &source.replacen(old, new, 1)).is_err(),
+            "{old} -> {new}"
+        );
+    }
+}
+
+const GOAL_SCHEDULE: &str = r#"
+[[schedules]]
+id = "watch"
+session = "team"
+role = "scout"
+prompt = "Track library releases"
+every_secs = 600
+max_runs = 1
+tracking = {}
+
+[schedules.goal]
+domains = ["Rust_2026", "web-news"]
+min_interval_secs = 1
+max_interval_secs = 31536000
+"#;
+
+#[test]
+fn goal_schedule_round_trips_through_reload_and_config_save() {
+    let _sandbox = sandbox_config_dir();
+    let path = Config::server_config_file_path();
+    std::fs::write(&path, GOAL_SCHEDULE).unwrap();
+    let mut cfg = Config::load();
+    let expected = Goal {
+        domains: vec!["Rust_2026".into(), "web-news".into()],
+        delegates: vec![],
+        min_interval_secs: 1,
+        max_interval_secs: 31_536_000,
+    };
+    assert_eq!(cfg.schedules[0].goal.as_ref(), Some(&expected));
+    assert_eq!(cfg.schedules[0].tracking, Some(Tracking::default()));
+    assert_eq!(
+        ScheduleSettings::read(&path).unwrap().schedules,
+        cfg.schedules
+    );
+
+    let goal = cfg.schedules[0].goal.as_mut().unwrap();
+    goal.domains = (0..16).map(|i| format!("domain-{i}")).collect();
+    goal.delegates = (0..8).map(|i| format!("worker-{i}")).collect();
+    goal.min_interval_secs = 600;
+    goal.max_interval_secs = 600;
+    cfg.save_domain_files().unwrap();
+    let mut restored = ScheduleSettings::read(&path).unwrap();
+    assert_eq!(restored.schedules, cfg.schedules);
+    let plan = &mut restored.schedules[0];
+    plan.goal.as_mut().unwrap().domains.push("extra".into());
+    assert!(plan.validate().is_err());
+    plan.goal.as_mut().unwrap().domains.pop();
+    plan.goal.as_mut().unwrap().delegates.push("extra".into());
+    assert!(plan.validate().is_err());
+}
+
+#[test]
+fn goal_schedule_requires_a_bounded_recurring_plan_and_strict_fields() {
+    Config::validate_domain_source("server.toml", GOAL_SCHEDULE).unwrap();
+    let (plan, _) = GOAL_SCHEDULE.split_once("[schedules.goal]").unwrap();
+    let inline = format!(
+        "{plan}goal = {{ domains = ['rust'], min_interval_secs = 60, max_interval_secs = 600 }}"
+    );
+    Config::validate_domain_source("server.toml", &inline).unwrap();
+    let positional = format!("{plan}goal = [['rust'], [], 60, 600]");
+    assert!(Config::validate_domain_source("server.toml", &positional).is_err());
+    for (old, new) in [
+        ("every_secs = 600", "at = \"2026-06-01T06:00:00Z\""),
+        ("every_secs = 600", "on_event = \"publish\""),
+        ("every_secs = 600", "every_secs = 59"),
+        ("tracking = {}", ""),
+        ("max_runs = 1", ""),
+        ("max_runs = 1", "max_runs = 0"),
+        ("min_interval_secs = 1", ""),
+        ("min_interval_secs = 1", "min_interval_secs = 0"),
+        ("min_interval_secs = 1", "min_interval_secs = 601"),
+        ("max_interval_secs = 31536000", ""),
+        ("31536000", "599"),
+        ("31536000", "31536001"),
+        ("31536000", "600.0"),
+        ("domains = [\"Rust_2026\", \"web-news\"]", ""),
+        ("[\"Rust_2026\", \"web-news\"]", "[]"),
+        ("web-news", "Rust_2026"),
+        ("web-news", "bad/topic"),
+        ("web-news", ""),
+    ] {
+        let source = GOAL_SCHEDULE.replace(old, new);
+        assert!(
+            Config::validate_domain_source("server.toml", &source).is_err(),
+            "{old} -> {new}"
+        );
+    }
+    for extra in [
+        "prompt = 'another objective'",
+        "delegates = 'explore'",
+        "delegates = ['scout']",
+        "delegates = ['debug']",
+        "delegates = ['title']",
+        "delegates = ['invalid_role']",
+        "delegates = ['explore', 'explore']",
+    ] {
+        let source = format!("{GOAL_SCHEDULE}{extra}");
+        assert!(
+            Config::validate_domain_source("server.toml", &source).is_err(),
+            "{extra}"
+        );
+    }
+}
+
+const TEAM_SCHEDULE: &str = r#"
+[[schedules]]
+id = "release-team"
+session = "thread-1"
+role = "reviewer"
+prompt = "Check the release and summarize its impact"
+tracking = { notify = "off" }
+max_runs = 3
+
+[[schedules.team.scouts]]
+domain = "compiler"
+role = "scout"
+
+[[schedules.team.scouts]]
+domain = "Cargo_2026"
+role = "scout"
+"#;
+
+#[test]
+fn team_schedule_supports_immediate_and_delayed_work_with_shared_scout_roles() {
+    let _sandbox = sandbox_config_dir();
+    let path = Config::server_config_file_path();
+    std::fs::write(&path, TEAM_SCHEDULE).unwrap();
+    let mut cfg = Config::load();
+    let plan = &mut cfg.schedules[0];
+    assert_eq!(plan.at, None);
+    assert_eq!(plan.max_runs, Some(3));
+    assert_eq!(plan.role, "reviewer");
+    assert_eq!(
+        plan.team,
+        Some(Team {
+            patrol: None,
+            governance: None,
+            exploration: None,
+            agenda: None,
+            strategy: None,
+            watch: None,
+            scouts: vec![
+                Scout {
+                    domain: "compiler".into(),
+                    role: "scout".into()
+                },
+                Scout {
+                    domain: "Cargo_2026".into(),
+                    role: "scout".into()
+                },
+            ],
+        })
+    );
+    plan.at = Some("2027-01-01T08:00:00+08:00".parse().unwrap());
+    plan.max_runs = Some(32);
+    plan.team
+        .as_mut()
+        .unwrap()
+        .scouts
+        .extend((2..8).map(|i| Scout {
+            domain: format!("topic-{i}"),
+            role: "explore".into(),
+        }));
+    cfg.save_domain_files().unwrap();
+    let mut restored = ScheduleSettings::read(&path).unwrap();
+    assert_eq!(restored.schedules, cfg.schedules);
+    let plan = &mut restored.schedules[0];
+    plan.max_runs = Some(8);
+    assert!(plan.validate().is_err());
+    plan.max_runs = Some(9);
+    plan.validate().unwrap();
+    plan.max_runs = Some(32);
+    plan.team.as_mut().unwrap().scouts.push(Scout {
+        domain: "extra".into(),
+        role: "explore".into(),
+    });
+    assert!(plan.validate().is_err());
+}
+
+#[test]
+fn team_schedule_requires_a_finite_budget_tracking_and_an_independent_reviewer() {
+    Config::validate_domain_source("server.toml", TEAM_SCHEDULE).unwrap();
+    for (old, new) in [
+        ("tracking = { notify = \"off\" }", ""),
+        ("max_runs = 3", ""),
+        ("max_runs = 3", "max_runs = 2"),
+        ("max_runs = 3", "max_runs = 33"),
+        ("Cargo_2026", "compiler"),
+        ("Cargo_2026", "bad/domain"),
+        ("Cargo_2026", ""),
+        ("role = \"scout\"", "role = \"reviewer\""),
+        ("role = \"scout\"", "role = \"debug\""),
+        ("role = \"scout\"", "role = \"title\""),
+        ("role = \"scout\"", "role = \"bad_role\""),
+        ("role = \"reviewer\"", "role = \"debug\""),
+        (
+            "prompt = \"Check the release and summarize its impact\"",
+            "prompt = ''",
+        ),
+    ] {
+        let source = TEAM_SCHEDULE.replacen(old, new, 1);
+        assert!(
+            Config::validate_domain_source("server.toml", &source).is_err(),
+            "{old} -> {new}"
+        );
+    }
+    for field in [
+        "every_secs = 60",
+        "on_event = 'publish'",
+        "on_change = 'watch'",
+        "cooldown_secs = 10",
+        "goal = { domains = ['rust'], min_interval_secs = 1, max_interval_secs = 60 }",
+        "at = '2027-01-01T00:00:00.5Z'",
+        "timeout_secs = 0",
+        "timeout_secs = 3601",
+    ] {
+        let source = TEAM_SCHEDULE.replace("max_runs = 3", &format!("max_runs = 3\n{field}"));
+        assert!(
+            Config::validate_domain_source("server.toml", &source).is_err(),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn team_schedule_requires_named_tables_for_the_team_and_each_scout() {
+    let (plan, _) = TEAM_SCHEDULE
+        .split_once("[[schedules.team.scouts]]")
+        .unwrap();
+    let scouts = "[{domain='rust', role='scout'}, {domain='docs', role='explore'}]";
+    let valid = format!("{plan}team = {{ scouts = {scouts} }}");
+    Config::validate_domain_source("server.toml", &valid).unwrap();
+    for team in [
+        format!("[{scouts}]"),
+        format!("{{ scouts = {scouts}, extra = true }}"),
+        "{}".into(),
+        "{ scouts = [] }".into(),
+        "{ scouts = [{domain='rust', role='scout'}] }".into(),
+        "{ scouts = [['rust', 'scout'], ['docs', 'explore']] }".into(),
+        "{ scouts = [{domain='rust'}, {domain='docs', role='explore'}] }".into(),
+        "{ scouts = [{role='scout'}, {domain='docs', role='explore'}] }".into(),
+        "{ scouts = [{domain='rust', role='scout'}, {domain='docs', role='explore', extra=1}] }"
+            .into(),
+    ] {
+        let source = format!("{plan}team = {team}");
+        assert!(
+            Config::validate_domain_source("server.toml", &source).is_err(),
+            "{team}"
+        );
+    }
+}
+
+fn patrol_source() -> String {
+    let plan = TEAM_SCHEDULE.replace("max_runs = 3", "max_runs = 65\nevery_secs = 60");
+    format!("{plan}\n[schedules.team.patrol]\nruns_per_cycle = 3\nrecheck_after_secs = 1\n")
+}
+
+#[test]
+fn patrol_round_trips_per_cycle_and_lifetime_limits_independently() {
+    let _sandbox = sandbox_config_dir();
+    let path = Config::server_config_file_path();
+    std::fs::write(&path, patrol_source()).unwrap();
+    let mut cfg = Config::load();
+    let plan = &mut cfg.schedules[0];
+    assert_eq!(plan.max_runs, Some(65));
+    let team = plan.team.as_mut().unwrap();
+    assert_eq!(
+        team.patrol,
+        Some(Patrol {
+            runs_per_cycle: 3,
+            recheck_after_secs: 1,
+            cycle_budget_nano_usd: None,
+            total_budget_nano_usd: None,
+            planning: None,
+        })
+    );
+    team.validate_clock(Some(60)).unwrap();
+    team.validate_roster("reviewer", 3).unwrap();
+    team.validate_roster("reviewer", u32::MAX).unwrap();
+    assert!(team.validate_roster("reviewer", 2).is_err());
+    assert!(team.validate_clock(None).is_err());
+
+    plan.at = Some("2027-01-01T08:00:00+08:00".parse().unwrap());
+    plan.every_secs = Some(31_536_000);
+    team.patrol = Some(Patrol {
+        runs_per_cycle: 32,
+        recheck_after_secs: 31_536_000,
+        cycle_budget_nano_usd: Some(5_000_000_000),
+        total_budget_nano_usd: Some(10_000_000_000),
+        planning: None,
+    });
+    cfg.save_domain_files().unwrap();
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("planning"));
+    assert_eq!(
+        ScheduleSettings::read(&path).unwrap().schedules,
+        cfg.schedules
+    );
+    assert_eq!(Config::load().schedules, cfg.schedules);
+}
+
+#[test]
+fn patrol_requires_a_clock_tracking_and_a_budget_for_a_full_cycle() {
+    let source = patrol_source();
+    Config::validate_domain_source("server.toml", &source).unwrap();
+    for (old, new) in [
+        ("tracking = { notify = \"off\" }", ""),
+        ("every_secs = 60", ""),
+        ("every_secs = 60", "every_secs = 59"),
+        ("every_secs = 60", "every_secs = 31536001"),
+        ("max_runs = 65", ""),
+        ("max_runs = 65", "max_runs = 2"),
+        ("runs_per_cycle = 3", ""),
+        ("runs_per_cycle = 3", "runs_per_cycle = 2"),
+        ("runs_per_cycle = 3", "runs_per_cycle = 33"),
+        ("recheck_after_secs = 1", ""),
+        ("recheck_after_secs = 1", "recheck_after_secs = 0"),
+        ("recheck_after_secs = 1", "recheck_after_secs = 31536001"),
+        ("recheck_after_secs = 1", "recheck_after_secs = 1.5"),
+    ] {
+        let invalid = source.replace(old, new);
+        assert!(
+            Config::validate_domain_source("server.toml", &invalid).is_err(),
+            "{old} -> {new}"
+        );
+    }
+    let plan = TEAM_SCHEDULE.replace("max_runs = 3", "max_runs = 3\nevery_secs = 60");
+    let named = "[schedules.team]\npatrol = { runs_per_cycle = 3, recheck_after_secs = 90 }";
+    Config::validate_domain_source("server.toml", &format!("{plan}\n{named}")).unwrap();
+    let positional = "[schedules.team]\npatrol = [3, 90, 1, 2]";
+    assert!(
+        Config::validate_domain_source("server.toml", &format!("{plan}\n{positional}")).is_err()
+    );
+}
+
+#[test]
+fn patrol_budgets_are_optional_positive_integers_and_ordered_when_combined() {
+    let source = patrol_source();
+    for valid in [
+        "cycle_budget_nano_usd = 1",
+        "total_budget_nano_usd = 1",
+        "cycle_budget_nano_usd = 1\ntotal_budget_nano_usd = 1",
+    ] {
+        Config::validate_domain_source("server.toml", &format!("{source}{valid}")).unwrap();
+    }
+    for invalid in [
+        "unexpected = true",
+        "cycle_budget_nano_usd = 0",
+        "total_budget_nano_usd = 0",
+        "cycle_budget_nano_usd = -1",
+        "total_budget_nano_usd = 0.25",
+        "cycle_budget_nano_usd = 2\ntotal_budget_nano_usd = 1",
+    ] {
+        assert!(
+            Config::validate_domain_source("server.toml", &format!("{source}{invalid}")).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn patrol_planning_round_trips_inclusive_bounds_and_checks_the_recovered_clock() {
+    let _sandbox = sandbox_config_dir();
+    let path = Config::server_config_file_path();
+    let source = patrol_source().replace("every_secs = 60", "every_secs = 120");
+    std::fs::write(
+        &path,
+        format!(
+            "{source}[schedules.team.patrol.planning]\nmin_interval_secs = 90\nmax_interval_secs = 180\n"
+        ),
+    )
+    .unwrap();
+    let cfg = Config::load();
+    let team = cfg.schedules[0].team.as_ref().unwrap();
+    assert_eq!(
+        team.patrol.unwrap().planning,
+        Some(Planning {
+            min_interval_secs: 90,
+            max_interval_secs: 180,
+            learning: false,
+        })
+    );
+    team.validate_clock(Some(90)).unwrap();
+    team.validate_clock(Some(180)).unwrap();
+    assert!(team.validate_clock(Some(89)).is_err());
+    assert!(team.validate_clock(Some(181)).is_err());
+    assert_eq!(team.governance, None);
+    cfg.save_domain_files().unwrap();
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("governance")
+    );
+    assert_eq!(
+        ScheduleSettings::read(&path).unwrap().schedules,
+        cfg.schedules
+    );
+}
+
+#[test]
+fn patrol_planning_requires_named_integer_bounds_around_the_base_interval() {
+    let source = patrol_source().replace("every_secs = 60", "every_secs = 120");
+    let validate = |value: &str| {
+        Config::validate_domain_source("server.toml", &format!("{source}planning = {value}"))
+    };
+    validate("{ min_interval_secs = 60, max_interval_secs = 31536000 }").unwrap();
+    validate("{ min_interval_secs = 120, max_interval_secs = 120 }").unwrap();
+    for invalid in [
+        "[60, 180]",
+        "{}",
+        "{ min_interval_secs = 60 }",
+        "{ max_interval_secs = 180 }",
+        "{ min_interval_secs = 60, max_interval_secs = 180, extra = 1 }",
+        "{ min_interval_secs = 60.5, max_interval_secs = 180 }",
+        "{ min_interval_secs = 60, max_interval_secs = '180' }",
+        "{ min_interval_secs = 59, max_interval_secs = 180 }",
+        "{ min_interval_secs = 121, max_interval_secs = 180 }",
+        "{ min_interval_secs = 60, max_interval_secs = 119 }",
+        "{ min_interval_secs = 60, max_interval_secs = 31536001 }",
+    ] {
+        assert!(validate(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn exploration_keeps_existing_team_ledger_identity_and_requires_explicit_opt_in() {
+    let legacy = concat!(
+        r#"{"scouts":[{"domain":"a","role":"scout"},{"domain":"b","role":"scout"}],"#,
+        r#""patrol":{"runs_per_cycle":3,"recheck_after_secs":1,"#,
+        r#""planning":{"min_interval_secs":60,"max_interval_secs":600}},"governance":{}}"#
+    );
+    let team: Team = serde_json::from_str(legacy).unwrap();
+    team.validate_roster("reviewer", 3).unwrap();
+    assert!(team.exploration.is_none());
+    assert_eq!(serde_json::to_string(&team).unwrap(), legacy);
+
+    let source = format!("{}[schedules.team.exploration]\n", planned_patrol_source());
+    let parsed: DomainServerFile = toml::from_str(&source).unwrap();
+    let mut policy = parsed.schedules[0].team.clone().unwrap();
+    assert_eq!(
+        policy.exploration,
+        Some(Exploration {
+            idle_cycles: 2,
+            publish_verified: false,
+            share_from: None,
+        })
+    );
+    let active = serde_json::to_string(&policy).unwrap();
+    assert_eq!(serde_json::from_str::<Team>(&active).unwrap(), policy);
+    policy.exploration = None;
+    assert_ne!(serde_json::to_string(&policy).unwrap(), active);
+    policy.exploration = Some(Exploration {
+        idle_cycles: 0,
+        ..Default::default()
+    });
+    assert!(policy.validate_roster("reviewer", 3).is_err());
+    policy.exploration = Some(Exploration::default());
+    policy.patrol.as_mut().unwrap().planning = None;
+    assert!(policy.validate_roster("reviewer", 3).is_err());
+}
+
+#[test]
+fn exploration_requires_planning_and_a_strict_named_table() {
+    for source in [TEAM_SCHEDULE.to_owned(), patrol_source()] {
+        let source = format!("{source}\n[schedules.team.exploration]");
+        assert!(Config::validate_domain_source("server.toml", &source).is_err());
+    }
+    let source = format!("{}[schedules.team]\n", planned_patrol_source());
+    let validate = |value: &str| {
+        Config::validate_domain_source("server.toml", &format!("{source}exploration = {value}"))
+    };
+    for valid in ["{}", "{ idle_cycles = 1 }", "{ idle_cycles = 8 }"] {
+        validate(valid).unwrap();
+    }
+    for invalid in [
+        "true",
+        "[2, true]",
+        "{ unknown = true }",
+        "{ idle_cycles = 0 }",
+        "{ idle_cycles = 9 }",
+        "{ idle_cycles = 1.5 }",
+        "{ idle_cycles = '2' }",
+        "{ publish_verified = 1 }",
+        "{ share_from = [] }",
+        "{ share_from = '' }",
+        "{ share_from = '../other' }",
+        "{ share_from = 'release-team', publish_verified = true }",
+    ] {
+        assert!(validate(invalid).is_err(), "{invalid}");
+    }
+}
+
+fn exploring_patrol(id: &str, settings: &str) -> String {
+    let plan = planned_patrol_source().replace("release-team", id);
+    format!("{plan}[schedules.team.exploration]\n{settings}\n")
+}
+
+#[test]
+fn agenda_is_opt_in_and_preserves_old_exploration_ledgers() {
+    let legacy = concat!(
+        r#"{"scouts":[{"domain":"a","role":"scout"},{"domain":"b","role":"scout"}],"#,
+        r#""patrol":{"runs_per_cycle":3,"recheck_after_secs":1,"#,
+        r#""planning":{"min_interval_secs":60,"max_interval_secs":600}},"#,
+        r#""exploration":{"idle_cycles":2,"publish_verified":false}}"#
+    );
+    let old: Team = serde_json::from_str(legacy).unwrap();
+    old.validate_roster("reviewer", 3).unwrap();
+    assert!(old.agenda.is_none());
+    assert_eq!(serde_json::to_string(&old).unwrap(), legacy);
+
+    let plan =
+        exploring_patrol("questions", "").replace("runs_per_cycle = 3", "runs_per_cycle = 5");
+    for (fields, expected) in [
+        (
+            "",
+            Agenda {
+                auto_start: false,
+                max_probes: 2,
+                lifetime_cycles: 6,
+            },
+        ),
+        (
+            "max_probes = 1\nlifetime_cycles = 1",
+            Agenda {
+                auto_start: false,
+                max_probes: 1,
+                lifetime_cycles: 1,
+            },
+        ),
+        (
+            "auto_start = true\nmax_probes = 4\nlifetime_cycles = 8",
+            Agenda {
+                auto_start: true,
+                max_probes: 4,
+                lifetime_cycles: 8,
+            },
+        ),
+    ] {
+        let source = format!("{plan}[schedules.team.agenda]\n{fields}");
+        let file: DomainServerFile = toml::from_str(&source).unwrap();
+        let team = file.schedules[0].team.as_ref().unwrap();
+        assert_eq!(team.agenda, Some(expected));
+        assert!(!team.patrol.unwrap().planning.unwrap().learning);
+        let saved = toml::to_string(&file).unwrap();
+        assert_eq!(
+            toml::from_str::<DomainServerFile>(&saved)
+                .unwrap()
+                .schedules,
+            file.schedules
+        );
+        let json = serde_json::to_string(team).unwrap();
+        assert_eq!(serde_json::from_str::<Team>(&json).unwrap(), *team);
+    }
+}
+
+#[test]
+fn agenda_requires_a_strict_named_table_with_feasible_probe_limits() {
+    let plan =
+        exploring_patrol("questions", "").replace("runs_per_cycle = 3", "runs_per_cycle = 5");
+    let validate = |value: &str| {
+        Config::validate_domain_source(
+            "server.toml",
+            &format!("{plan}[schedules.team]\nagenda = {value}"),
+        )
+    };
+    validate("{ auto_start = true }").unwrap();
+    for invalid in [
+        "true",
+        "[false, 2, 6]",
+        "{ extra = true }",
+        "{ auto_start = 'true' }",
+        "{ auto_start = 1 }",
+        "{ max_probes = '2' }",
+        "{ max_probes = 1.5 }",
+        "{ max_probes = 0 }",
+        "{ max_probes = 5 }",
+        "{ lifetime_cycles = true }",
+        "{ lifetime_cycles = 2.0 }",
+        "{ lifetime_cycles = 0 }",
+        "{ lifetime_cycles = 9 }",
+        "{ lifetime_cycles = 1 }",
+        "{ max_probes = 4, lifetime_cycles = 3 }",
+    ] {
+        assert!(validate(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn agenda_requires_planned_exploration_and_three_slots_beyond_the_initial_roster() {
+    let planned = planned_patrol_source().replace("runs_per_cycle = 3", "runs_per_cycle = 5");
+    let unplanned = patrol_source().replace("runs_per_cycle = 3", "runs_per_cycle = 5");
+    for base in [
+        TEAM_SCHEDULE.to_owned(),
+        planned,
+        format!("{unplanned}[schedules.team.exploration]\n"),
+        exploring_patrol("questions", "").replace("runs_per_cycle = 3", "runs_per_cycle = 4"),
+    ] {
+        let source = format!("{base}\n[schedules.team.agenda]");
+        assert!(
+            Config::validate_domain_source("server.toml", &source).is_err(),
+            "{source}"
+        );
+    }
+
+    let source = exploring_patrol("questions", "");
+    let file: DomainServerFile = toml::from_str(&source).unwrap();
+    let mut team = file.schedules[0].team.clone().unwrap();
+    team.agenda = Some(Agenda::default());
+    team.scouts.push(Scout {
+        domain: "docs".into(),
+        role: "scout".into(),
+    });
+    team.patrol.as_mut().unwrap().runs_per_cycle = 5;
+    assert!(team.validate_roster("reviewer", 6).is_err());
+    team.patrol.as_mut().unwrap().runs_per_cycle = 6;
+    team.validate_roster("reviewer", 6).unwrap();
+}
+
+#[test]
+fn exploration_resolves_forward_shares_from_paused_publishers_without_changing_triggers() {
+    let _sandbox = sandbox_config_dir();
+    let path = Config::server_config_file_path();
+    let watcher = r#"
+[[schedules]]
+id = "watch"
+session = "thread-1"
+role = "explore"
+prompt = "Check for changes"
+on_change = "consumer"
+"#;
+    let consumer = exploring_patrol("consumer", "idle_cycles = 8\nshare_from = 'relay'");
+    let relay = exploring_patrol("relay", "publish_verified = true\nshare_from = 'publisher'");
+    let publisher = exploring_patrol("publisher", "publish_verified = true")
+        .replace("max_runs = 65", "enabled = false\nmax_runs = 65");
+    let source = format!("{watcher}{consumer}{relay}{publisher}");
+    std::fs::write(&path, source).unwrap();
+    let cfg = Config::load();
+    assert_eq!(cfg.schedules.len(), 4);
+    assert!(cfg.schedules[0].event_driven());
+    assert!(!cfg.schedules[1].event_driven());
+    assert_eq!(
+        cfg.schedules[1].team.as_ref().unwrap().exploration,
+        Some(Exploration {
+            idle_cycles: 8,
+            publish_verified: false,
+            share_from: Some("relay".into()),
+        })
+    );
+    assert!(!cfg.schedules[3].enabled);
+    cfg.save_domain_files().unwrap();
+    assert_eq!(
+        ScheduleSettings::read(&path).unwrap().schedules,
+        cfg.schedules
+    );
+}
+
+#[test]
+fn exploration_requires_unique_authorized_sources_in_the_same_acyclic_session_graph() {
+    let first = exploring_patrol("first", "publish_verified = true\nshare_from = 'second'");
+    let second = exploring_patrol("second", "publish_verified = true\nshare_from = 'third'");
+    let third = exploring_patrol("third", "publish_verified = true");
+    let validate = |source: &str| {
+        Config::validate_domain_source("server.toml", &format!("{first}{second}{source}"))
+    };
+    validate(&third).unwrap();
+    for invalid in [
+        String::new(),
+        third.repeat(2),
+        third.replace("thread-1", "thread-2"),
+        planned_patrol_source().replace("release-team", "third"),
+        exploring_patrol("third", ""),
+        exploring_patrol("third", "publish_verified = false"),
+        exploring_patrol("third", "publish_verified = true\nshare_from = 'first'"),
+        exploring_patrol("third", "publish_verified = true\nshare_from = 'second'"),
+    ] {
+        assert!(validate(&invalid).is_err(), "{invalid}");
+    }
+}
+
+fn planned_patrol_source() -> String {
+    format!(
+        "{}[schedules.team.patrol.planning]\nmin_interval_secs = 60\nmax_interval_secs = 600\n",
+        patrol_source()
+    )
+}
+
+#[test]
+fn patrol_planning_learning_is_a_strict_opt_in_and_preserves_legacy_policy_bytes() {
+    let source = planned_patrol_source();
+    let read = |field: &str| toml::from_str::<DomainServerFile>(&format!("{source}{field}"));
+    let original = read("").unwrap();
+    let disabled = read("learning = false").unwrap();
+    let enabled = read("learning = true").unwrap();
+    assert_eq!(disabled.schedules, original.schedules);
+    assert_ne!(enabled.schedules, original.schedules);
+
+    for (file, learning) in [(&original, false), (&disabled, false), (&enabled, true)] {
+        let team = file.schedules[0].team.as_ref().unwrap();
+        let policy = team.patrol.unwrap().planning.unwrap();
+        assert_eq!(policy.learning, learning);
+        let encoded = serde_json::to_string(&policy).unwrap();
+        if !learning {
+            assert_eq!(
+                encoded,
+                r#"{"min_interval_secs":60,"max_interval_secs":600}"#
+            );
+        }
+        assert_eq!(serde_json::from_str::<Planning>(&encoded).unwrap(), policy);
+        let saved = toml::to_string(file).unwrap();
+        assert_eq!(saved.contains("learning"), learning);
+        assert_eq!(
+            toml::from_str::<DomainServerFile>(&saved)
+                .unwrap()
+                .schedules,
+            file.schedules
+        );
+    }
+    for invalid in ["0", "1", "'true'", "'false'", "[]", "{}"] {
+        assert!(read(&format!("learning = {invalid}")).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn governance_is_explicit_and_round_trips_empty_or_populated_tables() {
+    let _sandbox = sandbox_config_dir();
+    let path = Config::server_config_file_path();
+    let source = format!("{}[schedules.team.governance]\n", planned_patrol_source());
+    let candidate = "[[schedules.team.governance.candidates]]\ndomain='ecosystem'\nrole='scout'";
+    let ecosystem = Scout {
+        domain: "ecosystem".into(),
+        role: "scout".into(),
+    };
+    for (fields, candidates, auto_add) in [
+        (String::new(), vec![], vec![]),
+        ("candidates = []\nauto_add = []".into(), vec![], vec![]),
+        (candidate.into(), vec![ecosystem.clone()], vec![]),
+        (
+            format!("auto_add = ['ecosystem']\n{candidate}"),
+            vec![ecosystem],
+            vec!["ecosystem".into()],
+        ),
+    ] {
+        std::fs::write(&path, format!("{source}{fields}")).unwrap();
+        let cfg = Config::load();
+        let team = cfg.schedules[0].team.as_ref().unwrap();
+        assert_eq!(
+            team.governance,
+            Some(Governance {
+                candidates,
+                auto_add
+            })
+        );
+        cfg.save_domain_files().unwrap();
+        assert_eq!(
+            ScheduleSettings::read(&path).unwrap().schedules,
+            cfg.schedules
+        );
+    }
+}
+
+#[test]
+fn governance_requires_planning_and_named_tables_with_known_fields() {
+    for source in [TEAM_SCHEDULE.to_owned(), patrol_source()] {
+        let source = format!("{source}\n[schedules.team.governance]");
+        assert!(Config::validate_domain_source("server.toml", &source).is_err());
+    }
+    let source = format!("{}[schedules.team]\n", planned_patrol_source());
+    let validate = |value: &str| {
+        Config::validate_domain_source("server.toml", &format!("{source}governance = {value}"))
+    };
+    validate("{}").unwrap();
+    for invalid in [
+        "true",
+        "[[], []]",
+        "{ auto_remove = true }",
+        "{ auto_add = true }",
+        "{ candidates = 'ecosystem' }",
+        "{ candidates = [['ecosystem', 'scout']] }",
+        "{ candidates = [{ domain = 'ecosystem' }] }",
+        "{ candidates = [{ role = 'scout' }] }",
+        "{ candidates = [{ domain = 'ecosystem', role = 'scout', auto = true }] }",
+    ] {
+        assert!(validate(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn governance_limits_new_domains_to_initial_roles_and_auto_add_to_candidates() {
+    let source = planned_patrol_source().replacen("role = \"scout\"", "role = \"explore\"", 1);
+    let validate = |fields: &str| {
+        Config::validate_domain_source(
+            "server.toml",
+            &format!("{source}[schedules.team.governance]\n{fields}"),
+        )
+    };
+    let candidates = |n| {
+        (0..n)
+            .map(|i| {
+                let role = if i % 2 == 0 { "scout" } else { "explore" };
+                format!("{{ domain='topic-{i}', role='{role}' }}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    validate(&format!(
+        "candidates = [{}]\nauto_add = ['topic-7', 'topic-0']",
+        candidates(8)
+    ))
+    .unwrap();
+    assert!(validate(&format!("candidates = [{}]", candidates(9))).is_err());
+    for invalid in [
+        "candidates = [{ domain='compiler', role='scout' }]",
+        "candidates = [{ domain='cargo/docs', role='scout' }]",
+        "candidates = [{ domain='docs', role='scout' }, { domain='docs', role='explore' }]",
+        "candidates = [{ domain='docs', role='reviewer' }]",
+        "candidates = [{ domain='docs', role='skill' }]",
+        "auto_add = ['docs']",
+        "candidates = [{ domain='docs', role='scout' }]\nauto_add = ['compiler']",
+        "candidates = [{ domain='docs', role='scout' }]\nauto_add = ['docs', 'docs']",
+    ] {
+        assert!(validate(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn collaboration_workflows_parse_validate_and_round_trip() {
+    let digest = "a".repeat(64);
+    let source = format!(
+        "[collaboration]\nspawn = [\"explore\", \"scout\"]\nworkflows = [\"review\", \"{digest}\"]\n"
+    );
+    let settings = ScheduleSettings::parse_source(&source).unwrap();
+    assert_eq!(
+        settings.spawn,
+        Some(vec!["explore".to_string(), "scout".to_string()])
+    );
+    assert_eq!(
+        settings.workflows,
+        vec!["review".to_string(), digest.clone()]
+    );
+
+    assert!(CollaborationConfig::valid_workflow_grant("review"));
+    assert!(CollaborationConfig::valid_workflow_grant(&digest));
+    assert!(!CollaborationConfig::valid_workflow_grant(""));
+    assert!(!CollaborationConfig::valid_workflow_grant("../escape"));
+    assert!(!CollaborationConfig::valid_workflow_grant(&"A".repeat(64)));
+
+    let empty = ScheduleSettings::parse_source("").unwrap();
+    assert!(empty.workflows.is_empty());
+}
+
+#[test]
+fn mcp_catalog_scopes_match_in_json_and_toml() {
+    let root = scratch_project_root();
+    let toml = root.join(".nuo/config.toml");
+    std::fs::write(
+        &toml,
+        r#"
+[mcp.desk]
+command = ["desk"]
+allow_tools = ["list_resources", "get_prompt"]
+deny_tools = ["list_resources"]
+allow_resources = ["desk://guide", "desk://private"]
+deny_resources = ["desk://private"]
+enable_prompts = true
+allow_prompts = ["welcome", "private"]
+deny_prompts = ["private"]
+"#,
+    )
+    .unwrap();
+    let from_toml = Config::load_project_mcp(&root);
+    std::fs::remove_file(toml).unwrap();
+    std::fs::write(
+        root.join(".nuo/mcp.json"),
+        r#"{"mcpServers":{"desk":{
+        "command":"desk",
+        "allow_tools":["list_resources","get_prompt"],"deny_tools":["list_resources"],
+        "allow_resources":["desk://guide","desk://private"],"deny_resources":["desk://private"],
+        "enable_prompts":true,"allow_prompts":["welcome","private"],"deny_prompts":["private"]
+    }}}"#,
+    )
+    .unwrap();
+    assert_eq!(Config::load_project_mcp(&root), from_toml);
+
+    let config = &from_toml["desk"];
+    assert!(!config.admits_tool("list_resources"));
+    assert!(config.admits_tool("get_prompt"));
+    assert!(config.admits_resource("desk://guide"));
+    assert!(config.admits_prompt("welcome"));
+    for name in ["private", "other", "Welcome", "welcome ", ""] {
+        assert!(!config.admits_prompt(name));
+        assert!(!config.admits_resource(&format!("desk://{name}")));
+    }
+    let debug = format!("{config:?}");
+    assert!(!debug.contains("private") && !debug.contains("welcome"));
+    let mut defaults = McpServerConfig::default();
+    assert!(!defaults.admits_prompt("welcome"));
+    assert!(defaults.admits_resource("desk://guide"));
+    assert!(!defaults.admits_resource("desk://bad\nuri"));
+    defaults.enable_resources = false;
+    assert!(!defaults.admits_resource("desk://guide"));
 }

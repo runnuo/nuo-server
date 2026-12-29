@@ -1,0 +1,24 @@
+# Merge into server.toml. Replace both session IDs before enabling.
+# This explicit grant replaces the default spawn list for new runtimes.
+[collaboration]
+spawn = ["scout"]
+
+[[schedules]]
+id = "rust-updates"
+enabled = false
+session = "REPLACE_WITH_DURABLE_SESSION_ID"
+role = "scout"
+prompt = "Check the official Rust blog for stable release updates from the past 24 hours, listing the release date, source link, and migration impact."
+every_secs = 86400
+max_runs = 7
+timeout_secs = 180
+
+[[schedules]]
+id = "space-news"
+enabled = false
+session = "REPLACE_WITH_DURABLE_SESSION_ID"
+role = "scout"
+prompt = "Check the European Space Agency for space science news published in the past 24 hours. Provide the date, source link, and key findings."
+every_secs = 86400
+max_runs = 7
+timeout_secs = 180

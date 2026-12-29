@@ -90,24 +90,60 @@ pub(crate) async fn start_turn(
     let retry_base_ms = config.connection_retry_base_ms;
     let retry_max_ms = config.connection_retry_max_ms;
 
-    let admitted = nuo_agent::orchestration::start_interactive_round(
-        InteractiveRoundContext {
-            agent: (*agent).clone(),
-            tx: (*tx).clone(),
-            lifecycle: (*lifecycle).clone(),
-            session: crate::hosting::agent_adapters::ThreadSessionAdapter::into_port(
-                (*session).clone(),
-            ),
-            session_id,
-            projection,
-            retry_max_attempts,
-            stream_restart_max_attempts,
-            retry_base_ms,
-            retry_max_ms,
-        },
-        input,
-    )
-    .await;
+    let round_ctx = InteractiveRoundContext {
+        agent: (*agent).clone(),
+        tx: (*tx).clone(),
+        lifecycle: (*lifecycle).clone(),
+        session: crate::hosting::agent_adapters::ThreadSessionAdapter::into_port(
+            (*session).clone(),
+        ),
+        session_id,
+        projection,
+        retry_max_attempts,
+        stream_restart_max_attempts,
+        retry_base_ms,
+        retry_max_ms,
+    };
+
+    let room_speakers = if !input.hidden
+        && matches!(input.driver, nuo_agent::orchestration::RoundDriver::Fresh)
+        && let Some(room) = session.room_config()
+    {
+        let speakers: Vec<nuo_protocol::RoomMember> = room
+            .select_speakers(&input.prompt)
+            .into_iter()
+            .cloned()
+            .collect();
+        (!speakers.is_empty()).then_some(speakers)
+    } else {
+        None
+    };
+
+    let admitted = if let Some(speakers) = room_speakers {
+        let agent_for_switch = Arc::clone(agent);
+        let session_for_switch = Arc::clone(session);
+        let activator: nuo_agent::orchestration::RoomSpeakerActivator = Box::new(move |member| {
+            let agent = Arc::clone(&agent_for_switch);
+            let session = Arc::clone(&session_for_switch);
+            Box::pin(async move {
+                let activation = crate::composition::role_plugins::activate_role(
+                    &agent,
+                    &member.id,
+                    session.persistence(),
+                    session.workspace_root(),
+                )
+                .ok_or_else(|| format!("agent `{}` is not installed or unavailable", member.id))?;
+                session.set_role(activation.manifest).await?;
+                Ok(())
+            })
+        });
+        nuo_agent::orchestration::start_interactive_room_round(
+            round_ctx, input, speakers, activator,
+        )
+        .await
+    } else {
+        nuo_agent::orchestration::start_interactive_round(round_ctx, input).await
+    };
 
     // Session Title ( `[INV-TITLE-02]`): launch background title
     // distillation from the driver layer gated on round admission, so a prompt

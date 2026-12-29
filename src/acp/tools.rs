@@ -2,7 +2,7 @@
 //!
 //! Exposes agent-to-agent delegation (`delegate_to_peer`, `list_peers`) and
 //! agent-to-channel communication (`publish_to_channel`, `read_channel`,
-//! `list_channels`, `open_channel`, `subscribe_to_channel`) conforming to
+//! `list_channels`, `open_channel`, `subscribe_to_channel`, `update_channel_task`) conforming to
 //! [`nuo_tool_sdk::Tool`].
 
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::acp::{
     AgentAddress, AgentManifest, ChannelId, DelegationBudget, Fabric, MailboxHandle, MessageIntent,
-    ProtocolError, SubscriptionMode,
+    SubscriptionMode, TaskAction,
 };
 
 tokio::task_local! {
@@ -110,6 +110,22 @@ impl AcpToolContext {
         Self::new(address, None, handle, timeout, direct_peers)
     }
 
+    async fn active_room(&self) -> std::result::Result<Option<&Fabric>, String> {
+        if let Some(room) = self.fabric.as_ref() {
+            let active = room.router().endpoint_for(&self.address).await;
+            if !active.is_some_and(|core| Arc::ptr_eq(&core, &self.handle.core())) {
+                return Err("collaboration session has ended".into());
+            }
+        }
+        Ok(self.fabric.as_ref())
+    }
+
+    async fn board(&self) -> std::result::Result<&Fabric, String> {
+        self.active_room()
+            .await?
+            .ok_or_else(|| "channel access requires room membership".into())
+    }
+
     async fn resolve_peer(&self, raw: &str) -> std::result::Result<AgentAddress, String> {
         let target = AgentAddress::parse(raw)
             .map_err(|err| format!("invalid peer address `{raw}`: {err}"))?;
@@ -118,8 +134,8 @@ impl AcpToolContext {
             return Err("refusing to delegate to self: this would recurse without progress".into());
         }
 
-        if let Some(room) = &self.fabric {
-            if room.get_member(&target).await.is_none() {
+        if let Some(room) = self.active_room().await? {
+            if !room.can_delegate(&self.address, &target).await {
                 let known = room
                     .peers_of(&self.address)
                     .await
@@ -133,7 +149,7 @@ impl AcpToolContext {
                     known
                 };
                 return Err(format!(
-                    "`{target}` is not a member of this room. Known peers: {known}"
+                    "`{target}` is not a reachable peer. Known peers: {known}"
                 ));
             }
         } else if !self.direct_peers.iter().any(|p| p.address == target) {
@@ -156,13 +172,15 @@ impl AcpToolContext {
         Ok(target)
     }
 
-    fn nested_budget(&self) -> std::result::Result<Option<DelegationBudget>, String> {
-        match DelegationContext::current_budget() {
-            Some(budget) => budget.descend().map(Some).map_err(|err| {
-                format!("cannot delegate further: {err}. Perform the task directly instead.")
-            }),
-            None => Ok(None),
-        }
+    fn budget(&self) -> DelegationBudget {
+        let mut budget = DelegationContext::current_budget().unwrap_or_default();
+        let deadline = self.timeout.as_millis() as u64;
+        budget.timeout_ms = Some(
+            budget
+                .timeout_ms
+                .map_or(deadline, |limit| limit.min(deadline)),
+        );
+        budget
     }
 }
 
@@ -185,85 +203,40 @@ impl DelegateToPeerTool {
             .get("task")
             .and_then(Value::as_str)
             .ok_or_else(|| "missing required `task`".to_string())?;
-        let thread_opt = arguments
-            .get("thread")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-
+        if arguments.get("thread").is_some() {
+            return Err("peer delegation cannot continue a private session".into());
+        }
         let target = self.ctx.resolve_peer(peer_raw).await?;
-        let budget = self.ctx.nested_budget()?;
-
+        let budget = self.ctx.budget();
+        let timeout = Duration::from_millis(budget.timeout_ms.unwrap_or_default());
         let outcome = if let Some(room) = &self.ctx.fabric {
-            let mut envelope = room
-                .build_delegation(&self.ctx.address, &target, task.to_string(), budget)
-                .await
-                .map_err(|e| e.to_string())?;
-            if let Some(t) = &thread_opt
-                && let MessageIntent::Delegate(p) = &mut envelope.intent
-            {
-                p.thread = Some(t.clone());
-            }
-
-            let request_id = envelope.id;
-            let reply_rx = self.ctx.handle.register_reply(request_id).await;
-
-            if let Err(err) = room.dispatch(envelope).await {
-                self.ctx.handle.cancel_reply(request_id).await;
-                return Err(err.to_string());
-            }
-
-            match tokio::time::timeout(self.ctx.timeout, reply_rx).await {
-                Ok(Ok(reply)) => reply.outcome().ok_or_else(|| {
-                    ProtocolError::DelegationError(format!(
-                        "peer `{target}` replied with a non-terminal intent"
-                    ))
-                }),
-                Ok(Err(_)) => Err(ProtocolError::DelegationError(format!(
-                    "reply channel for request {request_id} to `{target}` was closed"
-                ))),
-                Err(_) => {
-                    self.ctx.handle.cancel_reply(request_id).await;
-                    Err(ProtocolError::RequestTimeout(
-                        self.ctx.timeout.as_millis() as u64
-                    ))
-                }
-            }
+            room.request(
+                &self.ctx.handle,
+                &self.ctx.address,
+                &target,
+                task,
+                Some(budget),
+                timeout,
+            )
+            .await
         } else {
-            let mut intent = MessageIntent::delegate(task);
-            if let (Some(t), MessageIntent::Delegate(p)) = (&thread_opt, &mut intent) {
-                p.thread = Some(t.clone());
-            }
-
-            let mut envelope =
-                crate::acp::AgentEnvelope::new(self.ctx.address.clone(), target.clone(), intent);
-            if let Some(b) = budget {
-                envelope = envelope.with_budget(b);
-            }
-
-            let request_id = envelope.id;
-            let reply_rx = self.ctx.handle.register_reply(request_id).await;
-
-            if let Err(err) = self.ctx.handle.send(envelope).await {
-                self.ctx.handle.cancel_reply(request_id).await;
-                return Err(err.to_string());
-            }
-
-            match tokio::time::timeout(self.ctx.timeout, reply_rx).await {
-                Ok(Ok(reply)) => reply.outcome().ok_or_else(|| {
-                    ProtocolError::DelegationError(format!(
-                        "peer `{target}` replied with a non-terminal intent"
-                    ))
-                }),
-                Ok(Err(_)) => Err(ProtocolError::DelegationError(format!(
-                    "reply channel for request {request_id} to `{target}` was closed"
-                ))),
-                Err(_) => {
-                    self.ctx.handle.cancel_reply(request_id).await;
-                    Err(ProtocolError::RequestTimeout(
-                        self.ctx.timeout.as_millis() as u64
-                    ))
-                }
-            }
+            let envelope = crate::acp::AgentEnvelope::new(
+                self.ctx.address.clone(),
+                target.clone(),
+                MessageIntent::delegate(task),
+            )
+            .with_budget(budget.descend().map_err(|err| err.to_string())?);
+            self.ctx
+                .handle
+                .request(envelope, timeout)
+                .await
+                .and_then(|reply| {
+                    reply.outcome().ok_or_else(|| {
+                        crate::acp::ProtocolError::DelegationError(
+                            "unexpected delegation reply".into(),
+                        )
+                    })
+                })
         }
         .map_err(|err| format!("delegation to `{target}` failed: {err}"))?;
 
@@ -304,10 +277,6 @@ impl Tool for DelegateToPeerTool {
                 "task": {
                     "type": "string",
                     "description": "Self-contained instructions and context for the peer"
-                },
-                "thread": {
-                    "type": "string",
-                    "description": "Thread/session ID to continue an existing conversation (omit to start fresh)"
                 }
             },
             "required": ["peer", "task"],
@@ -323,10 +292,13 @@ impl Tool for DelegateToPeerTool {
         vec![ToolScope::Collaboration]
     }
 
-    async fn execute(&self, _ctx: &ToolContext, arguments: Value) -> Result<ToolOutput, ToolError> {
-        match self.execute_internal(arguments).await {
-            Ok(output) => Ok(ToolOutput::success(output)),
-            Err(err) => Err(ToolError::execution(self.name(), err)),
+    async fn execute(&self, ctx: &ToolContext, arguments: Value) -> Result<ToolOutput, ToolError> {
+        tokio::select! {
+            biased;
+            _ = ctx.cancel_token.cancelled() => Err(ToolError::cancelled(self.name())),
+            outcome = self.execute_internal(arguments) => outcome
+                .map(ToolOutput::success)
+                .map_err(|err| ToolError::execution(self.name(), err)),
         }
     }
 }
@@ -342,7 +314,7 @@ impl ListPeersTool {
     }
 
     async fn execute_internal(&self, _arguments: Value) -> std::result::Result<String, String> {
-        let peers: Vec<AgentManifest> = if let Some(room) = &self.ctx.fabric {
+        let peers: Vec<AgentManifest> = if let Some(room) = self.ctx.active_room().await? {
             room.peers_of(&self.ctx.address).await
         } else {
             self.ctx.direct_peers.clone()
@@ -432,16 +404,20 @@ impl PublishToChannelTool {
             }
         }
 
-        let room = self
-            .ctx
-            .fabric
-            .as_ref()
-            .ok_or_else(|| "publishing to a channel requires room membership".to_string())?;
+        let room = self.ctx.board().await?;
 
-        let (stored, notified) = room
-            .publish(&self.ctx.address, &channel_id, message, mentions)
-            .await
-            .map_err(|err| format!("publish to `{channel_id}` failed: {err}"))?;
+        let (stored, notified) = match arguments.get("task") {
+            Some(Value::Bool(true)) => {
+                room.publish_task(&self.ctx.address, &channel_id, message, mentions)
+                    .await
+            }
+            Some(Value::Bool(false)) | None => {
+                room.publish(&self.ctx.address, &channel_id, message, mentions)
+                    .await
+            }
+            _ => return Err("task must be a boolean".into()),
+        }
+        .map_err(|err| format!("publish to `{channel_id}` failed: {err}"))?;
 
         Ok(format!(
             "Posted to #{channel_id} as message {}; {} subscriber(s) notified.",
@@ -467,11 +443,15 @@ impl Tool for PublishToChannelTool {
             "properties": {
                 "channel": {
                     "type": "string",
-                    "description": "Target channel (e.g. `ops` or `dev/frontend`)"
+                    "description": "Target channel from list_channels"
                 },
                 "message": {
                     "type": "string",
                     "description": "Message body"
+                },
+                "task": {
+                    "type": "boolean",
+                    "description": "Set true to post an open task for one worker to claim with update_channel_task. Tasks expire with the channel log."
                 },
                 "mention": {
                     "type": "array",
@@ -485,7 +465,7 @@ impl Tool for PublishToChannelTool {
     }
 
     fn risk_profile(&self) -> RiskProfile {
-        RiskProfile::IdempotentMutation
+        RiskProfile::NetworkAccess
     }
 
     fn scopes(&self) -> Vec<ToolScope> {
@@ -497,6 +477,69 @@ impl Tool for PublishToChannelTool {
             Ok(output) => Ok(ToolOutput::success(output)),
             Err(err) => Err(ToolError::execution(self.name(), err)),
         }
+    }
+}
+
+/// Atomically claim or settle existing work on a group board.
+pub struct UpdateChannelTaskTool {
+    ctx: Arc<AcpToolContext>,
+}
+
+#[async_trait]
+impl Tool for UpdateChannelTaskTool {
+    fn name(&self) -> &str {
+        "update_channel_task"
+    }
+
+    fn description(&self) -> &str {
+        "Claim an open task before starting work. Only its claimant can release it for reassignment or close it. Use read_channel for current status."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "channel": { "type": "string" },
+                "seq": { "type": "integer", "minimum": 1 },
+                "action": { "type": "string", "enum": ["claim", "release", "close"] }
+            },
+            "required": ["channel", "seq", "action"],
+            "additionalProperties": false
+        })
+    }
+
+    fn risk_profile(&self) -> RiskProfile {
+        RiskProfile::NetworkAccess
+    }
+
+    fn scopes(&self) -> Vec<ToolScope> {
+        vec![ToolScope::Collaboration]
+    }
+
+    async fn execute(&self, _ctx: &ToolContext, arguments: Value) -> Result<ToolOutput, ToolError> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            channel: ChannelId,
+            seq: u64,
+            action: TaskAction,
+        }
+
+        let args: Args = serde_json::from_value(arguments)
+            .map_err(|err| ToolError::execution(self.name(), err.to_string()))?;
+        let room = self
+            .ctx
+            .board()
+            .await
+            .map_err(|err| ToolError::execution(self.name(), err))?;
+        let state = room
+            .update_task(&self.ctx.address, &args.channel, args.seq, args.action)
+            .await
+            .map_err(|err| ToolError::execution(self.name(), err.to_string()))?;
+        Ok(ToolOutput::success(format!(
+            "Task {} on #{} is {state}.",
+            args.seq, args.channel
+        )))
     }
 }
 
@@ -524,20 +567,24 @@ impl ReadChannelTool {
         let channel_id = ChannelId::new(raw_channel)
             .map_err(|err| format!("invalid channel `{raw_channel}`: {err}"))?;
 
-        let room = self
-            .ctx
-            .fabric
-            .as_ref()
-            .ok_or_else(|| "reading a channel requires room membership".to_string())?;
+        let room = self.ctx.board().await?;
 
-        let channel = room
-            .channel(&channel_id)
+        let after = arguments
+            .get("after")
+            .map(|cursor| {
+                cursor
+                    .as_u64()
+                    .ok_or_else(|| "after must be a nonnegative sequence".to_string())
+            })
+            .transpose()?;
+        let messages = room
+            .read_page(&self.ctx.address, &channel_id, after, limit)
             .await
-            .ok_or_else(|| format!("channel `{channel_id}` does not exist in this room"))?;
-
-        let messages = channel.recent(limit).await;
+            .map_err(|err| err.to_string())?;
         if messages.is_empty() {
-            return Ok(format!("#{channel_id} has no messages yet."));
+            return Ok(format!(
+                "No retained entries in the requested range of #{channel_id}."
+            ));
         }
 
         let lines: Vec<String> = messages.iter().map(|m| m.to_prompt_line()).collect();
@@ -565,7 +612,12 @@ impl Tool for ReadChannelTool {
             "properties": {
                 "channel": {
                     "type": "string",
-                    "description": "Channel name (e.g. `ops`)"
+                    "description": "Channel from list_channels"
+                },
+                "after": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Return entries after this sequence. Use 0 to start at the oldest retained entry. Omit for the latest page."
                 },
                 "limit": {
                     "type": "integer",
@@ -606,13 +658,9 @@ impl ListChannelsTool {
     }
 
     async fn execute_internal(&self, _arguments: Value) -> std::result::Result<String, String> {
-        let room = self
-            .ctx
-            .fabric
-            .as_ref()
-            .ok_or_else(|| "listing channels requires room membership".to_string())?;
+        let room = self.ctx.board().await?;
 
-        let channels = room.channels().await;
+        let channels = room.channels_for(&self.ctx.address).await;
         if channels.is_empty() {
             return Ok("No channels are open in this room.".into());
         }
@@ -625,11 +673,16 @@ impl ListChannelsTool {
                 Some(sub) => format!("subscribed, {}", sub.mode.describe()),
                 None => "not subscribed".to_string(),
             };
+            let peers = room.visible_readers(&self.ctx.address, channel.id()).await;
+            let readers = peers
+                .iter()
+                .map(AgentAddress::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
             lines.push(format!(
-                "#{} — {} message(s), {}",
+                "#{} — {count} message(s), {status}, visible online readers [{}]",
                 channel.id(),
-                count,
-                status
+                readers
             ));
         }
         Ok(lines.join("\n"))
@@ -643,7 +696,7 @@ impl Tool for ListChannelsTool {
     }
 
     fn description(&self) -> &str {
-        "List channels in this room with message counts and subscription status."
+        "List authorized boards and currently reachable readers. Offline group members may read retained entries when they return."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -689,16 +742,13 @@ impl OpenChannelTool {
         let channel_id =
             ChannelId::new(raw).map_err(|err| format!("invalid channel `{raw}`: {err}"))?;
 
-        let room = self
-            .ctx
-            .fabric
-            .as_ref()
-            .ok_or_else(|| "opening a channel requires room membership".to_string())?;
+        let room = self.ctx.board().await?;
 
-        let existed = room.channel(&channel_id).await.is_some();
-        room.open_channel(channel_id.clone()).await;
-
-        Ok(if existed {
+        let created = room
+            .create_channel(&self.ctx.address, channel_id.clone())
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok(if !created {
             format!("#{channel_id} already exists.")
         } else {
             format!("Opened #{channel_id}.")
@@ -713,7 +763,7 @@ impl Tool for OpenChannelTool {
     }
 
     fn description(&self) -> &str {
-        "Create a channel if it does not exist."
+        "Create a channel under an authorized group path from list_channels (e.g. group/<id>/research)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -790,11 +840,7 @@ impl SubscribeChannelTool {
         let channel_id =
             ChannelId::new(raw).map_err(|err| format!("invalid channel `{raw}`: {err}"))?;
 
-        let room = self
-            .ctx
-            .fabric
-            .as_ref()
-            .ok_or_else(|| "subscribing to a channel requires room membership".to_string())?;
+        let room = self.ctx.board().await?;
 
         let subscription = room
             .subscribe(&self.ctx.address, &channel_id, mode)
@@ -828,8 +874,13 @@ impl Tool for SubscribeChannelTool {
                 },
                 "mode": {
                     "type": "string",
-                    "enum": ["all", "mentions_only", "manual"],
-                    "description": "Wakeup policy: 'mentions_only' (default), 'all' (every message), or 'manual' (read on demand)"
+                    "enum": ["all", "mentions_only", "manual", "filtered"],
+                    "description": "Notification mode. Defaults to mentions_only."
+                },
+                "keywords": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Keywords to match in filtered mode."
                 }
             },
             "required": ["channel"],
@@ -860,6 +911,7 @@ pub fn create_acp_tools(ctx: Arc<AcpToolContext>) -> Vec<Arc<dyn Tool>> {
         Arc::new(ListPeersTool::new(ctx.clone())),
         Arc::new(PublishToChannelTool::new(ctx.clone())),
         Arc::new(ReadChannelTool::new(ctx.clone())),
+        Arc::new(UpdateChannelTaskTool { ctx: ctx.clone() }),
         Arc::new(ListChannelsTool::new(ctx.clone())),
         Arc::new(OpenChannelTool::new(ctx.clone())),
         Arc::new(SubscribeChannelTool::new(ctx)),

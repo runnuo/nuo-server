@@ -86,10 +86,7 @@ impl InputCompletionEngine {
             return Vec::new();
         };
         let guard = registry.lock();
-        let all_skills = guard.list();
-        // Shared item builder: the filter/prefix derivation lives once in
-        // `skill_completion_items` (also used by the frontend-test adapter).
-        skill_completion_items(input, query, at_start, cursor_end, &all_skills)
+        skill_completion_items(input, query, at_start, cursor_end, guard.available())
     }
 
     async fn complete_files(
@@ -414,12 +411,12 @@ fn is_file_query(query: &str) -> bool {
 /// Stage 2) query. Pure: the filter/prefix derivation and the enabled/quarantine
 /// and substring checks live here, so the server engine and the frontend-test
 /// adapter share one implementation (`[INV-COMPLETE-03]`).
-fn skill_completion_items(
+fn skill_completion_items<'a>(
     input: &str,
     query: &str,
     at_start: usize,
     cursor_end: usize,
-    skills: &[nuo_skills::Skill],
+    skills: impl Iterator<Item = &'a nuo_skills::Skill>,
 ) -> Vec<InputCompletion> {
     // The namespace vocabulary is owned by the grammar kernel; derive the
     // filter and the re-emitted prefix from it rather than re-typing the
@@ -434,7 +431,9 @@ fn skill_completion_items(
     let filter_lower = filter.to_lowercase();
     let mut items = Vec::new();
     for skill in skills {
-        if !skill.enabled || skill.quarantined {
+        if !skill.allows_implicit_invocation()
+            || !nuo_protocol::mention::can_mention_skill(&skill.name)
+        {
             continue;
         }
         if !filter_lower.is_empty() && !skill.name.to_lowercase().contains(&filter_lower) {

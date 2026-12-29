@@ -61,7 +61,7 @@ Example `connections.toml` entry using an environment variable:
 ```toml
 [[connections]]
 name = "deepseek"
-provider = "deepseek"
+provider = "deepseek-api"
 api_key_env = "DEEPSEEK_API_KEY"
 ```
 

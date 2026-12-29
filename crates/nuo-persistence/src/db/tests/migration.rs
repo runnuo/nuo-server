@@ -11,7 +11,7 @@ fn fresh_db_migrates_to_baseline() {
     assert_eq!(version, CURRENT_DB_VERSION);
     // Pinned to the shipped ceiling: this assertion is the tripwire that makes a
     // schema bump a deliberate, reviewed edit rather than a side effect.
-    assert_eq!(CURRENT_DB_VERSION, 13);
+    assert_eq!(CURRENT_DB_VERSION, 15);
 
     let (name, checksum): (String, String) = conn
         .query_row(
@@ -559,4 +559,19 @@ fn concurrent_openers_upgrade_an_existing_database_cleanly() {
         .unwrap();
     assert_eq!(count, 1);
     assert_eq!(prompt.as_deref(), Some("race"));
+}
+
+#[test]
+fn checkpoint_upgrade_fences_incompatible_writers() {
+    use crate::db::migrations::{Schema, runner::migrate_schema_with, test_fixtures};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("nuo.db");
+    test_fixtures::create_nuo_db_at_version(&path, 14, None).unwrap();
+    let mut engine = DatabaseEngine::open(&path).unwrap();
+    let legacy = Schema::new("nuo.db", &MIGRATIONS[..14], 14);
+    let error = migrate_schema_with(&mut engine.conn, &legacy, None).unwrap_err();
+    assert!(
+        error.to_string().contains("newer than this binary"),
+        "{error}"
+    );
 }

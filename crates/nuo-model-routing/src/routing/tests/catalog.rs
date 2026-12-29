@@ -8,7 +8,7 @@ use super::*;
 fn catalog_builds_from_the_state_store_only() {
     let _sandbox = sandboxed_paths();
     let instances = Connections {
-        connections: vec![instance("deepseek", Some("deepseek"))],
+        connections: vec![instance("deepseek", Some("deepseek-api"))],
     };
     instances.save().unwrap();
     let entries = build_routes();
@@ -216,7 +216,7 @@ fn adr0199_preset_scope_and_instance_scope_cascade() {
     ensure_test_init();
 
     let mut providers = ModelProviders::default();
-    let ds_preset = providers.get_or_create_mut("deepseek");
+    let ds_preset = providers.get_or_create_mut("deepseek-api");
     ds_preset.include.push(nuo_protocol::model::DeclaredModel {
         id: "deepseek-preset-preview".to_string(),
         ..Default::default()
@@ -224,7 +224,7 @@ fn adr0199_preset_scope_and_instance_scope_cascade() {
     // Preset excludes deepseek-chat
     ds_preset.exclude.push("deepseek-chat".to_string());
 
-    let mut conn1 = instance("ds-work", Some("deepseek"));
+    let mut conn1 = instance("ds-work", Some("deepseek-api"));
     // Connection instance excludes deepseek-coder
     conn1.models.exclude.push("deepseek-coder".to_string());
     // Connection instance includes an instance-specific model
@@ -255,7 +255,7 @@ fn adr0199_preset_scope_and_instance_scope_cascade() {
     );
 
     // Second connection with same preset inherits preset include/exclude, but not instance1's deltas
-    let conn2 = instance("ds-personal", Some("deepseek"));
+    let conn2 = instance("ds-personal", Some("deepseek-api"));
     let models2 = route_models(&conn2, &RemoteCatalogCache::default(), &providers);
     assert!(models2.contains(&"deepseek-preset-preview".to_string()));
     assert!(!models2.contains(&"deepseek-chat".to_string()));

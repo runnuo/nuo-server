@@ -6,7 +6,7 @@
 use super::catalog::{Body, Migration};
 use super::schema::Schema;
 
-pub const CURRENT_DB_VERSION: u32 = 2;
+pub const CURRENT_DB_VERSION: u32 = 3;
 
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -23,6 +23,14 @@ pub const MIGRATIONS: &[Migration] = &[
         code_revision: 1,
         body: Body::Sql(include_str!(
             "../../../migrations/role_memory/0002_profile.sql"
+        )),
+    },
+    Migration {
+        version: 3,
+        name: "retention",
+        code_revision: 1,
+        body: Body::Sql(include_str!(
+            "../../../migrations/role_memory/0003_retention.sql"
         )),
     },
 ];

@@ -1,5 +1,7 @@
 //! Role dialogue selection, salience, reinforcement and retention.
-use nuo_persistence::role_memory::{MemoryStats, RoleMemoryEntry, RoleMemoryStore};
+use nuo_persistence::role_memory::{
+    MemoryResult, MemoryStats, MemoryTransaction, RoleMemoryEntry, RoleMemoryStore,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default decay stability factor in days (7 days).
@@ -58,6 +60,22 @@ impl DialogueMemory {
             capacity: DEFAULT_MAX_MEMORIES_PER_ROLE,
         }
     }
+    /// Sweep only the selected scope, in the same transaction as its next
+    /// read or write. Release the database lock before taking the cache lock.
+    pub(super) fn scoped<T>(
+        &self,
+        key: &str,
+        now: i64,
+        operation: impl FnOnce(&MemoryTransaction<'_>) -> MemoryResult<T>,
+    ) -> Result<T, String> {
+        let (removed, value) = self
+            .store
+            .transaction(|tx| Ok((tx.purge_expired(key, now)?, operation(tx)?)))?;
+        if removed != 0 {
+            self.invalidate(key)?;
+        }
+        Ok(value)
+    }
     #[cfg(test)]
     pub fn record_dialogue(
         &self,
@@ -113,7 +131,8 @@ impl DialogueMemory {
             importance,
         };
 
-        self.store.transaction(|tx| {
+        let mut evicted = false;
+        let saved = self.scoped(&role, now_s, |tx| {
             let observation = if update_profile {
                 super::profile::observe(user_prompt, &entry_id, now_s)
             } else {
@@ -121,7 +140,7 @@ impl DialogueMemory {
             };
             if observation.is_none()
                 && let Some(id) =
-                    tx.duplicate_since(&role, user_prompt, role_response, now_s - 60)?
+                    tx.duplicate_since(&role, session_id, user_prompt, role_response, now_s - 60)?
             {
                 tx.touch(&id, now_s, 0.0, 0)?;
                 return Ok(None);
@@ -132,11 +151,16 @@ impl DialogueMemory {
             }
             if tx.count(&role)? > self.capacity {
                 for id in eviction_ids(tx.stats(&role)?, now_s, self.capacity) {
-                    tx.delete(&id)?;
+                    tx.delete_exchange(&role, &id)?;
+                    evicted = true;
                 }
             }
             Ok(Some(entry))
-        })
+        })?;
+        if evicted {
+            self.invalidate(&role)?;
+        }
+        Ok(saved)
     }
     pub fn recall(
         &self,
@@ -166,7 +190,7 @@ impl DialogueMemory {
         if let Some(id) = query.strip_prefix("context:")
             && uuid::Uuid::parse_str(id).is_ok()
         {
-            return self.store.transaction(|tx| {
+            return self.scoped(&role, now_s, |tx| {
                 Ok(tx
                     .neighbors(&role, id)?
                     .into_iter()
@@ -180,7 +204,7 @@ impl DialogueMemory {
             .as_ref()
             .map(|idx| idx.search(&self.store, &role, query, limit))
             .unwrap_or_default();
-        self.store.transaction(|tx| {
+        self.scoped(&role, now_s, |tx| {
             let mut candidates = tx.search(&role, &terms, limit)?;
             for (id, score) in dense {
                 if let Some((_, weight)) = candidates.iter_mut().find(|(e, _)| e.id == id) {
@@ -452,6 +476,40 @@ mod tests {
         // Single character CJK search should also match cleanly
         let hits_single = store.recall("philosophist", "美", 5).unwrap();
         assert_eq!(hits_single.len(), 1);
+    }
+
+    #[test]
+    fn eviction_discards_derived_profile_and_cached_vectors() {
+        use nuo_host::paths::{Dirs, PathsOverride};
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = Dirs::resolve(&PathsOverride {
+            data_dir: Some(tmp.path().join("data")),
+            cache_dir: Some(tmp.path().join("cache")),
+            ..Default::default()
+        });
+        let mut memory = DialogueMemory::open(&dirs, "analyst").unwrap();
+        memory.capacity = 1;
+        let saved = memory
+            .record_turn("analyst", Some("s"), "I prefer tea", "ok", true)
+            .unwrap()
+            .unwrap();
+        assert!(memory.profile("analyst").unwrap().is_some());
+        let cache = memory.semantic.as_ref().unwrap().path("analyst").unwrap();
+        RoleMemoryStore::prepare_cache(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, b"cached").unwrap();
+        memory
+            .record_dialogue("analyst", Some("s"), "remember cobalt", "ok")
+            .unwrap();
+        assert!(!cache.exists());
+        assert!(memory.profile("analyst").unwrap().is_none());
+        assert!(
+            memory
+                .store
+                .transaction(|tx| tx.entry("analyst", &saved.id))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(memory.recall("analyst", "cobalt", 1).unwrap().len(), 1);
     }
 
     #[test]

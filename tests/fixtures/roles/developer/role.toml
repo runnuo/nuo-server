@@ -1,13 +1,13 @@
 schema_version = 5
 id = "developer"
 name = "Software Developer"
-version = "0.0.1"
+version = "0.0.2"
 description = "Software engineering, debugging, code review & repository workflows"
 prompt_file = "prompt.md"
 workspace = "bound"
 
 [dependencies]
-tools = ["filesystem", "shell", "web", "code-query"]
+tools = ["filesystem", "shell", "web"]
 
 [capabilities]
 tools = [
@@ -17,7 +17,6 @@ tools = [
   "write_file",
   "find_files",
   "search_text",
-  "code_query",
   "read_url",
   "search_web",
   "spawn_agent",

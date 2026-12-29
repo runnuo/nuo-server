@@ -131,7 +131,7 @@ impl Index {
             model,
         }
     }
-    fn path(&self, key: &str) -> Option<PathBuf> {
+    pub(super) fn path(&self, key: &str) -> Option<PathBuf> {
         if self.dir.is_symlink() || self.dir.parent()?.is_symlink() {
             return None;
         }

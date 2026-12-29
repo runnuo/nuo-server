@@ -1,0 +1,40 @@
+# Merge into server.toml. Use one durable parent ID for both plans.
+# Keep the plans paused until the role and tools have been verified.
+[collaboration]
+spawn = ["scout"]
+
+[[schedules]]
+id = "rust-watch"
+enabled = false
+session = "REPLACE_WITH_DURABLE_SESSION_ID"
+role = "scout"
+on_event = "rust-release"
+cooldown_secs = 60
+max_runs = 10
+timeout_secs = 180
+tracking = { notify = "off" }
+prompt = """
+Check the official Rust blog for the latest stable release announcement.
+Use the stable key rust-stable and include the version and release date in
+the summary. Use only the permanent link to the official announcement as the
+source. If nothing has changed, keep the previous summary and link. Return
+an empty list if the release cannot be verified.
+"""
+
+[[schedules]]
+id = "rust-review"
+enabled = false
+session = "REPLACE_WITH_DURABLE_SESSION_ID"
+role = "scout"
+on_change = "rust-watch"
+cooldown_secs = 60
+max_runs = 10
+timeout_secs = 180
+tracking = { notify = "high" }
+prompt = """
+Independently verify the version change reported upstream, review the
+official release notes, and note any migration impact. Only mark a
+compatibility change as high if it clearly requires user action. Give each
+finding a stable key and one verifiable official source; return an empty
+list if it cannot be verified.
+"""

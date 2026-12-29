@@ -4,6 +4,7 @@ use super::{
     BoxWireSink, PendingDelta, STREAM_COALESCE_WINDOW, flush_delta, non_ready_refusal, queue_delta,
     send_delta, send_error, send_error_with_code, take_delta,
 };
+use crate::hosting::registry::is_schedule_notice;
 use futures::SinkExt;
 use nuo_protocol::{AgentRequest, AgentResponse, ThreadTarget, wire::Wire};
 use tokio::sync::broadcast;
@@ -21,6 +22,13 @@ struct SubscribedThread {
     forwarder: tokio::task::JoinHandle<()>,
     /// Unique forwarder identity, stable across a thread rename.
     generation: u64,
+    last_review: Option<String>,
+}
+
+struct HydratedThread {
+    id: String,
+    rx: broadcast::Receiver<AgentResponse>,
+    ready: bool,
 }
 
 /// Multiplexed event delivered from any subscribed thread's broadcast stream
@@ -41,13 +49,39 @@ pub(super) enum MuxEvent {
 
 fn spawn_thread_forwarder(
     generation: u64,
-    mut rx: broadcast::Receiver<AgentResponse>,
+    thread: HydratedThread,
     mux_tx: tokio::sync::mpsc::Sender<MuxEvent>,
+    replay: impl Future<Output = Option<AgentResponse>> + Send + 'static,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let HydratedThread {
+            mut rx, mut ready, ..
+        } = thread;
+        // Warm attaches have already sent Ready. Cold attaches must first
+        // forward the initial snapshot and Ready from the build task. Poll
+        // the one-shot lookup alongside live traffic, never on the writer.
+        let mut replay = Some(Box::pin(replay));
         loop {
-            match rx.recv().await {
+            let next = if ready && let Some(lookup) = &mut replay {
+                tokio::select! {
+                    event = rx.recv() => event,
+                    notice = lookup => {
+                        replay = None;
+                        let Some(notice) = notice else { continue };
+                        Ok(notice)
+                    }
+                }
+            } else {
+                rx.recv().await
+            };
+            match next {
                 Ok(response) => {
+                    if !ready
+                        && matches!(&response, AgentResponse::ThreadPhase(update)
+                        if matches!(update.phase, nuo_protocol::ThreadPhase::Ready))
+                    {
+                        ready = true;
+                    }
                     if mux_tx
                         .send(MuxEvent::Response {
                             generation,
@@ -88,7 +122,7 @@ async fn hydrate_subscribed_thread(
     handle: &crate::hosting::registry::AttachHandle,
     request_id: u64,
     generation: u64,
-) -> Result<Option<(String, broadcast::Receiver<AgentResponse>)>, String> {
+) -> Result<Option<HydratedThread>, String> {
     // Subscribe before reading any cached state: anything the build task or the
     // live driver publishes from here on is buffered for this connection.
     // `[INV-ATTACH-04]`: the authoritative snapshot precedes `Ready`.
@@ -177,7 +211,11 @@ async fn hydrate_subscribed_thread(
             .map_err(|e| format!("send ready phase: {e}"))?;
     }
 
-    Ok(Some((session_id, rx)))
+    Ok(Some(HydratedThread {
+        id: session_id,
+        rx,
+        ready: matches!(phase, nuo_protocol::ThreadPhase::Ready),
+    }))
 }
 
 /// Events are stamped by the producing forwarder. Queued events from a
@@ -193,6 +231,17 @@ impl SubscriptionTable {
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+    pub(super) async fn preview_skill(&self, id: &str, name: &str) -> Result<String, String> {
+        let sub = self.get(id).ok_or("Preview requires a subscribed thread")?;
+        let preview = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sub.handle.preview_skill(name),
+        )
+        .await
+        .map_err(|_| "Skill preview timed out")??;
+        serde_json::to_string(&preview).map_err(|_| "Unable to encode skill preview".into())
+    }
+
     fn get(&self, id: &str) -> Option<&SubscribedThread> {
         self.entries.get(id)
     }
@@ -216,7 +265,8 @@ impl SubscriptionTable {
         Some(sub)
     }
     fn rekey(&mut self, previous: &str, next: String) {
-        if let Some(sub) = self.remove(previous) {
+        if let Some(mut sub) = self.remove(previous) {
+            sub.last_review = None;
             self.insert(next, sub);
         }
     }
@@ -225,6 +275,24 @@ impl SubscriptionTable {
 pub(super) enum MuxControl {
     Continue,
     Stop(Result<(), String>),
+}
+
+/// A session may have been re-keyed while its lookup was awaiting storage.
+/// Coalesce a live review and its attach-time replay on this subscription only.
+fn accept_notice(
+    route: &str,
+    thread_id: &str,
+    notice: &nuo_protocol::AgentNotice,
+    last_review: &mut Option<String>,
+) -> bool {
+    if notice.kind != nuo_protocol::NoticeKind::ReviewAlert || !is_schedule_notice(&notice.id) {
+        return true;
+    }
+    if route != thread_id || last_review.as_ref() == Some(&notice.id) {
+        return false;
+    }
+    *last_review = Some(notice.id.clone());
+    true
 }
 
 pub(super) async fn handle_mux_event(
@@ -243,6 +311,18 @@ pub(super) async fn handle_mux_event(
                 return MuxControl::Continue;
             };
             let response = *response;
+            if let AgentResponse::Round {
+                thread_id,
+                scope:
+                    nuo_protocol::RoundScope::Session {
+                        event: nuo_protocol::RoundEvent::Notice(notice),
+                    },
+            } = &response
+                && let Some(sub) = subs.get_mut(&route)
+                && !accept_notice(&route, thread_id, notice, &mut sub.last_review)
+            {
+                return MuxControl::Continue;
+            }
             // Track in-place session re-keying (`/new`, `/resume`, `/fork`).
             match &response {
                 AgentResponse::ConversationCleared {
@@ -411,8 +491,17 @@ pub(super) async fn handle_subscribe_frame(
             subs.remove(&tid);
             match hydrate_subscribed_thread(wire_sink, &new_handle, request_id, generation).await {
                 Ok(None) => return MuxControl::Continue,
-                Ok(Some((new_tid, rx))) => {
-                    let forwarder = spawn_thread_forwarder(generation, rx, env.mux_tx.clone());
+                Ok(Some(thread)) => {
+                    let new_tid = thread.id.clone();
+                    let registry = env.registry.clone();
+                    let handle = new_handle.clone();
+                    let id = new_tid.clone();
+                    let forwarder = spawn_thread_forwarder(
+                        generation,
+                        thread,
+                        env.mux_tx.clone(),
+                        async move { registry.schedule_on_attach(&id, &handle).await },
+                    );
                     subs.insert(
                         new_tid,
                         SubscribedThread {
@@ -420,6 +509,7 @@ pub(super) async fn handle_subscribe_frame(
                             handle: new_handle,
                             forwarder,
                             generation,
+                            last_review: None,
                         },
                     );
                 }
@@ -516,6 +606,105 @@ pub(super) async fn forward_thread_request(
                 target = %target_id,
                 "nuo server: session driver channel closed"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nuo_protocol::{AgentNotice, NoticeKind, NoticeSeverity, NoticeSource, RoundEvent};
+    use std::time::Duration;
+
+    fn review() -> AgentNotice {
+        AgentNotice::new(
+            NoticeKind::ReviewAlert,
+            NoticeSeverity::Info,
+            "update",
+            NoticeSource::Harness,
+        )
+    }
+
+    #[test]
+    fn rekey_rejects_old_notices_and_live_replay_races_are_coalesced_per_subscriber() {
+        let mut notice = review();
+        notice.id = "scout/news/1".into();
+        let mut last = None;
+        assert!(!accept_notice("new", "previous", &notice, &mut last));
+        assert!(accept_notice("new", "new", &notice, &mut last));
+        let unrelated = review();
+        assert!(accept_notice("new", "new", &unrelated, &mut last));
+        assert!(accept_notice("new", "new", &unrelated, &mut last));
+        assert!(!accept_notice("new", "new", &notice, &mut last));
+        assert!(accept_notice("new", "new", &notice, &mut None));
+        notice.id = "schedule/news/2".into();
+        assert!(!accept_notice("new", "old", &notice, &mut last));
+        assert!(accept_notice("new", "new", &notice, &mut last));
+        assert!(!accept_notice("new", "new", &notice, &mut last));
+        notice.id = "scout/news/2".into();
+        assert!(accept_notice("new", "new", &notice, &mut last));
+    }
+
+    #[tokio::test]
+    async fn replay_follows_readiness_and_never_blocks_live_traffic() {
+        for ready in [false, true] {
+            let (events, rx) = broadcast::channel(8);
+            let (mux, mut outgoing) = tokio::sync::mpsc::channel(8);
+            let (release, wait) = tokio::sync::oneshot::channel();
+            let thread = HydratedThread {
+                id: "thread".into(),
+                rx,
+                ready,
+            };
+            let forwarder = spawn_thread_forwarder(7, thread, mux, async move {
+                wait.await.unwrap();
+                Some(nuo_agent::orchestration::round_response(
+                    "thread",
+                    RoundEvent::Notice(review()),
+                ))
+            });
+            let mut next = async || {
+                let event = tokio::time::timeout(Duration::from_secs(2), outgoing.recv())
+                    .await
+                    .unwrap();
+                let Some(MuxEvent::Response {
+                    generation: 7,
+                    response,
+                }) = event
+                else {
+                    panic!("expected a response for this subscription")
+                };
+                *response
+            };
+            let phase = |phase| {
+                AgentResponse::ThreadPhase(nuo_protocol::ThreadPhaseUpdate {
+                    thread_id: "thread".into(),
+                    phase,
+                })
+            };
+            if !ready {
+                release.send(()).unwrap();
+                events
+                    .send(phase(nuo_protocol::ThreadPhase::Ready))
+                    .unwrap();
+                assert!(matches!(next().await, AgentResponse::ThreadPhase(_)));
+            } else {
+                events
+                    .send(nuo_agent::orchestration::round_response(
+                        "thread",
+                        RoundEvent::Notice(AgentNotice::command_ack("live")),
+                    ))
+                    .unwrap();
+                assert!(matches!(next().await, AgentResponse::Round {
+                    scope: nuo_protocol::RoundScope::Session { event: RoundEvent::Notice(n) }, ..
+                } if n.kind == NoticeKind::CommandAck));
+                release.send(()).unwrap();
+            }
+            assert!(matches!(next().await, AgentResponse::Round {
+                scope: nuo_protocol::RoundScope::Session { event: RoundEvent::Notice(n) }, ..
+            } if n.kind == NoticeKind::ReviewAlert));
+            drop(events);
+            forwarder.await.unwrap();
         }
     }
 }

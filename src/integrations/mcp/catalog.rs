@@ -43,7 +43,7 @@ impl DynamicCatalog for McpCatalog {
         let statuses = self.runtime.statuses_snapshot();
         let connected = statuses
             .iter()
-            .filter(|(_, s)| matches!(s, super::McpConnectionStatus::Connected { .. }))
+            .filter(|(_, s)| matches!(s, super::McpServerState::Connected))
             .count();
         tracing::info!(servers = statuses.len(), connected, "MCP refresh complete");
         Ok(())

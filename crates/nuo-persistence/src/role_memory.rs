@@ -1,4 +1,5 @@
 //! SQLite transactions, full-text lookup and durable role memory records.
+mod lifecycle;
 pub mod profile;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -49,7 +50,7 @@ impl RoleMemoryStore {
     /// Import only this role and its scoped keys. Mark completion in the same
     /// transaction as the copy so a later erase cannot replay the old archive.
     pub fn open_role(dirs: &nuo_host::paths::Dirs, role: &str) -> Result<Self, String> {
-        if !nuo_protocol::is_valid_role_id(role) {
+        if !nuo_protocol::is_valid_agent_definition_id(role) {
             return Err("invalid role id".into());
         }
         let path = dirs.role_memory_file(role);
@@ -90,9 +91,7 @@ impl RoleMemoryStore {
                     .map_err(|e| e.to_string())?
                     == 1
                 {
-                    tx.execute("INSERT INTO main.role_memories (id,role,session_id,user_prompt,role_response,created_at_s,last_accessed_at_s,access_count,strength,importance)
-                        SELECT id,role,session_id,user_prompt,role_response,created_at_s,last_accessed_at_s,access_count,strength,importance FROM legacy.role_memories
-                        WHERE role=?1 OR substr(role,1,length(?1)+1)=?1||':'",[role]).map_err(|e|e.to_string())?;
+                    lifecycle::import_role(&tx, role).map_err(|e| e.to_string())?;
                 }
                 tx.commit().map_err(|e| e.to_string())?;
                 conn.execute_batch("DETACH DATABASE legacy")
@@ -162,6 +161,7 @@ fn sanitize_fts_query(query: &str) -> String {
     }
 }
 
+pub use rusqlite::Result as MemoryResult;
 pub struct MemoryTransaction<'a>(&'a Connection);
 pub struct MemoryStats {
     pub id: String,
@@ -174,15 +174,16 @@ impl MemoryTransaction<'_> {
     pub fn duplicate_since(
         &self,
         role: &str,
+        session: Option<&str>,
         user_prompt: &str,
         role_response: &str,
         after: i64,
     ) -> rusqlite::Result<Option<String>> {
         self.0
             .prepare_cached(
-                "SELECT id FROM role_memories WHERE role = ?1 AND retired=0 AND user_prompt = ?2 AND role_response = ?3 AND created_at_s > ?4 ORDER BY created_at_s DESC LIMIT 1",
+                "SELECT id FROM current_memories WHERE role = ?1 AND session_id IS ?5 AND user_prompt = ?2 AND role_response = ?3 AND created_at_s > ?4 ORDER BY created_at_s DESC LIMIT 1",
             )?
-            .query_row(params![role, user_prompt, role_response, after], |r| {
+            .query_row(params![role, user_prompt, role_response, after, session], |r| {
                 r.get(0)
             })
             .optional()
@@ -199,8 +200,9 @@ impl MemoryTransaction<'_> {
     }
     pub fn insert(&self, entry: &RoleMemoryEntry) -> rusqlite::Result<()> {
         self.0.prepare_cached(
-            "INSERT INTO role_memories (id, role, session_id, user_prompt, role_response, created_at_s, last_accessed_at_s, access_count, strength, importance)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO role_memories (id, role, session_id, user_prompt, role_response, created_at_s, last_accessed_at_s, access_count, strength, importance, expires_at_s)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                     (SELECT ?6 + seconds FROM memory_retention WHERE scope = ?2))",
         )?
         .execute(params![
             entry.id,
@@ -338,12 +340,6 @@ impl MemoryTransaction<'_> {
         self.0
             .prepare_cached("SELECT COUNT(*) FROM role_memories WHERE role = ?1")?
             .query_row(params![role], |row| row.get(0))
-    }
-    pub fn delete(&self, id: &str) -> rusqlite::Result<()> {
-        self.0
-            .prepare_cached("DELETE FROM role_memories WHERE id = ?1")?
-            .execute(params![id])?;
-        Ok(())
     }
 }
 

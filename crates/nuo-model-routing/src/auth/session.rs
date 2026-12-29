@@ -310,10 +310,9 @@ impl OAuth {
         let nonce = new_nonce();
         let url = build_authorize_url(&self.config, &pkce, &state, &nonce, &redirect);
         tracing::info!(
-            url = %url,
             provider = %self.config.provider_id,
             bound_port = bound_port,
-            "open this URL to authorize"
+            "OAuth callback listener is ready for browser sign-in"
         );
         let rx = server.wait_for_code(state.clone());
         Ok(BrowserLogin {

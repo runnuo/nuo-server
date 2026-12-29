@@ -12,11 +12,13 @@ built, staged, installed, and admitted like any third-party package.
 
 Provider repositories own source build and package staging:
 
+Run this example from `runnuo/workspace/nuo-server-local/` with `NUO_LIB` set to a [nuo-lib checkout with SDK 0.0.1](../dev/internals/plugins.md).
+
 ```bash
-(cd ../providers/commandcode-goat && python3 ../../nuo-lib/scripts/plugin.py build)
+(cd ../nuo-ext-commandcode-goat && python3 ../nuo-server-local/scripts/plugin.py build)
 
 # Through the server's public control plane (running server required)
-nuo-server plugin install ../providers/commandcode-goat/dist/commandcode-goat
+nuo-server plugin install ../nuo-ext-commandcode-goat/dist/commandcode-goat
 nuo-server plugin approve provider commandcode-goat   # when Admission requires it
 ```
 
@@ -33,9 +35,169 @@ nuo-server plugin check DIR
 nuo-server plugin pack DIR --out DEST
 ```
 
-Server regression packages live under `tests/fixtures/providers`. See the local verification guide (`docs/dev/local-verification.md`) for the offline sandbox suite.
+Server regression packages live under `tests/fixtures/providers`. See the local verification guide (`docs/dev/guides/local-verification.md`) for the offline sandbox suite.
 
 ---
+
+## Streaming chat and revocation
+
+The [Studio Chat example](../../../nuo-lib/examples/conversation/README.md) installs a declarative Chat Completions provider. Its manifest contains the API root and static model ID. The instance owner configures the connection and credential separately. For this example the connection is `echo-demo` and the installed provider ID is `studio-chat`.
+
+```sh
+nuo-server plugin list --json
+nuo-server plugin revoke provider studio-chat
+nuo-server plugin list --json
+```
+
+Check that `admission` is `revoked`. An explicit denial applies to the provider ID, including connections that use a different name. The chat credential source checks the installed revision and owner decision when resolving authentication. A revoked route rejects subsequent requests from active, resumed and new conversations. The denial survives a restart or package replacement. An already delivered request cannot be recalled. Interrupt an active turn separately.
+
+Review the current package digest and destination before running `nuo-server plugin approve provider studio-chat`. A purely declarative provider returns to `not_required`. Approval of a package with elevated permissions or WASM hooks also grants the access declared by that revision. Uninstalling a provider removes its trust record. Removing and reinstalling a package does not preserve a denial.
+
+This check covers chat requests through an installed provider. User-declared endpoints and separate media, voice and computer grants retain their own controls. To change those grants, update the corresponding owner policies.
+
+## Asynchronous image and video jobs
+
+The [Studio Media example](../../../nuo-lib/examples/media/README.md) includes
+a local demonstration service. A declarative provider can add an optional
+`[media]` table to `provider.toml`. Supply at least one exact model ID.
+These models are separate from the chat catalog.
+
+```toml
+[media]
+image = "paint-1"
+video = "clip-1"
+```
+
+The local owner must separately authorize the provider's exact `root_url`
+in `media.toml` beside `server.toml`. Only HTTPS and HTTP on a literal loopback
+IP are accepted. Omit trailing slashes. The host pins the installed package
+digest and destination for each job. Each provider may appear once.
+
+```toml
+[[grants]]
+provider = "studio-media"
+endpoint = "http://127.0.0.1:8911/v1"
+```
+
+The adapter uses anonymous HTTP/1 requests. It does not invoke hooks,
+forward credentials, follow redirects or fetch URLs in responses.
+Providers requiring elevated admission cannot serve this API. Protect the
+service separately and use only test prompts with the local demo.
+
+| Request relative to the root | Expected behavior |
+| --- | --- |
+| `PUT /jobs/{id}` | JSON object with `id`, `kind`, `model` and `prompt`. Treat the UUIDv4 `Idempotency-Key` as unique. Return a 2xx acknowledgement. |
+| `GET /jobs/{id}` | HTTP 200 with `application/json`. Return exactly `id` and `status`. Status is `queued`, `running`, `ready`, `failed` or `cancelled`. Limit the response to 4 KiB. |
+| `GET /jobs/{id}/content` | HTTP 200 with the complete `image/png` or `video/mp4` file, up to 16 MiB. No ranges or compression. The host checks the container without decoding frames. |
+| `DELETE /jobs/{id}` | Idempotent cancellation. A 202 indicates acceptance only. The daemon retries until another 2xx or a missing job (404) acknowledges cancellation, subject to a 60-second retry deadline. |
+
+Nuo checkpoints the ID before submitting. After an uncertain send or
+restart, the daemon queries the original ID. It can lose a submission if
+interrupted between the checkpoint and the network call. Pending jobs
+expire after 24 hours. Local artifacts expire 24 hours after publication.
+Only the local owner can retrieve them with `nuo data media download`.
+Revoke a job explicitly before removing its grant to make the denial
+permanent even if the grant is reinstalled while the daemon is offline.
+
+## Controlled computer use
+
+A provider can propose a single edit at a time to an isolated form. The owner chooses what to share and reviews each edit. Use a declarative provider that requires no admission. Install a `provider.toml` with an exact model ID.
+
+```toml
+schema_version = 1
+id = "studio-computer"
+name = "Studio Computer"
+version = "1.0.0"
+root_url = "https://studio.example/v1"
+catalog = { source = "none" }
+
+[computer]
+model = "form-1"
+```
+
+The owner must grant this endpoint separately in a private `computer.toml` next to `server.toml`, outside the plugin package. Include exactly one entry for this provider. The endpoint must match `root_url` exactly. Chat, media and voice permissions grant no computer access.
+
+```toml
+[[grants]]
+provider = "studio-computer"
+endpoint = "https://studio.example/v1"
+```
+
+Use an HTTPS base URL without a trailing slash, query or fragment. For this example the daemon opens a fresh WebSocket at `wss://studio.example/v1/computer` after the owner [opens a session over local IPC](../reference/wire-protocol.md#controlled-computer-use). A literal loopback IP may use HTTP, which maps to WS. The daemon sends no credentials and never follows redirects or reconnects automatically.
+
+### Respond to an observation
+
+Exchange one JSON object per UTF-8 WebSocket text message. The daemon accepts messages and frames up to 8,192 bytes. Each `observe` message carries the model, a fresh observation ID, the form ID, the selected controls at their original rows and the IDs the owner authorized for proposals. Unshared controls stay on the owner's machine.
+
+```json
+{"action":"observe","model":"form-1","observation":"af8df6da-736e-4da4-b49b-e5411d70cf1a","surface":{"id":"dispatch","controls":[{"id":"note","row":1,"label":"Packing note","state":{"kind":"text","value":""}},{"id":"ready","row":3,"label":"Ready for review","state":{"kind":"checkbox","value":false}}]},"operate":["ready"]}
+```
+
+Reply once within 30 seconds. Echo the observation ID exactly. To request a change, send one `propose` targeting an ID in `operate`.
+
+```json
+{"event":"propose","observation":"af8df6da-736e-4da4-b49b-e5411d70cf1a","operation":{"kind":"click","target":"ready","x":1,"y":3}}
+```
+
+- The 72 × 16 form contains 1–16 controls with unique IDs and distinct rows numbered 0–15. Provider, form and control IDs use at most 64 lowercase ASCII letters, digits or single internal hyphens. Labels use 1–24 printable ASCII characters and must contain a non-space character.
+- A `click` toggles a checkbox. Match its ID and row (`y`) and hit one of the three cells of `[ ]` or `[x]` at `x` equal to 0, 1 or 2.
+- A `set_text` operation replaces a text field with 0–40 printable ASCII characters. For example, `{"kind":"set_text","target":"note","text":"Fragile"}` requires `note` in `operate`. The observation above permits only a click on `ready`.
+
+After proposing, wait for a new observation or disconnection. The daemon sends a single-use approval ticket only to the owner. Approval expires within 30 seconds. Once the owner approves, the daemon applies the reviewed operation and sends a fresh observation with the updated state. The provider never receives the owner's ticket or a separate acknowledgement.
+
+To finish, reply with `done` **instead of** a proposal for that observation. This is the only valid response when `operate` is empty or after 32 approved edits.
+
+```json
+{"event":"done","observation":"af8df6da-736e-4da4-b49b-e5411d70cf1a"}
+```
+
+### Handle interruption
+
+The owner can finish or take over during setup, while waiting for a proposal or while reviewing it. Either action disconnects the provider and discards any pending review. Manual control stays local for the rest of the session. Stop work immediately on socket loss, even without a final message.
+
+The daemon permits eight concurrent computer sessions. Setup has an eight-second deadline. Manual mode times out after five minutes without an owner command. Stale observation IDs, unsolicited proposals, unexpected fields, invalid targets and expired deadlines terminate the session. The daemon checks the grant and installed package before sending observations, while waiting and before applying approved edits. Revocation or replacement ends automation when detected. Already shared data remains subject to the provider's retention policy.
+
+Try the [loopback computer-use example](../../../nuo-lib/examples/computer-use/README.md).
+
+## Streaming voice
+
+A declarative plugin can opt into live voice. Set an exact model and a nonempty set of supported formats in `provider.toml`. Each format describes 20 ms of signed 16-bit little-endian mono PCM. A 16 kHz frame is 640 bytes and a 24 kHz frame is 960 bytes.
+
+```toml
+[voice]
+model = "echo-1"
+formats = ["pcm16_16000", "pcm16_24000"]
+```
+
+The owner separately grants the installed provider's exact `root_url` in a private `voice.toml` next to `server.toml`. Keep this file outside the plugin package. Each provider must have exactly one matching grant. A media or chat permission grants no voice access. Only providers without admission requirements qualify.
+
+```toml
+[[grants]]
+provider = "studio-voice"
+endpoint = "https://studio.example/v1"
+```
+
+The daemon opens a fresh WebSocket at `wss://studio.example/v1/voice` for each [consented local connection](../reference/wire-protocol.md#voice-sessions). Use an HTTPS base URL without a trailing slash. A literal loopback IP can use HTTP, mapped to WS. The daemon appends `/voice` and sends no credentials. It never follows redirects, switches endpoints, replays audio or reconnects automatically.
+
+The provider uses UTF-8 JSON text messages of at most 4,096 bytes, one object per message. The first client message gives the model and intersection of offered formats in client order. The peer selects exactly one. Never send samples before negotiation.
+
+```json
+{"action":"open","model":"echo-1","formats":["pcm16_16000","pcm16_24000"]}
+{"event":"ready","format":"pcm16_16000"}
+```
+
+| Client action | Provider event | Rule |
+| --- | --- | --- |
+| `{"action":"audio","seq":0,"pcm":"…"}` | `{"event":"ack","seq":0}` | Capture waits for the matching acknowledgement. |
+| `{"action":"played","seq":0}` | `{"event":"audio","seq":0,"pcm":"…"}` | The provider may initiate playback independently. Wait for the matching played message before sending another frame. |
+| `{"action":"finish"}` | `{"event":"ended"}` | Finish follows all capture acknowledgements. Drain remaining playback and wait for the last played message before ending. |
+| `{"action":"interrupt"}` or `{"action":"cancel"}` | No confirmation required | Stop immediately on either action or loss of the socket. Release any ongoing work even if no termination message arrived. |
+
+Each direction starts at zero and increments by one after acknowledgement. Replace each ellipsis with canonical padded standard base64 for one negotiated PCM frame. A mismatched format, incorrect sequence, unsolicited acknowledgement, second outstanding frame, unexpected field or malformed message terminates both sides. A service error can be signaled with `{"event":"error","code":"unavailable"}`. Clients receive a generic error code. Provider diagnostics stay out of the voice stream.
+
+The daemon allows eight simultaneous sessions. Setup has an eight-second deadline. Each outstanding frame has a five-second acknowledgement deadline, independent of traffic in the other direction. Sessions close after 30 seconds without application messages. The daemon checks the grant and installed revision before transmitting audio in either direction and periodically during streaming. Removing the grant or replacing the package closes the session once detected. Already delivered audio cannot be recalled. Providers are responsible for their own retention and billing practices.
+
+See the [runnable loopback example](../../../nuo-lib/examples/voice/README.md) for a synthetic tone test.
 
 ## 1. Package Layout
 

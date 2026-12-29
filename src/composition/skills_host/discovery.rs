@@ -2,6 +2,7 @@
 use super::SkillsConfig;
 use super::metadata::parse_skill_metadata;
 use super::remote::{cached_remote_roots, fetch_remote_repo};
+use crate::security::inventory::{SHARED_SKILLS, checked_skill_root};
 use nuo_host::paths;
 use nuo_protocol::WorkspaceTrustState;
 use nuo_skills::{DiscoveryResult, ShadowedSkill};
@@ -9,11 +10,18 @@ use nuo_skills::{Skill, SkillScope};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+fn user_roots(dirs: &paths::Dirs) -> impl Iterator<Item = PathBuf> {
+    dirs.shared_skills_home()
+        .and_then(|home| checked_skill_root(&home, SHARED_SKILLS).ok())
+        .into_iter()
+        .chain([dirs.user_skills_dir()])
+}
+
 fn project_roots(config: &SkillsConfig) -> impl Iterator<Item = PathBuf> + '_ {
     let paths = crate::security::inventory::domain_paths(nuo_protocol::TrustDomain::Skills);
     paths.into_iter().filter_map(|path| {
         let root = config.project_root.as_deref()?;
-        crate::security::inventory::checked_skill_root(root, path).ok()
+        checked_skill_root(root, path).ok()
     })
 }
 const MAX_SCAN_DEPTH: usize = 8;
@@ -61,6 +69,13 @@ pub(super) async fn scan(
         }
     }
 
+    // Both project directories may override the same non-project skill.
+    // Keep one notice and report the final winner.
+    for shadow in &mut result.shadowed {
+        if let Some(i) = index.get(&shadow.name) {
+            shadow.winner_source.clone_from(&result.skills[*i].source);
+        }
+    }
     result
 }
 
@@ -117,12 +132,12 @@ async fn skill_sources(
         }
     }
 
-    // 2. User-global nuo skills (XDG; the canonical user location).
-    sources.push(SkillSource::Local {
-        root: dirs.user_skills_dir(),
+    // Shared user skills precede user-specific Nuo overrides.
+    sources.extend(user_roots(&dirs).map(|root| SkillSource::Local {
+        root,
         scope: SkillScope::User,
         quarantined: false,
-    });
+    }));
 
     // 2.5 Role-scoped skills ($XDG_DATA_HOME/nuo-server/roles/<name>/skills).
     if let Some(role) = &config.role {
@@ -158,8 +173,7 @@ pub fn discoverable_skill_directories(config: &SkillsConfig) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let paths_helper = paths::get();
 
-    // 1. User-global nuo skills ($XDG_DATA_HOME/nuo-server/skills)
-    dirs.push(paths_helper.user_skills_dir());
+    dirs.extend(user_roots(&paths_helper));
 
     // 1.5 Role-scoped skills ($XDG_DATA_HOME/nuo-server/roles/<name>/skills)
     if let Some(role) = &config.role {
@@ -222,58 +236,69 @@ fn discover_local_skills(
         return;
     }
 
-    for entry in walkdir::WalkDir::new(root)
-        .max_depth(MAX_SCAN_DEPTH)
-        .follow_links(false)
-        .follow_root_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        // Skip hidden subdirectories by checking the relative path.
-        if is_inside_hidden_dir(root, entry.path()) {
-            continue;
-        }
-        if entry
-            .file_name()
-            .to_str()
-            .map(|n| n == "SKILL.md")
-            .unwrap_or(false)
-        {
-            let source = entry.path();
-            let skill_root = source.parent().unwrap_or(root).to_path_buf();
-            let enabled = !quarantined;
-            match parse_skill_metadata(source, &skill_root, scope, enabled) {
-                Ok(mut skill) => {
-                    skill.quarantined = quarantined;
-                    if config.is_disabled(&skill.name) || quarantined {
-                        skill.enabled = false;
-                    }
-                    if let Some(shadowed) = upsert_skill(&mut result.skills, index, skill) {
-                        result.shadowed.push(shadowed);
-                    }
+    for entry in skill_documents(root, None).flatten() {
+        let source = entry.path();
+        let skill_root = source.parent().unwrap_or(root);
+        match parse_skill_metadata(source, skill_root, scope, !quarantined) {
+            Ok(mut skill) => {
+                skill.quarantined = quarantined;
+                if config.is_disabled(&skill.name) {
+                    skill.enabled = false;
                 }
-                Err(e) => result.errors.push(e),
+                if let Some(shadowed) = upsert_skill(&mut result.skills, index, skill) {
+                    result.shadowed.push(shadowed);
+                }
             }
+            Err(e) => result.errors.push(e),
         }
     }
 }
 
-fn is_inside_hidden_dir(root: &Path, path: &Path) -> bool {
-    let Ok(relative) = path.strip_prefix(root) else {
-        return false;
-    };
-    relative
-        .ancestors()
-        .filter(|p| !p.as_os_str().is_empty())
-        .any(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.starts_with('.'))
-                .unwrap_or(false)
+/// Discovery and installation must agree on which documents declare a name.
+/// The root itself can be hidden, but nested hidden directories are ignored.
+fn skill_documents<'a>(
+    root: &'a Path,
+    exclude: Option<&'a Path>,
+) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> + 'a {
+    walkdir::WalkDir::new(root)
+        .max_depth(MAX_SCAN_DEPTH)
+        .follow_links(false)
+        .follow_root_links(false)
+        .into_iter()
+        .filter_entry(move |entry| {
+            entry.depth() == 0
+                || (Some(entry.path()) != exclude
+                    && !entry.file_name().as_encoded_bytes().starts_with(b"."))
         })
+        .filter(|entry| match entry {
+            Ok(e) => e.file_type().is_file() && e.file_name() == "SKILL.md",
+            Err(_) => true,
+        })
+}
+
+/// A directory can declare a different name in its frontmatter. Refuse
+/// duplicate names in the same root, even when the destination is vacant.
+pub(super) fn check_install_conflict(
+    root: &Path,
+    destination: &Path,
+    name: &str,
+) -> Result<(), String> {
+    if !root.exists() {
+        return Ok(());
+    }
+    for entry in skill_documents(root, Some(destination)) {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if let Some(dir) = entry.path().parent()
+            && let Ok(skill) = parse_skill_metadata(entry.path(), dir, SkillScope::User, false)
+            && skill.name == name
+        {
+            return Err(format!(
+                "skill name '{name}' is already declared by {}",
+                entry.path().display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn expand_tilde(path: &str) -> PathBuf {

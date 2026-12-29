@@ -24,6 +24,14 @@ reads are ready in an otherwise idle session, up to 128 can run while the
 remaining 72 wait. Conflicting file accesses within a batch still wait for
 earlier operations. A tool's own timeout starts after admission.
 
+When a child slot opens, the server rechecks the parent's permission to
+delegate, the requested role and its current approval. This applies to
+foreground and background `spawn_agent` calls. Scheduled children share the
+same slots and have their own admission check. Revoking a queued role or
+changing its installed files blocks dispatch. Approval after a refusal
+allows a fresh request. It does not replay the refused call or recall a
+prompt already sent to a model. See the [three-role example](../../../nuo-lib/examples/collaboration/README.md).
+
 These settings leave the number of calls in a model response and the total
 number of turns unchanged. The optional `[agent]` setting `hard_stop_turns`
 defaults to 0, which leaves the round uncapped.

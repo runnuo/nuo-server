@@ -8,9 +8,9 @@ and rendered.
 The platform owns the **mechanism**; the plugin owns the **content**. Nothing
 in `nuo-protocol`, `nuo-server` or `nuo-cli` names a plugin, a field or a
 vendor: a plugin's settings exist because its own manifest declares them
-([ADR-0026](../../../nuo-lib/docs/adr/0026-plugin-owned-configuration.md)).
+([ADR-0026](https://github.com/runnuo/nuo-lib/blob/main/docs/adr/0026-plugin-owned-configuration.md)).
 For the `web` plugin's own backends and credentials see
-[`tools/web/docs/vendors.md`](../../../tools/web/docs/vendors.md).
+[`nuo-ext-web/docs/vendors.md`](https://github.com/runnuo/nuo-ext-web/blob/main/docs/vendors.md).
 
 ---
 

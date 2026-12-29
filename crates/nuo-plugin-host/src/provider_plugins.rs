@@ -12,7 +12,8 @@
 //!
 //! Admission grants reuse `workspace_trust_grants` under the dedicated scope
 //! [`PROVIDER_PLUGIN_TRUST_SCOPE`]. Pure-declarative plugins (no WASM module
-//! and no elevated permissions) require no Admission approval; any plugin with
+//! and no elevated permissions) require no initial approval, but an explicit
+//! denial blocks that provider ID until the owner clears it. Any plugin with
 //! a WASM module or elevated permissions fails closed until explicitly approved
 //! against its current SHA-256 content digest.
 
@@ -66,15 +67,30 @@ pub fn evaluate_provider_plugin_admission(
     grants: &[StoredTrustGrant],
     now_s: u64,
 ) -> Admission {
+    let domain = provider_plugin_trust_domain(&plugin.manifest.id);
+    let grant = grants.iter().find(|g| g.domain == domain);
+    // Replacing a manifest, including adding elevated hooks, must not undo
+    // the owner's decision to stop sending data to this provider.
+    if grant.is_some_and(|g| g.effect == TrustEffect::Denied) {
+        return Admission::Denied;
+    }
     if !plugin.requires_admission() {
         return Admission::NotRequired;
     }
-    let domain = provider_plugin_trust_domain(&plugin.manifest.id);
-    Admission::evaluate(
-        grants.iter().find(|g| g.domain == domain),
-        &plugin.content_digest,
-        now_s,
-    )
+    Admission::evaluate(grant, &plugin.content_digest, now_s)
+}
+
+/// An explicit denial blocks chat even when no hook needs approval. Keep
+/// read failures distinct from a missing grant, which allows plain chat.
+pub fn provider_plugin_revoked(
+    persistence: &PersistenceHandle,
+    plugin: &ResolvedProviderPlugin,
+) -> Result<bool, String> {
+    let grants = persistence
+        .load_workspace_trust_grants_blocking(PROVIDER_PLUGIN_TRUST_SCOPE)
+        .map_err(|_| "provider plugin authorization unavailable".to_string())?;
+    // Denials are not leases; time only affects affirmative grants.
+    Ok(evaluate_provider_plugin_admission(plugin, &grants, 0) == Admission::Denied)
 }
 
 /// Check a Provider Plugin's live Admission state from the SQLite trust ledger.
@@ -83,9 +99,6 @@ pub fn check_provider_plugin_admission(
     plugin: &ResolvedProviderPlugin,
     now_s: u64,
 ) -> Admission {
-    if !plugin.requires_admission() {
-        return Admission::NotRequired;
-    }
     let grants = match persistence.load_workspace_trust_grants_blocking(PROVIDER_PLUGIN_TRUST_SCOPE)
     {
         Ok(rows) => rows,
@@ -103,6 +116,16 @@ pub fn approve_provider_plugin(
     plugin: &ResolvedProviderPlugin,
     now_s: u64,
 ) -> Result<(), String> {
+    if !plugin.requires_admission() {
+        // Re-enable the declarative route without minting a grant for code.
+        return persistence
+            .delete_trust_domain_blocking(
+                PROVIDER_PLUGIN_TRUST_SCOPE.to_owned(),
+                provider_plugin_trust_domain(&plugin.manifest.id),
+            )
+            .map(|_| ())
+            .map_err(|error| format!("failed to clear provider plugin denial: {error}"));
+    }
     let expires_at_s = TrustEffect::Granted.expires_at(now_s);
     persistence
         .upsert_workspace_trust_grant_blocking(
@@ -115,7 +138,7 @@ pub fn approve_provider_plugin(
         .map_err(|error| format!("failed to record provider plugin approval: {error}"))
 }
 
-/// Deny / revoke a Provider Plugin's current `content_digest`.
+/// Revoke a provider until explicit approval or removal of the package.
 pub fn deny_provider_plugin(
     persistence: &PersistenceHandle,
     plugin: &ResolvedProviderPlugin,
@@ -143,6 +166,12 @@ static SNAPSHOT: std::sync::RwLock<Option<Arc<ProviderPluginRegistry>>> =
     std::sync::RwLock::new(None);
 
 impl ProviderPluginRegistry {
+    /// Inspect the loaded registry while deriving routes, without performing
+    /// discovery or opening a database for each model in the catalog.
+    pub fn snapshot() -> Option<Arc<Self>> {
+        SNAPSHOT.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// The installed package set, as a process snapshot.
     ///
     /// Scanning a package canonicalizes paths, parses `provider.toml`, and
@@ -157,7 +186,7 @@ impl ProviderPluginRegistry {
     /// another process is not visible until a reload, and the loader never
     /// silently serves a half-read package.
     pub fn load() -> Arc<Self> {
-        if let Some(snapshot) = SNAPSHOT.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        if let Some(snapshot) = Self::snapshot() {
             return snapshot;
         }
         Self::reload()
@@ -280,6 +309,9 @@ pub fn load_plugin_package(
     hasher.update((manifest_bytes.len() as u64).to_le_bytes());
     hasher.update(&manifest_bytes);
 
+    if manifest.metadata.icon.is_some() {
+        crate::metadata::hash_icon(&mut hasher, &canonical_pkg)?;
+    }
     let wasm_bytes = if let Some(ref wasm_spec) = manifest.wasm {
         let wasm_path = canonical_pkg.join(&wasm_spec.module);
         let canonical_wasm = std::fs::canonicalize(&wasm_path).map_err(|error| {
@@ -328,6 +360,44 @@ fn hex_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declarative_revocation_survives_replacement_until_owner_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = PersistenceHandle::spawn(tmp.path().join("trust.db"), None);
+        let package = tmp.path().join("my-relay");
+        std::fs::create_dir(&package).unwrap();
+        let load = |revision| {
+            std::fs::write(
+                package.join("provider.toml"),
+                format!("schema_version=1\nid='my-relay'\nname='My Relay'\nroot_url='https://relay.example/v{revision}'\n"),
+            )
+            .unwrap();
+            load_plugin_package(&package, "my-relay").unwrap()
+        };
+        let old = load(1);
+        let admission = |p| check_provider_plugin_admission(&db, p, 100);
+        assert_eq!(admission(&old), Admission::NotRequired);
+        deny_provider_plugin(&db, &old).unwrap();
+        assert_eq!(admission(&old), Admission::Denied);
+        let replacement = load(2);
+        assert_ne!(replacement.content_digest, old.content_digest);
+        assert_eq!(admission(&replacement), Admission::Denied);
+        let mut elevated = replacement.clone();
+        elevated.manifest.permissions.raw_credential = true;
+        assert!(elevated.requires_admission());
+        assert_eq!(admission(&elevated), Admission::Denied);
+        assert!(provider_plugin_revoked(&db, &elevated).unwrap());
+        approve_provider_plugin(&db, &replacement, 100).unwrap();
+        assert_eq!(admission(&replacement), Admission::NotRequired);
+        assert_eq!(admission(&elevated), Admission::Pending);
+        assert!(!provider_plugin_revoked(&db, &elevated).unwrap());
+        assert!(
+            db.load_workspace_trust_grants_blocking(PROVIDER_PLUGIN_TRUST_SCOPE)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn loads_declarative_and_wasm_provider_plugins_and_detects_digest_drift() {

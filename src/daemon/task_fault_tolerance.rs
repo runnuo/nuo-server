@@ -33,25 +33,16 @@ pub(crate) fn panic_detail(payload: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_else(|| "non-string payload".to_string())
 }
 
-/// Backoff schedule (milliseconds) between supervised restarts. Equal-jitter
-/// is unnecessary here: restarts are rare, so the fixed schedule is fine.
-///
-/// Currently only exercised by tests in this module: the production restart
-/// call sites live where the supervised loops are defined (e.g. the schedule
-/// scheduler in `nuo-agent`), which size their own tables. Kept here as
-/// the shared reference schedule the server's supervision policy documents.
-#[cfg(test)]
+/// Bounded backoff for independent supervised loops, including the daemon scheduler.
 const SUPERVISED_RESTART_BACKOFF_MS: [u64; 4] = [250, 1_000, 4_000, 15_000];
 
 /// After this many panics a supervised loop gives up and stops restarting.
 /// The point is to make "background job died" visible, not to hot-restart a
 /// fundamentally broken loop (which would spam the log).
-#[cfg(test)]
 pub(crate) const SUPERVISED_RESTART_LIMIT: usize = SUPERVISED_RESTART_BACKOFF_MS.len();
 
 /// How long to wait between restarts after the backoff table is exhausted
 /// (used while the restart budget lasts, see `SUPERVISED_RESTART_LIMIT`).
-#[cfg(test)]
 fn restart_backoff_ms(attempt: usize) -> u64 {
     // attempt is 0-based; saturate at the last (largest) entry.
     let idx = attempt.min(SUPERVISED_RESTART_BACKOFF_MS.len() - 1);
@@ -63,22 +54,12 @@ fn restart_backoff_ms(attempt: usize) -> u64 {
 /// `SUPERVISED_RESTART_LIMIT` times. Normal returns (`Ok`/`Err`/`()`) are
 /// **not** restarted — only panics are: an ordinary return means the loop
 /// finished its job or hit an error path it understands.
-///
-/// Currently exercised by the unit tests below; production call sites with
-/// their own state to re-enter (the schedule scheduler) inline the same
-/// pattern next to their loop. New background loops should prefer this
-/// helper over re-inlining.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn supervise_loop<F, Fut>(name: &'static str, mut body: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     use futures::FutureExt;
-    // Same schedule the tests below exercise; inlined here so the helper is
-    // self-contained for future call sites.
-    const BACKOFF_MS: [u64; 4] = [250, 1_000, 4_000, 15_000];
-    const LIMIT: usize = BACKOFF_MS.len();
     let mut attempt = 0usize;
     loop {
         let panicked = std::panic::AssertUnwindSafe(body())
@@ -88,7 +69,7 @@ where
         if !panicked {
             return;
         }
-        if attempt >= LIMIT {
+        if attempt >= SUPERVISED_RESTART_LIMIT {
             tracing::error!(
                 task = name,
                 attempts = attempt,
@@ -96,8 +77,7 @@ where
             );
             return;
         }
-        let backoff =
-            std::time::Duration::from_millis(BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)]);
+        let backoff = std::time::Duration::from_millis(restart_backoff_ms(attempt));
         tracing::warn!(
             task = name,
             attempt,

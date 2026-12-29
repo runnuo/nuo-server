@@ -22,7 +22,8 @@ use crate::wasm::{
 };
 use nuo_model_routing::RemoteCatalogUpdate;
 use nuo_model_routing::auth::{
-    ClientAuthMethod, DeviceFlowMode, OAuthConfig, OAuthProvider, PkceMode, register_oauth_provider,
+    ClientAuthMethod, DeviceFlowMode, OAuthConfig, OAuthProvider, PkceMode, PortMode,
+    register_oauth_provider,
 };
 use nuo_model_wire::transport::RequestBuilder;
 use nuo_model_wire::{
@@ -89,6 +90,33 @@ impl DeclarativePluginOAuthProvider {
     }
 }
 
+/// Keep the registered URI verbatim for the issuer, but bind only a literal
+/// loopback address. Never use a plugin-supplied hostname for DNS resolution.
+fn loopback_callback(raw: &str) -> Option<(&'static str, u16, String)> {
+    let uri: http::Uri = raw.parse().ok()?;
+    let host = uri.host()?;
+    let bind = match host {
+        "localhost" | "127.0.0.1" => "127.0.0.1",
+        "[::1]" => "::1",
+        _ => return None,
+    };
+    let port = uri.port_u16().filter(|port| *port != 0)?;
+    let path = uri.path();
+    // The callback server compares the raw HTTP path. Reject userinfo, query
+    // strings and paths a browser could normalize before making the request.
+    if raw != format!("http://{host}:{port}{path}")
+        || !path.starts_with('/')
+        || path.contains("//")
+        || path.split('/').any(|segment| matches!(segment, "." | ".."))
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-_.~".contains(&b))
+    {
+        return None;
+    }
+    Some((bind, port, path.to_owned()))
+}
+
 impl OAuthProvider for DeclarativePluginOAuthProvider {
     fn provider_ids(&self) -> Vec<Cow<'static, str>> {
         vec![Cow::Owned(self.id.clone())]
@@ -108,16 +136,6 @@ impl OAuthProvider for DeclarativePluginOAuthProvider {
         if let Some(ref ua) = self.user_agent {
             builder = builder.user_agent(ua.clone());
         }
-        if let Some(ref redirect_uri) = self.spec.redirect_uri {
-            builder = builder.custom_redirect_uri(redirect_uri.clone());
-        }
-        for (k, v) in &self.spec.extra_authorize_params {
-            builder = builder.extra_authorize_param(k.clone(), v.clone());
-        }
-        for (k, v) in &self.spec.extra_token_params {
-            builder = builder.extra_token_param(k.clone(), v.clone());
-        }
-
         match self.spec.flow {
             ProviderOAuthFlow::Pkce => {
                 if let Some(ref auth_url) = self.spec.authorize_url {
@@ -126,8 +144,31 @@ impl OAuthProvider for DeclarativePluginOAuthProvider {
                 builder = builder
                     .pkce_mode(PkceMode::S256)
                     .device_flow(DeviceFlowMode::Disabled);
+                if self
+                    .spec
+                    .extra_authorize_params
+                    .keys()
+                    .chain(self.spec.extra_token_params.keys())
+                    .any(|key| key.eq_ignore_ascii_case("redirect_uri"))
+                {
+                    return builder.browser_login(false).build();
+                }
+                if let Some(redirect) = &self.spec.redirect_uri {
+                    let Some((bind, port, path)) = loopback_callback(redirect) else {
+                        return builder.browser_login(false).build();
+                    };
+                    builder = builder
+                        .oauth_host(bind)
+                        .oauth_port(port)
+                        .port_mode(PortMode::Fixed(port))
+                        .oauth_path(path)
+                        .custom_redirect_uri(redirect.clone());
+                }
             }
             ProviderOAuthFlow::Device => {
+                if let Some(ref redirect_uri) = self.spec.redirect_uri {
+                    builder = builder.custom_redirect_uri(redirect_uri.clone());
+                }
                 if let Some(ref dev_url) = self.spec.device_url {
                     builder = builder.device_authorization_url(dev_url.clone());
                 }
@@ -135,6 +176,12 @@ impl OAuthProvider for DeclarativePluginOAuthProvider {
                     .browser_login(false)
                     .device_flow(DeviceFlowMode::Rfc8628);
             }
+        }
+        for (k, v) in &self.spec.extra_authorize_params {
+            builder = builder.extra_authorize_param(k.clone(), v.clone());
+        }
+        for (k, v) in &self.spec.extra_token_params {
+            builder = builder.extra_token_param(k.clone(), v.clone());
         }
         builder.build()
     }
@@ -824,6 +871,131 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
+    use nuo_model_routing::auth::{CallbackOutcome, CallbackServer};
+
+    fn browser_provider() -> DeclarativePluginOAuthProvider {
+        let manifest: nuo_protocol::ProviderPluginManifest = toml::from_str(include_str!(
+            "../../../tests/fixtures/providers/chatgpt-plan/provider.toml"
+        ))
+        .unwrap();
+        DeclarativePluginOAuthProvider::new(
+            manifest.id,
+            manifest.auth.oauth.unwrap(),
+            manifest.user_agent,
+        )
+    }
+
+    #[test]
+    fn pkce_callback_uses_the_registered_loopback_address() {
+        let mut provider = browser_provider();
+        let cfg = provider.config();
+        assert_eq!(cfg.port_mode, PortMode::Fixed(1455));
+        assert_eq!(cfg.oauth_port, 1455);
+        assert_eq!(cfg.oauth_host, "127.0.0.1");
+        assert_eq!(cfg.oauth_path, "/auth/callback");
+        assert_eq!(
+            cfg.redirect_uri(None),
+            "http://localhost:1455/auth/callback"
+        );
+        provider.spec.redirect_uri = Some("http://[::1]:4001/return".into());
+        let cfg = provider.config();
+        assert_eq!(cfg.oauth_host, "::1");
+        assert_eq!(cfg.port_mode, PortMode::Fixed(4001));
+        assert_eq!(cfg.oauth_path, "/return");
+    }
+
+    #[test]
+    fn pkce_callback_rejects_unsafe_or_ambiguous_registration() {
+        let mut provider = browser_provider();
+        for raw in [
+            "https://localhost:1455/auth",
+            "http://localhost:0/auth",
+            "http://localhost/auth",
+            "http://localhost:1455",
+            "http://localhost.example.org:1455/auth",
+            "http://0.0.0.0:1455/auth",
+            "http://[::]:1455/auth",
+            "http://user@127.0.0.1:1455/auth",
+            "http://127.0.0.1:1455/auth?x=1",
+            "http://localhost:1455/auth#fragment",
+            "http://localhost:1455/../auth",
+            "http://localhost:1455/%2e%2e/auth",
+        ] {
+            provider.spec.redirect_uri = Some(raw.into());
+            assert!(provider.config().effective_default_login_method().is_none());
+        }
+        provider.spec.redirect_uri = None;
+        provider
+            .spec
+            .extra_authorize_params
+            .insert("redirect_uri".into(), "https://example.org/".into());
+        assert!(provider.config().effective_default_login_method().is_none());
+        provider.spec.extra_authorize_params.clear();
+        provider
+            .spec
+            .extra_token_params
+            .insert("redirect_uri".into(), "https://example.org/".into());
+        assert!(provider.config().effective_default_login_method().is_none());
+    }
+
+    #[tokio::test]
+    async fn pkce_callback_preserves_dynamic_binding_without_an_override() {
+        let mut provider = browser_provider();
+        provider.spec.redirect_uri = None;
+        let cfg = provider.config();
+        assert_eq!(cfg.port_mode, PortMode::Dynamic);
+        let server = CallbackServer::start_for(&cfg).await.unwrap();
+        let port = server.bound_port();
+        assert_ne!(port, 0);
+        assert_eq!(
+            cfg.redirect_uri(Some(port)),
+            format!("http://127.0.0.1:{port}/callback")
+        );
+    }
+
+    #[tokio::test]
+    async fn pkce_callback_refuses_a_busy_port_and_accepts_the_declared_path() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Preserve the fixture's registered host and path without depending on
+        // the availability of a real provider's well-known callback port.
+        let guard = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = guard.local_addr().unwrap().port();
+        let mut provider = browser_provider();
+        let uri = format!("http://localhost:{port}/auth/callback");
+        provider.spec.redirect_uri = Some(uri.clone());
+        let cfg = provider.config();
+        assert!(
+            CallbackServer::start_for(&cfg)
+                .await
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+        );
+        drop(guard);
+        let server = CallbackServer::start_for(&cfg).await.unwrap();
+        assert_eq!(server.bound_port(), port);
+        assert_eq!(cfg.redirect_uri(Some(server.bound_port())), uri);
+        let outcome = server.wait_for_code("sample".into());
+        let callback = async |path: &str| {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let request = format!(
+                "GET {path}?code=example&state=sample HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            assert!(callback("/callback").await.starts_with("HTTP/1.1 404"));
+            assert!(callback("/auth/callback").await.starts_with("HTTP/1.1 200"));
+            assert!(
+                matches!(outcome.await.unwrap(), CallbackOutcome::Code(code) if code == "example")
+            );
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     #[ignore = "requires NUO_TEST_PROVIDER_PACKAGE"]
@@ -865,7 +1037,7 @@ mod tests {
             check_guest(&package, id);
             count += 1;
         }
-        assert!(count > 0 && data.path().join("google-antigravity/plugin.wasm").exists());
+        assert!(count > 0 && data.path().join("antigravity/plugin.wasm").exists());
     }
 
     fn check_guest(package: &std::path::Path, id: &str) {
@@ -873,7 +1045,7 @@ mod tests {
         let compiled = compile_provider_plugin(&plugin).unwrap();
         let policy = sandbox_policy_for(&plugin, None, None);
         let mut session = compiled.open_session(&policy).unwrap();
-        if id == "google-antigravity" {
+        if id == "antigravity" {
             let result = session
                 .call_hook(ProviderWasmHook::TransformEvent, &json!({"data":"[DONE]"}))
                 .unwrap();
@@ -903,25 +1075,25 @@ mod tests {
     fn plugin_state_scope_carries_all_three_dimensions() {
         let store = || -> Arc<dyn nuo_protocol::ProviderStateStore> { Arc::new(NoopStore) };
 
-        let binding = plugin_state_binding("google-antigravity", "work", Some("th_1"), store())
+        let binding = plugin_state_binding("antigravity", "work", Some("th_1"), store())
             .expect("a conversation gets a scope");
-        assert_eq!(binding.scope.provider_id, "google-antigravity");
+        assert_eq!(binding.scope.provider_id, "antigravity");
         assert_eq!(binding.scope.connection, "work");
         assert_eq!(binding.scope.thread, "th_1");
 
         let other_account =
-            plugin_state_binding("google-antigravity", "personal", Some("th_1"), store()).unwrap();
+            plugin_state_binding("antigravity", "personal", Some("th_1"), store()).unwrap();
         assert_ne!(
             binding.scope.connection, other_account.scope.connection,
             "the same conversation on another connection is a different scope"
         );
 
         assert!(
-            plugin_state_binding("google-antigravity", "work", None, store()).is_none(),
+            plugin_state_binding("antigravity", "work", None, store()).is_none(),
             "no conversation means no scope"
         );
         assert!(
-            plugin_state_binding("google-antigravity", "work", Some("   "), store()).is_none(),
+            plugin_state_binding("antigravity", "work", Some("   "), store()).is_none(),
             "a blank conversation id is not a conversation"
         );
     }

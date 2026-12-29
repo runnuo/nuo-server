@@ -9,23 +9,34 @@
 //! ```text
 //! <journal_root>/<session_id>/
 //!   seg-00000000000000000001.log   # frames, rotated at 64 MiB
-//!   snap-00000000000000000512.json # full ThreadData at that seq
+//!   snap-00000000000000000512.json # verified thread + effects checkpoint
 //! ```
 //!
-//! Recovery rule: load the newest parsable snapshot, then replay every frame
-//! above its seq. A frame that fails structure/CRC/JSON ends the replay — the
-//! bytes after it are a torn or corrupt tail, never a commit.
+//! Replay starts at the published checkpoint. Only cold open can recover a
+//! torn final append. Compaction verifies the entire sealed prefix before
+//! publishing a new checkpoint and reclaiming those files.
 
+mod checkpoint;
+mod recovery;
+
+use checkpoint::{Checkpoint, Files, sync_directory};
+use recovery::{Mode, Recovery};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::fs;
+#[cfg(test)]
+use std::fs::OpenOptions;
+use std::io::{self, Write};
+#[cfg(test)]
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use serde::{Deserialize, Serialize};
 
-use super::frame::{self, HEADER_LEN};
+use super::frame;
+#[cfg(test)]
+use super::frame::HEADER_LEN;
 use super::lane::JournalRuntime;
 use crate::db::SaveMode;
 use crate::thread::ThreadData;
@@ -45,7 +56,6 @@ const DELETED_MARKER: &str = "DELETED";
 struct CommitPayload {
     /// Logical operation identity. Replaying the same id returns the original
     /// seq instead of appending a duplicate frame.
-    #[allow(dead_code)]
     op_id: String,
     data: ThreadData,
     #[serde(default)]
@@ -95,6 +105,10 @@ pub(crate) enum WorkspaceEffectFrame {
         reversed_at_ms: u64,
         note: Option<String>,
     },
+    ExpiredBatch {
+        effect_ids: Vec<i64>,
+        expired_at_ms: u64,
+    },
     Expired {
         effect_id: i64,
         expired_at_ms: u64,
@@ -118,6 +132,69 @@ struct SegmentState {
     len: u64,
 }
 
+/// The lane keeps the append lease through sync, even when an awaiting
+/// task is cancelled. A successor can only rescan after the lane has stopped
+/// touching this session. Retaining the writer also pins the registry slot.
+pub(super) struct AppendLease {
+    _writer: Option<Arc<SessionJournal>>,
+    _gate: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// Each session has its own layout guard. The process registry is held
+/// only for slot lookup, never for disk I/O. A read pins the published
+/// layout while open, publication and deletion require exclusive access.
+type Slot = RwLock<Weak<SessionJournal>>;
+
+fn slot_for(dir: &Path) -> Arc<Slot> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<Slot>>>> = OnceLock::new();
+    let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = registry.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(slot) = guard.get(dir).and_then(Weak::upgrade) {
+        return slot;
+    }
+    if guard.len() == guard.capacity() {
+        guard.retain(|_, entry| entry.strong_count() > 0);
+    }
+    let slot = Arc::new(Slot::default());
+    guard.insert(dir.to_owned(), Arc::downgrade(&slot));
+    slot
+}
+
+/// Capture a short-lived backup manifest without opening inactive sessions.
+/// No async worker can block waiting for an append that needs that worker.
+pub(crate) fn with_stable_session<T>(
+    dir: &Path,
+    capture: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let slot = slot_for(dir);
+    let guard = slot.read().unwrap_or_else(|poison| poison.into_inner());
+    let journal = guard.upgrade();
+    let _append = journal
+        .as_ref()
+        .map(|j| j.append_gate.try_lock())
+        .transpose()
+        .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+    if journal
+        .as_ref()
+        .is_some_and(|j| j.rescan.load(Ordering::Acquire))
+    {
+        return Err(io::Error::other("session requires recovery before backup"));
+    }
+    capture()
+}
+
+pub(crate) fn needs_maintenance(dir: &Path) -> Result<bool, String> {
+    if !dir.symlink_metadata().map_err(|e| e.to_string())?.is_dir()
+        || dir
+            .join(DELETED_MARKER)
+            .try_exists()
+            .map_err(|e| e.to_string())?
+    {
+        return Ok(false);
+    }
+    Files::read(dir)?.needs_maintenance()
+}
+
 /// One session's journal. Shared per process: two `ThreadSession` values that
 /// name the same session must append through the same seq counter and lane.
 pub(crate) struct SessionJournal {
@@ -125,9 +202,14 @@ pub(crate) struct SessionJournal {
     key: String,
     runtime: Arc<JournalRuntime>,
     seq: AtomicU64,
+    slot: Arc<Slot>,
+    has_thread: AtomicBool,
     compacted_upto: AtomicU64,
+    pending_bytes: AtomicU64,
+    compacting: Mutex<()>,
+    scheduled: AtomicBool,
     next_effect_seq: AtomicU64,
-    append_gate: tokio::sync::Mutex<()>,
+    append_gate: Arc<tokio::sync::Mutex<()>>,
     segment: Mutex<SegmentState>,
     last_op: Mutex<Option<(String, u64)>>,
     rescan: AtomicBool,
@@ -159,109 +241,104 @@ impl SessionJournal {
     /// name the same session.
     pub(crate) fn shared(journal_root: &Path, session_id: &str) -> Arc<Self> {
         let dir = journal_root.join(session_id);
-        static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<SessionJournal>>>> = OnceLock::new();
-        let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut guard = registry.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some(existing) = guard.get(&dir).and_then(Weak::upgrade) {
+        let slot = slot_for(&dir);
+        if let Some(existing) = slot.read().unwrap_or_else(|p| p.into_inner()).upgrade() {
             return existing;
         }
-        // Reclaim dead keys before growing the registry. Live shared writers
-        // retain their identity, including during concurrent session opens.
-        if guard.len() == guard.capacity() {
-            guard.retain(|_, entry| entry.strong_count() > 0);
+        let mut writer = slot.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = writer.upgrade() {
+            return existing;
         }
-        let journal = Arc::new(Self::open(dir.clone(), session_id.to_string()));
-        guard.insert(dir, Arc::downgrade(&journal));
+        let journal = Arc::new(Self::open_in_slot(
+            dir,
+            session_id.to_string(),
+            Arc::clone(&slot),
+        ));
+        *writer = Arc::downgrade(&journal);
         journal
     }
 
+    #[cfg(test)]
     fn open(dir: PathBuf, key: String) -> Self {
-        let runtime = JournalRuntime::global();
-        let mut init_error = None;
-        if let Err(error) = crate::fs_privacy::ensure_private_dir(&dir) {
-            init_error = Some(format!(
-                "could not create journal directory {}: {error}",
-                dir.display()
-            ));
-        }
+        Self::open_in_slot(dir, key, Arc::new(Slot::default()))
+    }
 
-        let mut snapshot_upto = 0u64;
-        let mut segments: Vec<(u64, PathBuf)> = Vec::new();
-        if init_error.is_none()
-            && let Ok(entries) = fs::read_dir(&dir)
-        {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(seq) = parse_snapshot_name(&name) {
-                    snapshot_upto = snapshot_upto.max(seq);
-                } else if let Some(first) = parse_segment_name(&name) {
-                    segments.push((first, entry.path()));
-                }
-            }
-        }
-        segments.sort_by_key(|(first, _)| *first);
-
-        let mut seq = snapshot_upto;
-        let mut max_effect_seq = 0u64;
-        let mut segment = SegmentState {
-            path: dir.join(segment_name(snapshot_upto.saturating_add(1))),
-            len: 0,
-        };
-        if init_error.is_none() {
-            for (idx, (_first, path)) in segments.iter().enumerate() {
-                let is_last = idx + 1 == segments.len();
-                match scan_segment(path) {
-                    Ok((last, valid_len, seg_max_effect, _has_effects)) => {
-                        max_effect_seq = max_effect_seq.max(seg_max_effect);
-                        if is_last {
-                            let file_len = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-                            if valid_len < file_len {
-                                tracing::warn!(
-                                    path = %path.display(),
-                                    valid_len,
-                                    file_len,
-                                    "truncating a torn journal tail"
-                                );
-                                if let Ok(file) = OpenOptions::new().write(true).open(path) {
-                                    let _ = file.set_len(valid_len);
-                                }
-                            }
-                            if last >= snapshot_upto {
-                                seq = last;
-                                segment = SegmentState {
-                                    path: path.clone(),
-                                    len: valid_len,
-                                };
-                            }
-                        }
-                    }
-                    Err(error) if is_last => {
-                        init_error = Some(format!(
-                            "could not scan journal segment {}: {error}",
-                            path.display()
-                        ));
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
-
-        Self {
-            dir,
-            key,
-            runtime,
-            seq: AtomicU64::new(seq),
-            compacted_upto: AtomicU64::new(snapshot_upto),
-            next_effect_seq: AtomicU64::new(max_effect_seq.saturating_add(1)),
-            append_gate: tokio::sync::Mutex::new(()),
-            segment: Mutex::new(segment),
+    fn open_in_slot(dir: PathBuf, key: String, slot: Arc<Slot>) -> Self {
+        let mut journal = Self {
+            runtime: JournalRuntime::global(),
+            slot,
+            seq: AtomicU64::new(0),
+            has_thread: AtomicBool::new(false),
+            compacted_upto: AtomicU64::new(0),
+            next_effect_seq: AtomicU64::new(1),
+            pending_bytes: AtomicU64::new(0),
+            compacting: Mutex::new(()),
+            scheduled: AtomicBool::new(false),
+            append_gate: Arc::new(tokio::sync::Mutex::new(())),
+            segment: Mutex::new(SegmentState {
+                path: dir.join(segment_name(1)),
+                len: 0,
+            }),
             last_op: Mutex::new(None),
             rescan: AtomicBool::new(false),
             deleted: AtomicBool::new(false),
             #[cfg(test)]
             fail_next_append: AtomicBool::new(false),
-            init_error,
+            init_error: None,
+            dir,
+            key,
+        };
+        journal.init_error = journal.initialize().err();
+        if journal.init_error.is_none() {
+            checkpoint::discard_staging(&journal.dir);
         }
+        journal
+    }
+
+    fn initialize(&self) -> Result<(), String> {
+        if self.dir.is_symlink() || self.dir.parent().is_some_and(Path::is_symlink) {
+            return Err("refusing a symlinked journal directory".into());
+        }
+        crate::fs_privacy::ensure_private_dir(&self.dir).map_err(|e| e.to_string())?;
+        match self.dir.join(DELETED_MARKER).symlink_metadata() {
+            Ok(meta) if meta.is_file() => {
+                self.deleted.store(true, Ordering::Release);
+                return Ok(());
+            }
+            Ok(_) => return Err("invalid session deletion marker".into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        let recovered = Recovery::read(&Files::read(&self.dir)?, &self.key, Mode::Open)?;
+        self.deleted.store(recovered.deleted, Ordering::Release);
+        self.compacted_upto.store(recovered.base, Ordering::Release);
+        self.pending_bytes.store(recovered.bytes, Ordering::Release);
+        self.has_thread
+            .store(recovered.state.data.is_some(), Ordering::Release);
+        let seq = recovered.state.seq;
+        self.seq.store(seq, Ordering::Release);
+        self.next_effect_seq.fetch_max(
+            u64::from(recovered.state.max_effect_seq) + 1,
+            Ordering::AcqRel,
+        );
+        *self.last_op.lock().unwrap_or_else(|p| p.into_inner()) = recovered.state.last_op;
+        *self.segment.lock().unwrap_or_else(|p| p.into_inner()) =
+            recovered.tail.unwrap_or_else(|| self.next_segment(seq));
+        Ok(())
+    }
+
+    fn next_segment(&self, seq: u64) -> SegmentState {
+        SegmentState {
+            path: self.dir.join(segment_name(seq.saturating_add(1))),
+            len: 0,
+        }
+    }
+
+    pub(crate) fn ensure_ready(&self) -> Result<(), String> {
+        if let Some(error) = &self.init_error {
+            return Err(error.clone());
+        }
+        Ok(())
     }
 
     /// Test-only: make the next [`Self::append`] fail.
@@ -287,24 +364,6 @@ impl SessionJournal {
         data: &ThreadData,
         usage: &[nuo_protocol::RequestUsageRecord],
     ) -> Result<u64, String> {
-        if let Some(error) = &self.init_error {
-            return Err(error.clone());
-        }
-        #[cfg(test)]
-        if self.fail_next_append.swap(false, Ordering::AcqRel) {
-            return Err("injected journal append failure".to_string());
-        }
-        {
-            let last = self
-                .last_op
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            if let Some((id, seq)) = last.as_ref()
-                && id == operation_id
-            {
-                return Ok(*seq);
-            }
-        }
         let payload = serde_json::to_vec(&CommitPayloadRef {
             op_id: operation_id,
             data,
@@ -313,107 +372,110 @@ impl SessionJournal {
         .map_err(|error| format!("could not encode journal commit: {error}"))?;
         let kind = frame::FrameKind::from_save_mode(mode);
 
-        let _gate = self.append_gate.lock().await;
-        if self.rescan.swap(false, Ordering::AcqRel)
-            && let Err(error) = self.rescan_current_segment()
-        {
-            self.rescan.store(true, Ordering::Release);
-            return Err(error);
-        }
-        let seq = self.seq.load(Ordering::Acquire).saturating_add(1);
-        let bytes = frame::encode(seq, kind, &payload);
-        let path = {
-            let mut segment = self
-                .segment
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            if segment.len > 0 && segment.len.saturating_add(bytes.len() as u64) > SEGMENT_MAX_BYTES
-            {
-                *segment = SegmentState {
-                    path: self.dir.join(segment_name(seq)),
-                    len: 0,
-                };
-            }
-            segment.len = segment.len.saturating_add(bytes.len() as u64);
-            segment.path.clone()
-        };
-
-        let ack = self
-            .runtime
-            .submit(&self.key, path, bytes)
-            .await
-            .map_err(|error| format!("could not submit journal append: {error}"))?;
-        match ack.await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                self.rescan.store(true, Ordering::Release);
-                return Err(format!("journal append failed: {error}"));
-            }
-            Err(_) => {
-                self.rescan.store(true, Ordering::Release);
-                return Err("journal lane dropped the append".to_string());
-            }
-        }
-        self.seq.store(seq, Ordering::Release);
-        *self
-            .last_op
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some((operation_id.to_string(), seq));
-        Ok(seq)
+        self.write_frame(kind, &payload, Some(operation_id)).await
     }
 
-    /// Low-level durable append for non-`ThreadData` frames (`CommandAct`,
-    /// `WorkspaceEffect`), waiting for `fdatasync` on this session's lane.
     async fn append_raw(&self, kind: frame::FrameKind, payload: &[u8]) -> Result<u64, String> {
-        if let Some(error) = &self.init_error {
-            return Err(error.clone());
+        self.write_frame(kind, payload, None).await
+    }
+
+    async fn append_lease(&self) -> Result<Arc<AppendLease>, String> {
+        self.ensure_ready()?;
+        let gate = Arc::clone(&self.append_gate).lock_owned().await;
+        if self.rescan.load(Ordering::Acquire) {
+            let _layout = self.slot.write().unwrap_or_else(|p| p.into_inner());
+            self.initialize()?;
+            // A concurrent checkpoint may already have sealed the recovered
+            // tail. Starting a fresh segment never writes into that prefix.
+            *self.segment.lock().unwrap_or_else(|p| p.into_inner()) =
+                self.next_segment(self.durable_seq());
+            self.rescan.store(false, Ordering::Release);
+        }
+        Ok(Arc::new(AppendLease {
+            _writer: self
+                .slot
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .upgrade(),
+            _gate: gate,
+        }))
+    }
+
+    async fn write_frame(
+        &self,
+        kind: frame::FrameKind,
+        payload: &[u8],
+        operation_id: Option<&str>,
+    ) -> Result<u64, String> {
+        if payload.len() > frame::MAX_PAYLOAD_BYTES {
+            return Err("journal frame exceeds the replay limit".into());
         }
         #[cfg(test)]
         if self.fail_next_append.swap(false, Ordering::AcqRel) {
             return Err("injected journal append failure".to_string());
         }
-        let _gate = self.append_gate.lock().await;
-        if self.rescan.swap(false, Ordering::AcqRel)
-            && let Err(error) = self.rescan_current_segment()
-        {
-            self.rescan.store(true, Ordering::Release);
-            return Err(error);
+        let gate = self.append_lease().await?;
+        if self.deleted.load(Ordering::Acquire) {
+            return Err("journal was deleted".into());
         }
-        let seq = self.seq.load(Ordering::Acquire).saturating_add(1);
-        let bytes = frame::encode(seq, kind, payload);
-        let path = {
-            let mut segment = self
-                .segment
+        if let Some(op) = operation_id
+            && let Some((id, seq)) = self
+                .last_op
                 .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            if segment.len > 0 && segment.len.saturating_add(bytes.len() as u64) > SEGMENT_MAX_BYTES
-            {
-                *segment = SegmentState {
-                    path: self.dir.join(segment_name(seq)),
-                    len: 0,
-                };
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+            && op == id
+        {
+            return Ok(*seq);
+        }
+        let seq = self
+            .durable_seq()
+            .checked_add(1)
+            .ok_or("journal sequence exhausted")?;
+        let bytes = frame::encode(seq, kind, payload);
+        let len = bytes.len() as u64;
+        let path = {
+            let mut segment = self.segment.lock().unwrap_or_else(|p| p.into_inner());
+            if segment.len > 0 && segment.len.saturating_add(len) > SEGMENT_MAX_BYTES {
+                *segment = self.next_segment(seq - 1);
             }
-            segment.len = segment.len.saturating_add(bytes.len() as u64);
+            segment.len = segment.len.saturating_add(len);
             segment.path.clone()
         };
-        let ack = self
-            .runtime
-            .submit(&self.key, path, bytes)
+        self.rescan.store(true, Ordering::Release);
+        self.runtime
+            .submit_with_lease(&self.key, path, bytes, Some(Arc::clone(&gate)))
             .await
-            .map_err(|error| format!("could not submit journal append: {error}"))?;
-        match ack.await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                self.rescan.store(true, Ordering::Release);
-                return Err(format!("journal append failed: {error}"));
-            }
-            Err(_) => {
-                self.rescan.store(true, Ordering::Release);
-                return Err("journal lane dropped the append".to_string());
-            }
+            .map_err(|e| format!("could not submit journal append: {e}"))?
+            .await
+            .map_err(|_| "journal lane dropped the append")?
+            .map_err(|e| format!("journal append failed: {e}"))?;
+        if matches!(
+            kind,
+            frame::FrameKind::Full | frame::FrameKind::Metadata | frame::FrameKind::Delta
+        ) {
+            self.has_thread.store(true, Ordering::Release);
         }
+        self.pending_bytes.fetch_add(len, Ordering::AcqRel);
         self.seq.store(seq, Ordering::Release);
+        if let Some(op) = operation_id {
+            *self.last_op.lock().unwrap_or_else(|p| p.into_inner()) = Some((op.to_owned(), seq));
+        }
+        self.rescan.store(false, Ordering::Release);
+        drop(gate);
+        self.schedule_checkpoint();
         Ok(seq)
+    }
+
+    /// Standalone checkpoints carry only the attempts that changed. Turn
+    /// commits continue to carry usage atomically beside their transcript delta.
+    pub(crate) async fn append_usage(
+        &self,
+        records: &[nuo_protocol::RequestUsageRecord],
+    ) -> Result<u64, String> {
+        let payload = serde_json::to_vec(records)
+            .map_err(|error| format!("could not encode usage frame: {error}"))?;
+        self.append_raw(frame::FrameKind::Usage, &payload).await
     }
 
     /// Append one command act durably (`O(1)`).
@@ -431,9 +493,10 @@ impl SessionJournal {
             .await
     }
 
-    fn alloc_effect_id(&self) -> i64 {
-        let local = self.next_effect_seq.fetch_add(1, Ordering::AcqRel) as u32;
-        compose_effect_id(&self.key, local.max(1))
+    fn alloc_effect_id(&self) -> Result<i64, String> {
+        let local = self.next_effect_seq.fetch_add(1, Ordering::AcqRel);
+        let local = u32::try_from(local).map_err(|_| "workspace effect sequence exhausted")?;
+        Ok(compose_effect_id(&self.key, local))
     }
 
     /// Append a write-ahead workspace effect (`fdatasync` durable).
@@ -441,7 +504,7 @@ impl SessionJournal {
         &self,
         effect: &crate::workspace_effects::NewOwnedEffect,
     ) -> Result<(u64, i64), String> {
-        let effect_id = self.alloc_effect_id();
+        let effect_id = self.alloc_effect_id()?;
         let payload = serde_json::to_vec(&WorkspaceEffectFrame::Started {
             effect_id,
             effect: effect.clone(),
@@ -459,7 +522,7 @@ impl SessionJournal {
         effect: &crate::workspace_effects::NewOwnedEffect,
         completed_at_ms: u64,
     ) -> Result<(u64, i64), String> {
-        let effect_id = self.alloc_effect_id();
+        let effect_id = self.alloc_effect_id()?;
         let payload = serde_json::to_vec(&WorkspaceEffectFrame::RecordedCompleted {
             effect_id,
             effect: effect.clone(),
@@ -506,84 +569,47 @@ impl SessionJournal {
             .await
     }
 
-    /// Replay every `WorkspaceEffect` frame across all segments of this session
-    /// journal into the materialized list of effects.
-    pub(crate) fn load_workspace_effects(
+    pub(crate) async fn append_workspace_effects_expired(
         &self,
-    ) -> Result<Vec<crate::workspace_effects::WorkspaceEffect>, String> {
-        let mut effects: std::collections::BTreeMap<
-            i64,
-            crate::workspace_effects::WorkspaceEffect,
-        > = std::collections::BTreeMap::new();
-        for (_, path) in self.segment_files()? {
-            if let Err(error) = read_workspace_effects_segment(&path, &mut effects) {
-                tracing::warn!(
-                    path = %path.display(),
-                    %error,
-                    "stopped workspace-effect replay at an unreadable segment"
-                );
-                break;
-            }
-        }
-        let mut out: Vec<_> = effects.into_values().collect();
-        out.sort_by_key(|e| (e.seq, e.id));
-        Ok(out)
+        effect_ids: &[i64],
+        expired_at_ms: u64,
+    ) -> Result<u64, String> {
+        let payload = serde_json::to_vec(&WorkspaceEffectFrame::ExpiredBatch {
+            effect_ids: effect_ids.to_vec(),
+            expired_at_ms,
+        })
+        .map_err(|e| format!("could not encode workspace effect expiry: {e}"))?;
+        self.append_raw(frame::FrameKind::WorkspaceEffect, &payload)
+            .await
     }
 
-    /// Recover the full session state from the newest snapshot plus every
-    /// complete frame above it. Returns `None` when the journal has no state.
+    pub(crate) fn load_with_effects(
+        &self,
+    ) -> Result<(Option<ThreadData>, Vec<nuo_protocol::WorkspaceEffect>), String> {
+        self.ensure_ready()?;
+        let _layout = self.slot.read().unwrap_or_else(|p| p.into_inner());
+        if self.is_deleted() {
+            return Ok((None, Vec::new()));
+        }
+        let head = self.durable_seq();
+        let recovered = Recovery::read(&Files::read(&self.dir)?, &self.key, Mode::Read(head))?;
+        let mut effects: Vec<_> = recovered.state.effects.into_values().collect();
+        effects.sort_by_key(|e| (e.seq, e.id));
+        Ok((recovered.state.data, effects))
+    }
+
     pub(crate) fn load(&self) -> Result<Option<ThreadData>, String> {
-        let snapshots = self.snapshot_files()?;
-        let mut state: Option<ThreadData> = None;
-        let mut base_seq = 0u64;
-        for (seq, path) in snapshots {
-            match fs::read(&path)
-                .map_err(|error| error.to_string())
-                .and_then(|bytes| {
-                    serde_json::from_slice::<ThreadData>(&bytes).map_err(|error| error.to_string())
-                }) {
-                Ok(data) => {
-                    state = Some(data);
-                    base_seq = seq;
-                    break;
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        %error,
-                        "skipping an unreadable journal snapshot"
-                    );
-                }
-            }
-        }
-
-        for (_, path) in self.segment_files()? {
-            match read_segment(&path, base_seq, &mut state) {
-                Ok(true) => {
-                    self.deleted.store(true, Ordering::Release);
-                    return Ok(None);
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        %error,
-                        "stopped journal replay at an unreadable segment"
-                    );
-                    break;
-                }
-            }
-        }
-        Ok(state)
+        Ok(self.load_with_effects()?.0)
     }
 
-    /// Whether any durable state exists for this session.
-    pub(crate) fn has_state(&self) -> bool {
-        self.seq.load(Ordering::Acquire) > 0
-            || self
-                .snapshot_files()
-                .map(|files| !files.is_empty())
-                .unwrap_or(false)
+    /// Effect or command events can precede the first dialogue commit.
+    /// A standalone usage update requires a durable thread identity.
+    pub(crate) fn has_thread(&self) -> bool {
+        self.has_thread.load(Ordering::Acquire)
+    }
+
+    fn has_state(&self) -> bool {
+        self.durable_seq() > 0 || self.dir.join(snapshot_name(0)).exists()
     }
 
     /// Whether this journal is terminally deleted.
@@ -595,45 +621,52 @@ impl SessionJournal {
     /// small marker. The frame makes the deletion durable before the segments
     /// are reclaimed; the marker keeps it terminal across restarts.
     pub(crate) async fn mark_deleted(&self) -> Result<(), String> {
-        let _gate = self.append_gate.lock().await;
-        if self.is_deleted() {
-            // A crash between the marker rename and body removal leaves
-            // segments under a terminal marker. Re-running deletion is the
-            // sweep: the marker already decided the outcome, so only the
-            // orphaned bodies remain to be reclaimed.
+        let gate = self.append_lease().await?;
+        if self
+            .dir
+            .join(DELETED_MARKER)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+        {
+            self.deleted.store(true, Ordering::Release);
+            let _layout = self.slot.write().unwrap_or_else(|p| p.into_inner());
             self.reclaim_body();
             return Ok(());
         }
-        let seq = self.seq.load(Ordering::Acquire).saturating_add(1);
-        let bytes = frame::encode(seq, frame::FrameKind::Deleted, &[]);
-        let path = self
-            .segment
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .path
-            .clone();
-        let ack = self
-            .runtime
-            .submit(&self.key, path, bytes)
-            .await
-            .map_err(|error| format!("could not submit journal deletion: {error}"))?;
-        match ack.await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(format!("journal deletion failed: {error}")),
-            Err(_) => return Err("journal lane dropped the deletion".to_string()),
+        if !self.deleted.load(Ordering::Acquire) {
+            let seq = self.seq.load(Ordering::Acquire).saturating_add(1);
+            let bytes = frame::encode(seq, frame::FrameKind::Deleted, &[]);
+            let path = self
+                .segment
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .path
+                .clone();
+            self.rescan.store(true, Ordering::Release);
+            let ack = self
+                .runtime
+                .submit_with_lease(&self.key, path, bytes, Some(Arc::clone(&gate)))
+                .await
+                .map_err(|error| format!("could not submit journal deletion: {error}"))?;
+            match ack.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(format!("journal deletion failed: {error}")),
+                Err(_) => return Err("journal lane dropped the deletion".to_string()),
+            }
+            self.seq.store(seq, Ordering::Release);
+            self.rescan.store(false, Ordering::Release);
+            self.deleted.store(true, Ordering::Release);
         }
-        self.seq.store(seq, Ordering::Release);
+        let _layout = self.slot.write().unwrap_or_else(|p| p.into_inner());
         let marker = self.dir.join(DELETED_MARKER);
         let temp = marker.with_extension("tmp");
-        fs::write(&temp, b"deleted").map_err(|error| error.to_string())?;
-        if let Ok(file) = fs::File::open(&temp) {
-            let _ = file.sync_all();
-        }
+        let mut file = checkpoint::staging_file(&temp)?;
+        file.write_all(b"deleted")
+            .and_then(|()| file.sync_all())
+            .map_err(|e| e.to_string())?;
+        drop(file);
         fs::rename(&temp, &marker).map_err(|error| error.to_string())?;
-        // Persist the directory entry so the marker survives a power loss.
-        if let Ok(dir) = fs::File::open(&self.dir) {
-            let _ = dir.sync_all();
-        }
+        sync_directory(&self.dir)?;
         self.reclaim_body();
         self.deleted.store(true, Ordering::Release);
         Ok(())
@@ -652,519 +685,134 @@ impl SessionJournal {
         }
     }
 
-    /// Materialise an existing session (from the derived SQLite view) into a
-    /// seq-0 snapshot. Called once per session, on the cold migration path.
+    /// Materialize an unjournaled SQLite session at sequence zero.
     pub(crate) fn import(&self, data: &ThreadData) -> Result<(), String> {
-        if self.has_state() {
+        self.ensure_ready()?;
+        let _gate = self.append_gate.try_lock().map_err(|_| "journal is busy")?;
+        let _layout = self.slot.write().unwrap_or_else(|p| p.into_inner());
+        if self.has_state() || self.is_deleted() {
             return Ok(());
         }
-        let target = self.dir.join(snapshot_name(0));
-        let temp = target.with_extension("json.tmp");
-        let bytes = serde_json::to_vec(data)
-            .map_err(|error| format!("could not encode imported session: {error}"))?;
-        {
-            let mut file = File::create(&temp)
-                .map_err(|error| format!("could not create imported session: {error}"))?;
-            crate::fs_privacy::restrict_private_file(&temp);
-            file.write_all(&bytes)
-                .map_err(|error| format!("could not write imported session: {error}"))?;
-            file.sync_all()
-                .map_err(|error| format!("could not fsync imported session: {error}"))?;
-        }
-        fs::rename(&temp, &target)
-            .map_err(|error| format!("could not publish imported session: {error}"))
-    }
-
-    /// True once enough commits have accumulated to justify a snapshot.
-    pub(crate) fn should_compact(&self) -> bool {
-        self.seq
-            .load(Ordering::Acquire)
-            .saturating_sub(self.compacted_upto.load(Ordering::Acquire))
-            >= SNAPSHOT_EVERY
-    }
-
-    /// Write a full snapshot at the current seq and prune fully-covered
-    /// segments. Synchronous by design: the caller runs it on a blocking
-    /// thread, never on the async runtime.
-    #[cfg(test)]
-    pub(crate) fn compact(&self, data: &ThreadData) -> Result<u64, String> {
-        self.compact_at(self.seq.load(Ordering::Acquire), data)
-    }
-
-    /// Write a snapshot **for an exact seq**.
-    ///
-    /// The caller must have captured `data` at that seq (and verified the
-    /// journal did not advance while it did). Replaying frames above `seq`
-    /// then cannot duplicate state already folded into the snapshot.
-    pub(crate) fn compact_at(&self, seq: u64, data: &ThreadData) -> Result<u64, String> {
-        if seq == 0 {
-            return Ok(0);
-        }
-        let target = self.dir.join(snapshot_name(seq));
-        let temp = target.with_extension("json.tmp");
-        let bytes = serde_json::to_vec(data)
-            .map_err(|error| format!("could not encode journal snapshot: {error}"))?;
-        {
-            let mut file = File::create(&temp)
-                .map_err(|error| format!("could not create journal snapshot: {error}"))?;
-            crate::fs_privacy::restrict_private_file(&temp);
-            file.write_all(&bytes)
-                .map_err(|error| format!("could not write journal snapshot: {error}"))?;
-            file.sync_all()
-                .map_err(|error| format!("could not fsync journal snapshot: {error}"))?;
-        }
-        fs::rename(&temp, &target)
-            .map_err(|error| format!("could not publish journal snapshot: {error}"))?;
-        // Persist the directory entry before pruning superseded snapshots so
-        // a power loss cannot lose the new snapshot after older ones are gone
-        // ( `[INV-SHARD-04]`).
-        if let Ok(dir) = File::open(&self.dir) {
-            let _ = dir.sync_all();
-        }
-        self.compacted_upto.store(seq, Ordering::Release);
-
-        // Prune strictly older snapshots so disk footprint stays O(session)
-        // instead of growing O(N^2) across long sessions.
-        if let Ok(snapshots) = self.snapshot_files() {
-            for (old_seq, old_path) in snapshots {
-                if old_seq < seq {
-                    let _ = fs::remove_file(&old_path);
-                }
-            }
-        }
-
-        let current = self
-            .segment
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .path
-            .clone();
-        if let Ok(segments) = self.segment_files() {
-            for (_, path) in segments {
-                if path == current {
-                    continue;
-                }
-                let covered = scan_segment(&path)
-                    .map(|(last, _, _, has_effects)| last <= seq && !has_effects)
-                    .unwrap_or(false);
-                if covered {
-                    let _ = fs::remove_file(&path);
-                }
-            }
-        }
-        Ok(seq)
-    }
-
-    fn rescan_current_segment(&self) -> Result<(), String> {
-        let path = self
-            .segment
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .path
-            .clone();
-        if !path.exists() {
-            let mut segment = self
-                .segment
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            segment.len = 0;
-            return Ok(());
-        }
-        let (last, valid_len, max_effect_seq, _) =
-            scan_segment(&path).map_err(|error| error.to_string())?;
-        let mut segment = self
-            .segment
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        segment.len = valid_len;
-        if last > self.seq.load(Ordering::Acquire) {
-            self.seq.store(last, Ordering::Release);
-        }
-        self.next_effect_seq
-            .fetch_max(max_effect_seq.saturating_add(1), Ordering::AcqRel);
+        let state = Checkpoint {
+            data: Some(data.clone()),
+            ..Default::default()
+        };
+        let temp = state.stage(&self.dir)?;
+        state.publish(&self.dir, &temp)?;
+        self.has_thread.store(true, Ordering::Release);
         Ok(())
     }
 
-    fn snapshot_files(&self) -> Result<Vec<(u64, PathBuf)>, String> {
-        let mut files = Vec::new();
-        let entries = match fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(files),
-            Err(error) => return Err(error.to_string()),
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(seq) = parse_snapshot_name(&name) {
-                files.push((seq, entry.path()));
-            }
-        }
-        files.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
-        Ok(files)
+    fn threshold_reached(&self) -> bool {
+        self.durable_seq()
+            .saturating_sub(self.compacted_upto.load(Ordering::Acquire))
+            >= SNAPSHOT_EVERY
+            || self.pending_bytes.load(Ordering::Acquire) >= SEGMENT_MAX_BYTES
     }
 
-    fn segment_files(&self) -> Result<Vec<(u64, PathBuf)>, String> {
-        let mut files = Vec::new();
-        let entries = match fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(files),
-            Err(error) => return Err(error.to_string()),
+    /// One coalesced job per session. This is shared by every frame type,
+    /// including sessions that only receive workspace effects or usage.
+    fn schedule_checkpoint(&self) {
+        if !self.threshold_reached() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
         };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(first) = parse_segment_name(&name) {
-                files.push((first, entry.path()));
-            }
-        }
-        files.sort_by_key(|(first, _)| *first);
-        Ok(files)
-    }
-}
-
-fn read_segment(
-    path: &Path,
-    base_seq: u64,
-    state: &mut Option<ThreadData>,
-) -> Result<bool, String> {
-    let file = File::open(path).map_err(|error| error.to_string())?;
-    let file_len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut offset = 0u64;
-    loop {
-        if offset == file_len {
-            return Ok(false);
-        }
-        let mut header_bytes = [0u8; HEADER_LEN];
-        match reader.read_exact(&mut header_bytes) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
-            Err(error) => return Err(error.to_string()),
-        }
-        let header = frame::decode_header(&header_bytes)?;
-        let total = (HEADER_LEN as u64).saturating_add(header.payload_len as u64);
-        if offset.saturating_add(total) > file_len {
-            return Ok(false);
-        }
-        let mut payload = vec![0u8; header.payload_len];
-        reader
-            .read_exact(&mut payload)
-            .map_err(|error| error.to_string())?;
-        let decoded = match frame::verify_payload(header, &payload) {
-            Ok(decoded) => decoded,
-            Err(error) => {
-                // A CRC mismatch is the first invalid frame. Everything after
-                // it is unreachable by definition, so replay stops here rather
-                // than failing the whole session.
-                tracing::warn!(
-                    path = %path.display(),
-                    offset,
-                    %error,
-                    "journal replay stops at an invalid frame"
-                );
-                return Ok(false);
-            }
+        let Some(journal) = self.slot.try_read().ok().and_then(|s| s.upgrade()) else {
+            return;
         };
-        offset = offset.saturating_add(total);
-        if decoded.kind == frame::FrameKind::Deleted {
-            return Ok(true);
+        if self.scheduled.swap(true, Ordering::AcqRel) {
+            return;
         }
-        if decoded.seq <= base_seq {
-            continue;
-        }
-        if decoded.kind == frame::FrameKind::WorkspaceEffect {
-            continue;
-        }
-        if decoded.kind == frame::FrameKind::CommandAct {
-            let act: CommandActPayload = match serde_json::from_slice(decoded.payload) {
-                Ok(act) => act,
+        handle.spawn_blocking(move || {
+            let result = journal.compact_if_needed();
+            journal.scheduled.store(false, Ordering::Release);
+            match result {
+                Ok(true) => journal.schedule_checkpoint(),
+                Ok(false) => (),
                 Err(error) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        offset,
-                        %error,
-                        "journal replay stops at an undecodable command act"
-                    );
-                    return Ok(false);
-                }
-            };
-            if let Some(base) = state.as_mut() {
-                let idx = act.seq as usize;
-                if idx == base.commands.len() {
-                    base.commands.push(act.record);
-                } else if idx < base.commands.len() {
-                    base.commands[idx] = act.record;
-                } else {
-                    base.commands.push(act.record);
+                    tracing::warn!(session = %journal.key, %error, "could not checkpoint journal")
                 }
             }
-            continue;
-        }
-        let commit: CommitPayload = match serde_json::from_slice(decoded.payload) {
-            Ok(commit) => commit,
-            Err(error) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    offset,
-                    %error,
-                    "journal replay stops at an undecodable commit"
-                );
+        });
+    }
+
+    pub(crate) fn compact_if_needed(&self) -> Result<bool, String> {
+        self.checkpoint(false)
+    }
+
+    pub(crate) fn compact_pending(&self) -> Result<bool, String> {
+        self.checkpoint(true)
+    }
+
+    /// Seal a cut in the append stream. Replay and staging need no append
+    /// lock. Readers and backups can still pin the old layout until publish.
+    fn checkpoint(&self, force: bool) -> Result<bool, String> {
+        self.ensure_ready()?;
+        let Ok(_single) = self.compacting.try_lock() else {
+            return Ok(false);
+        };
+        let layout = self.slot.read().unwrap_or_else(|p| p.into_inner());
+        let (files, head, covered) = {
+            let Ok(_gate) = self.append_gate.try_lock() else {
+                return Ok(false);
+            };
+            if self.is_deleted() || self.rescan.load(Ordering::Acquire) {
                 return Ok(false);
             }
-        };
-        let mode = match decoded.kind {
-            frame::FrameKind::Metadata => SaveMode::MetadataOnly,
-            frame::FrameKind::Delta => SaveMode::Delta,
-            frame::FrameKind::Full => SaveMode::FullRewrite,
-            frame::FrameKind::Deleted => return Ok(true),
-            frame::FrameKind::CommandAct | frame::FrameKind::WorkspaceEffect => continue,
-        };
-        match state {
-            Some(base) => {
-                base.apply_journal_commit(commit.data, mode);
-                base.apply_usage_upserts(&commit.usage_upserts);
+            let head = self.durable_seq();
+            let mut files = Files::read(&self.dir)?;
+            // A torn rotation can leave an empty head+1 path behind. That
+            // path belongs to new appends, never to the sealed prefix.
+            files.segments.retain(|(first, _)| *first <= head);
+            if head == 0
+                || !(self.threshold_reached()
+                    || files.needs_maintenance()?
+                    || force && head > self.compacted_upto.load(Ordering::Acquire))
+            {
+                return Ok(false);
             }
-            None => {
-                let mut data = commit.data;
-                data.apply_usage_upserts(&commit.usage_upserts);
-                *state = Some(data);
-            }
+            *self.segment.lock().unwrap_or_else(|p| p.into_inner()) = self.next_segment(head);
+            (files, head, self.pending_bytes.load(Ordering::Acquire))
+        };
+        let recovered = Recovery::read(&files, &self.key, Mode::Sealed(head))?;
+        if recovered.deleted {
+            return Ok(false);
         }
+        let staged = if recovered.legacy || recovered.base < head {
+            let temp = recovered.state.stage(&self.dir)?;
+            Checkpoint::read(&temp, &self.key, head)?;
+            Some(temp)
+        } else {
+            None
+        };
+        drop(layout);
+        let _publish = self.slot.write().unwrap_or_else(|p| p.into_inner());
+        if self.is_deleted() {
+            return Ok(false);
+        }
+        if let Some(temp) = staged {
+            recovered.state.publish(&self.dir, &temp)?;
+        } else {
+            // A prior crash left already-covered segments. Ensure the
+            // checkpoint directory entry is durable before finishing cleanup.
+            sync_directory(&self.dir)?;
+        }
+        self.compacted_upto.store(head, Ordering::Release);
+        self.pending_bytes.fetch_sub(covered, Ordering::AcqRel);
+        for (_, path) in files
+            .snapshots
+            .into_iter()
+            .filter(|(seq, _)| *seq < head)
+            .chain(files.segments)
+        {
+            fs::remove_file(&path)
+                .map_err(|e| format!("could not reclaim {}: {e}", path.display()))?;
+        }
+        sync_directory(&self.dir)?;
+        Ok(true)
     }
-}
-
-fn read_workspace_effects_segment(
-    path: &Path,
-    effects: &mut std::collections::BTreeMap<i64, crate::workspace_effects::WorkspaceEffect>,
-) -> Result<(), String> {
-    let file = File::open(path).map_err(|error| error.to_string())?;
-    let file_len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut offset = 0u64;
-    loop {
-        if offset == file_len {
-            return Ok(());
-        }
-        let mut header_bytes = [0u8; HEADER_LEN];
-        match reader.read_exact(&mut header_bytes) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(error) => return Err(error.to_string()),
-        }
-        let header = frame::decode_header(&header_bytes)?;
-        let total = (HEADER_LEN as u64).saturating_add(header.payload_len as u64);
-        if offset.saturating_add(total) > file_len {
-            return Ok(());
-        }
-        let mut payload = vec![0u8; header.payload_len];
-        reader
-            .read_exact(&mut payload)
-            .map_err(|error| error.to_string())?;
-        let Ok(decoded) = frame::verify_payload(header, &payload) else {
-            return Ok(());
-        };
-        offset = offset.saturating_add(total);
-        if decoded.kind != frame::FrameKind::WorkspaceEffect {
-            continue;
-        }
-        let Ok(event) = serde_json::from_slice::<WorkspaceEffectFrame>(decoded.payload) else {
-            return Ok(());
-        };
-        match event {
-            WorkspaceEffectFrame::Started { effect_id, effect } => {
-                effects.entry(effect_id).or_insert_with(|| {
-                    crate::workspace_effects::WorkspaceEffect {
-                        id: effect_id,
-                        thread_id: effect.thread_id,
-                        round_id: effect.round_id,
-                        turn_id: effect.turn_id,
-                        call_id: effect.call_id,
-                        seq: effect.seq,
-                        tool_name: effect.tool_name,
-                        path: effect.path,
-                        op: effect.op,
-                        effect_class: effect.effect_class,
-                        before_hash: effect.before_hash,
-                        after_hash: effect.after_hash,
-                        irreversible_reason: effect.irreversible_reason,
-                        completed_at_ms: None,
-                        reversed_at_ms: None,
-                        reversal_note: None,
-                        expired_at_ms: None,
-                        created_at_ms: effect.created_at_ms,
-                    }
-                });
-            }
-            WorkspaceEffectFrame::RecordedCompleted {
-                effect_id,
-                effect,
-                completed_at_ms,
-            } => {
-                effects.entry(effect_id).or_insert_with(|| {
-                    crate::workspace_effects::WorkspaceEffect {
-                        id: effect_id,
-                        thread_id: effect.thread_id,
-                        round_id: effect.round_id,
-                        turn_id: effect.turn_id,
-                        call_id: effect.call_id,
-                        seq: effect.seq,
-                        tool_name: effect.tool_name,
-                        path: effect.path,
-                        op: effect.op,
-                        effect_class: effect.effect_class,
-                        before_hash: effect.before_hash,
-                        after_hash: effect.after_hash,
-                        irreversible_reason: effect.irreversible_reason,
-                        completed_at_ms: Some(completed_at_ms),
-                        reversed_at_ms: None,
-                        reversal_note: None,
-                        expired_at_ms: None,
-                        created_at_ms: effect.created_at_ms,
-                    }
-                });
-            }
-            WorkspaceEffectFrame::Completed {
-                effect_id,
-                after_hash,
-                completed_at_ms,
-            } => {
-                if let Some(row) = effects.get_mut(&effect_id)
-                    && row.completed_at_ms.is_none()
-                {
-                    row.after_hash = after_hash;
-                    row.completed_at_ms = Some(completed_at_ms);
-                }
-            }
-            WorkspaceEffectFrame::Reversed {
-                effect_id,
-                reversed_at_ms,
-                note,
-            } => {
-                if let Some(row) = effects.get_mut(&effect_id)
-                    && row.reversed_at_ms.is_none()
-                {
-                    row.reversed_at_ms = Some(reversed_at_ms);
-                    row.reversal_note = note;
-                }
-            }
-            WorkspaceEffectFrame::Expired {
-                effect_id,
-                expired_at_ms,
-            } => {
-                if let Some(row) = effects.get_mut(&effect_id)
-                    && row.expired_at_ms.is_none()
-                {
-                    row.expired_at_ms = Some(expired_at_ms);
-                }
-            }
-        }
-    }
-}
-
-fn scan_segment(path: &Path) -> io::Result<(u64, u64, u64, bool)> {
-    let file = File::open(path)?;
-    let file_len = file.metadata()?.len();
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut offset = 0u64;
-    let mut last_seq = 0u64;
-    let mut max_effect_seq = 0u64;
-    let mut has_effects = false;
-    let mut header_bytes = [0u8; HEADER_LEN];
-    while offset < file_len {
-        if file_len.saturating_sub(offset) < HEADER_LEN as u64 {
-            break;
-        }
-        reader.seek(SeekFrom::Start(offset))?;
-        if let Err(error) = reader.read_exact(&mut header_bytes) {
-            if error.kind() == io::ErrorKind::UnexpectedEof {
-                break;
-            }
-            return Err(error);
-        }
-        let header = match frame::decode_header(&header_bytes) {
-            Ok(header) => header,
-            Err(error) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    offset,
-                    %error,
-                    "journal segment ends at a malformed frame"
-                );
-                break;
-            }
-        };
-        let total = (HEADER_LEN as u64).saturating_add(header.payload_len as u64);
-        if offset.saturating_add(total) > file_len {
-            break;
-        }
-        let mut payload = vec![0u8; header.payload_len];
-        reader.seek(SeekFrom::Start(offset + HEADER_LEN as u64))?;
-        if let Err(error) = reader.read_exact(&mut payload) {
-            if error.kind() == io::ErrorKind::UnexpectedEof {
-                break;
-            }
-            return Err(error);
-        }
-        let decoded = match frame::verify_payload(header, &payload) {
-            Ok(decoded) => decoded,
-            Err(error) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    offset,
-                    %error,
-                    "journal segment ends at a frame that fails its checksum"
-                );
-                break;
-            }
-        };
-        match decoded.kind {
-            frame::FrameKind::Deleted => {}
-            frame::FrameKind::CommandAct => {
-                if serde_json::from_slice::<CommandActPayload>(decoded.payload).is_err() {
-                    tracing::warn!(
-                        path = %path.display(),
-                        offset,
-                        "journal segment ends at an undecodable command act"
-                    );
-                    break;
-                }
-            }
-            frame::FrameKind::WorkspaceEffect => {
-                match serde_json::from_slice::<WorkspaceEffectFrame>(decoded.payload) {
-                    Ok(event) => {
-                        has_effects = true;
-                        let eid = match event {
-                            WorkspaceEffectFrame::Started { effect_id, .. }
-                            | WorkspaceEffectFrame::RecordedCompleted { effect_id, .. }
-                            | WorkspaceEffectFrame::Completed { effect_id, .. }
-                            | WorkspaceEffectFrame::Reversed { effect_id, .. }
-                            | WorkspaceEffectFrame::Expired { effect_id, .. } => effect_id,
-                        };
-                        max_effect_seq = max_effect_seq.max(effect_local_seq(eid) as u64);
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            path = %path.display(),
-                            offset,
-                            "journal segment ends at an undecodable workspace effect"
-                        );
-                        break;
-                    }
-                }
-            }
-            frame::FrameKind::Metadata | frame::FrameKind::Delta | frame::FrameKind::Full => {
-                if serde_json::from_slice::<CommitPayload>(decoded.payload).is_err() {
-                    tracing::warn!(
-                        path = %path.display(),
-                        offset,
-                        "journal segment ends at an undecodable commit"
-                    );
-                    break;
-                }
-            }
-        }
-        offset = offset.saturating_add(total);
-        last_seq = header.seq;
-    }
-    Ok((last_seq, offset, max_effect_seq, has_effects))
 }
 
 fn parse_snapshot_name(name: &str) -> Option<u64> {
@@ -1186,301 +834,4 @@ fn segment_name(first_seq: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::db::SaveMode;
-    use crate::thread::ThreadData;
-    use nuo_protocol::{Message, Role};
-
-    fn journal() -> (Arc<SessionJournal>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = SessionJournal::shared(dir.path(), "session-1");
-        (journal, dir)
-    }
-
-    fn turn(content: &str) -> ThreadData {
-        let mut data = ThreadData {
-            id: "session-1".to_string(),
-            updated_at: ThreadData::default().updated_at.saturating_add(1),
-            ..ThreadData::default()
-        };
-        data.transcript
-            .push(nuo_protocol::TranscriptEntry::from_message(
-                0,
-                &Message::new(Role::User, content.to_string()),
-            ));
-        data
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_commit_survives_a_fresh_open() {
-        let (journal, dir) = journal();
-        let first = turn("hello");
-        let seq = journal
-            .append("op-1", SaveMode::Delta, &first, &[])
-            .await
-            .unwrap();
-        assert_eq!(seq, 1);
-
-        let reopened = SessionJournal::open(dir.path().join("session-1"), "session-1".to_string());
-        let loaded = reopened.load().unwrap().expect("state");
-        assert_eq!(loaded.transcript.entries.len(), 1);
-        assert_eq!(
-            loaded.transcript.entries[0]
-                .to_message()
-                .map(|message| message.content),
-            Some("hello".to_string())
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn re_running_deletion_reclaims_bodies_left_after_a_crash() {
-        let (journal, dir) = journal();
-        journal
-            .append("op-1", SaveMode::Delta, &turn("hello"), &[])
-            .await
-            .unwrap();
-        let session_dir = dir.path().join("session-1");
-        // The crash window: the terminal marker is durable but the body was
-        // never reclaimed. A later delete/sweep must finish the job.
-        fs::write(session_dir.join(DELETED_MARKER), b"deleted").unwrap();
-        assert!(
-            fs::read_dir(&session_dir)
-                .unwrap()
-                .flatten()
-                .any(|entry| { entry.file_name().to_string_lossy().starts_with("seg-") })
-        );
-
-        journal.mark_deleted().await.unwrap();
-
-        assert!(session_dir.join(DELETED_MARKER).exists());
-        assert!(!fs::read_dir(&session_dir).unwrap().flatten().any(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            name.starts_with("seg-") || name.starts_with("snap-")
-        }));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn consecutive_commits_replay_in_order() {
-        let (journal, dir) = journal();
-        journal
-            .append("op-1", SaveMode::Delta, &turn("one"), &[])
-            .await
-            .unwrap();
-        journal
-            .append("op-2", SaveMode::Delta, &turn("two"), &[])
-            .await
-            .unwrap();
-        let loaded = SessionJournal::shared(dir.path(), "session-1")
-            .load()
-            .unwrap()
-            .expect("state");
-        let bodies: Vec<String> = loaded
-            .transcript
-            .entries
-            .iter()
-            .filter_map(|entry| entry.to_message())
-            .map(|message| message.content)
-            .collect();
-        assert_eq!(bodies, vec!["one".to_string(), "two".to_string()]);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn replaying_the_same_operation_is_idempotent() {
-        let (journal, _dir) = journal();
-        let data = turn("once");
-        let first = journal
-            .append("same-op", SaveMode::Delta, &data, &[])
-            .await
-            .unwrap();
-        let again = journal
-            .append("same-op", SaveMode::Delta, &data, &[])
-            .await
-            .unwrap();
-        assert_eq!(first, again);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_snapshot_at_an_exact_seq_does_not_duplicate_later_frames() {
-        let (journal, dir) = journal();
-        let first = turn("m0");
-        journal
-            .append("op-0", SaveMode::Delta, &first, &[])
-            .await
-            .unwrap();
-        // Snapshot the state as it stood at seq 1, then append two more
-        // frames. Replay must yield the snapshot plus the two new entries,
-        // never the snapshot's entry twice.
-        journal.compact_at(1, &first).unwrap();
-        journal
-            .append("op-1", SaveMode::Delta, &turn("m1"), &[])
-            .await
-            .unwrap();
-        journal
-            .append("op-2", SaveMode::Delta, &turn("m2"), &[])
-            .await
-            .unwrap();
-        let loaded = SessionJournal::open(dir.path().join("session-1"), "session-1".to_string())
-            .load()
-            .unwrap()
-            .expect("state");
-        let bodies: Vec<String> = loaded
-            .transcript
-            .entries
-            .iter()
-            .filter_map(|entry| entry.to_message())
-            .map(|message| message.content)
-            .collect();
-        assert_eq!(
-            bodies,
-            vec!["m0".to_string(), "m1".to_string(), "m2".to_string()]
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_torn_tail_is_ignored_and_the_next_append_recovers() {
-        let (journal, dir) = journal();
-        journal
-            .append("op-1", SaveMode::Delta, &turn("kept"), &[])
-            .await
-            .unwrap();
-        let segment = journal
-            .segment
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .path
-            .clone();
-        let mut file = OpenOptions::new().append(true).open(&segment).unwrap();
-        file.write_all(b"NJ01\x01\x00").unwrap();
-        drop(file);
-
-        let reopened = SessionJournal::open(dir.path().join("session-1"), "session-1".to_string());
-        let loaded = reopened.load().unwrap().expect("state");
-        assert_eq!(loaded.transcript.entries.len(), 1);
-
-        reopened
-            .append("op-2", SaveMode::Delta, &turn("after"), &[])
-            .await
-            .unwrap();
-        let loaded = reopened.load().unwrap().expect("state");
-        assert_eq!(loaded.transcript.entries.len(), 2);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_checksum_corrupt_tail_is_truncated_so_the_next_append_is_reachable() {
-        let (journal, dir) = journal();
-        journal
-            .append("op-1", SaveMode::Delta, &turn("kept"), &[])
-            .await
-            .unwrap();
-        let segment = journal
-            .segment
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .path
-            .clone();
-        let valid_len = fs::metadata(&segment).unwrap().len();
-        journal
-            .append("op-2", SaveMode::Delta, &turn("corrupt"), &[])
-            .await
-            .unwrap();
-
-        // Flip one payload byte in the second frame: its header stays
-        // structurally complete, so only the checksum can see it.
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&segment)
-            .unwrap();
-        file.seek(SeekFrom::Start(valid_len + HEADER_LEN as u64))
-            .unwrap();
-        let mut byte = [0u8; 1];
-        file.read_exact(&mut byte).unwrap();
-        byte[0] ^= 0xff;
-        file.seek(SeekFrom::Start(valid_len + HEADER_LEN as u64))
-            .unwrap();
-        file.write_all(&byte).unwrap();
-        drop(file);
-
-        let reopened = SessionJournal::open(dir.path().join("session-1"), "session-1".to_string());
-        let loaded = reopened.load().unwrap().expect("state");
-        assert_eq!(loaded.transcript.entries.len(), 1);
-        assert_eq!(
-            fs::metadata(&segment).unwrap().len(),
-            valid_len,
-            "the corrupt frame and everything after it are truncated"
-        );
-
-        reopened
-            .append("op-3", SaveMode::Delta, &turn("after"), &[])
-            .await
-            .unwrap();
-        let loaded = reopened.load().unwrap().expect("state");
-        assert_eq!(loaded.transcript.entries.len(), 2);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_snapshot_bounds_replay_without_losing_the_tail() {
-        let (journal, dir) = journal();
-        let mut all = ThreadData {
-            id: "session-1".to_string(),
-            ..ThreadData::default()
-        };
-        for index in 0..3 {
-            let mut delta = ThreadData {
-                id: "session-1".to_string(),
-                updated_at: ThreadData::default().updated_at.saturating_add(index),
-                ..ThreadData::default()
-            };
-            delta
-                .transcript
-                .push(nuo_protocol::TranscriptEntry::from_message(
-                    0,
-                    &Message::new(Role::User, format!("m{index}")),
-                ));
-            journal
-                .append(&format!("op-{index}"), SaveMode::Delta, &delta, &[])
-                .await
-                .unwrap();
-            all.apply_journal_commit(delta, SaveMode::Delta);
-        }
-        journal.compact(&all).unwrap();
-        journal
-            .append("op-3", SaveMode::Delta, &turn("after-snapshot"), &[])
-            .await
-            .unwrap();
-        let loaded = SessionJournal::shared(dir.path(), "session-1")
-            .load()
-            .unwrap()
-            .expect("state");
-        assert_eq!(loaded.transcript.entries.len(), 4);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn compact_at_prunes_superseded_snapshots_to_bound_disk_footprint() {
-        let (journal, _dir) = journal();
-        let mut all = ThreadData {
-            id: "session-1".to_string(),
-            ..ThreadData::default()
-        };
-        for index in 1..=3u64 {
-            let delta = turn(&format!("turn-{index}"));
-            journal
-                .append(&format!("op-{index}"), SaveMode::Delta, &delta, &[])
-                .await
-                .unwrap();
-            all.apply_journal_commit(delta, SaveMode::Delta);
-            journal.compact_at(index, &all).unwrap();
-        }
-
-        let snapshots = journal.snapshot_files().unwrap();
-        assert_eq!(
-            snapshots.len(),
-            1,
-            "only the newest snapshot must remain after compaction: {snapshots:?}"
-        );
-        assert_eq!(snapshots[0].0, 3);
-        let loaded = journal.load().unwrap().expect("state");
-        assert_eq!(loaded.transcript.entries.len(), 3);
-    }
-}
+mod tests;

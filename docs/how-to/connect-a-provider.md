@@ -4,6 +4,18 @@ Authenticate a model provider so Nuo can route agent turns to it, then verify th
 
 ---
 
+## Upgrading renamed providers
+
+| Previous plugin ID | Current plugin ID | Display name |
+| --- | --- | --- |
+| `google-antigravity` | `antigravity` | Google Antigravity |
+| `openai-codex` | `chatgpt-plan` | ChatGPT Plan |
+| `deepseek` | `deepseek-api` | DeepSeek API |
+| `glm-coding-cn` | `glm-coding-plan-cn` | GLM Coding Plan (CN) |
+| `openrouter` | `openrouter-api` | OpenRouter API |
+
+Install and approve the new plugin separately. In Connections, create a connection with the new template, authenticate it and verify its model list. Switch defaults and any provider-specific model settings to the new connection and provider ID before retiring the old connection and plugin. Keep upstream model IDs and namespaces such as `deepseek/` unchanged.
+
 ## Before You Start
 
 Choose the invitation lane your provider account uses:
@@ -44,9 +56,9 @@ Each curated OAuth lane surfaces the vendor's *own* login protocol, not a generi
 
 | Provider | Login surface | What you'll see |
 | :--- | :--- | :--- |
-| `openai-codex` | Browser PKCE | Loopback callback binds `127.0.0.1:1455`; browser opens, Nuo receives the redirect locally. |
+| `chatgpt-plan` | Browser PKCE | Loopback callback binds `127.0.0.1:1455`; browser opens, Nuo receives the redirect locally. |
 | `github-copilot` | Device code (RFC 8628) | A URL plus a short code; enter it on any device signed into GitHub. |
-| `google-antigravity` | Browser PKCE | Browser opens Google OAuth; Nuo receives the redirect locally. |
+| `antigravity` | Browser PKCE | Browser opens Google OAuth; Nuo receives the redirect locally. |
 | `xai` | Browser PKCE | Loopback callback binds `127.0.0.1:56121`. |
 
 Pasting an API key on any of these downgrades the connection to the static-key (BYOK) lane (`[INV-LANE-01]`).

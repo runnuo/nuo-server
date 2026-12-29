@@ -232,6 +232,7 @@ pub(crate) fn prepare_save(
         round_interrupts_json: encode_json("round_interrupts", Some(&data.round_interrupts))?
             .unwrap_or_else(|| "[]".to_string()),
         role_manifest_json: encode_json("role_manifest", data.role_manifest.as_ref())?,
+        room_config_json: encode_json("room_config", data.room_config.as_ref())?,
         provider_pin_json: encode_json("provider_pin", data.provider_selection.as_ref())?,
         retry_pending_json: encode_json("retry_pending", data.retry_pending.as_ref())?,
         todos_json: todos_json_for(&data, mode)?,
@@ -323,6 +324,7 @@ pub(crate) fn save_session_inner(
         disabled_tools_json,
         round_interrupts_json,
         role_manifest_json,
+        room_config_json,
         provider_pin_json,
         retry_pending_json,
         todos_json,
@@ -478,9 +480,9 @@ pub(crate) fn save_session_inner(
                 thread_id, workspace_root, system_role, unattended, provider_pin,
                 disabled_tools_json, additional_roots_json,
                 round_interrupts_json, retry_pending,
-                role_manifest, todos_json, updated_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, COALESCE(?11, '[]'),
-                      ?12 * 1000)
+                role_manifest, room_config_json, todos_json, updated_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, COALESCE(?12, '[]'),
+                      ?13 * 1000)
             ON CONFLICT(thread_id) DO UPDATE SET
                 workspace_root = excluded.workspace_root,
                 system_role = excluded.system_role,
@@ -491,7 +493,8 @@ pub(crate) fn save_session_inner(
                 round_interrupts_json = excluded.round_interrupts_json,
                 retry_pending = excluded.retry_pending,
                 role_manifest = COALESCE(excluded.role_manifest, thread_policies.role_manifest),
-                todos_json = COALESCE(?11, thread_policies.todos_json),
+                room_config_json = excluded.room_config_json,
+                todos_json = COALESCE(?12, thread_policies.todos_json),
                 updated_at_ms = excluded.updated_at_ms;
             "#,
         )?
@@ -506,6 +509,7 @@ pub(crate) fn save_session_inner(
             round_interrupts_json,
             retry_pending_json,
             role_manifest_json,
+            room_config_json,
             todos_json,
             data.updated_at as i64,
         ])?;
@@ -524,7 +528,7 @@ pub(crate) fn save_session_inner(
             insert_usage_record_tx(conn, data.id.as_str(), record)?;
         }
         if replace {
-            for record in &data.request_usage_records {
+            for record in data.request_usage_records.records() {
                 insert_usage_record_tx(conn, data.id.as_str(), record)?;
             }
         }
@@ -773,7 +777,7 @@ pub(crate) fn load_session_full_from_planes(
                    t.digest, t.digest_anchor, t.transcript_generation,
                    p.provider_pin, t.round_counter, p.unattended,
                    p.disabled_tools_json, p.round_interrupts_json,
-                   p.retry_pending, t.checksum, p.role_manifest
+                   p.retry_pending, t.checksum, p.role_manifest, p.room_config_json
             FROM threads t
             LEFT JOIN thread_policies p ON p.thread_id = t.id
             WHERE t.id = ?1
@@ -801,6 +805,7 @@ pub(crate) fn load_session_full_from_planes(
                 row.get::<_, Option<String>>(17)?,
                 row.get::<_, Option<i64>>(18)?,
                 row.get::<_, Option<String>>(19)?,
+                row.get::<_, Option<String>>(20)?,
             ))
         })
         .optional()?;
@@ -825,6 +830,7 @@ pub(crate) fn load_session_full_from_planes(
         retry_pending,
         checksum,
         role_manifest,
+        room_config,
     )) = row
     else {
         return Ok(None);
@@ -915,6 +921,19 @@ pub(crate) fn load_session_full_from_planes(
         updated_at: updated_at_s.max(0) as u64,
         role: persona,
         role_manifest: role_manifest.as_deref().map(decode_json).transpose()?,
+        room_config: room_config
+            .as_deref()
+            .and_then(|raw| match serde_json::from_str::<nuo_protocol::RoomConfig>(raw) {
+                Ok(cfg) if cfg.validate().is_ok() => Some(cfg),
+                Ok(_) => {
+                    tracing::warn!(session = %session_id, "room_config_json failed validation; ignored");
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(session = %session_id, error = %error, "room_config_json undecodable; ignored");
+                    None
+                }
+            }),
         workspace: workspace_root
             .filter(|root| !root.is_empty())
             .map(|root| nuo_protocol::WorkspaceBinding {
@@ -939,7 +958,7 @@ pub(crate) fn load_session_full_from_planes(
             Default::default()
         }),
         round_counter: round_counter.max(0) as u64,
-        request_usage_records: load_usage_records(catalog_conn, session_id)?,
+        request_usage_records: load_usage_records(catalog_conn, session_id)?.into(),
         commands: match content_conn {
             Some(content) => load_command_acts(content, session_id)?,
             None => Vec::new(),
@@ -1079,7 +1098,7 @@ pub(crate) fn lookup_session_workspace(
 pub(crate) fn lookup_session_manifest(
     conn: &Connection,
     session_id: &str,
-) -> Result<Option<nuo_protocol::ThreadRoleManifest>> {
+) -> Result<Option<nuo_protocol::ThreadAgentSnapshot>> {
     let row: Option<Option<String>> = conn
         .prepare_cached("SELECT role_manifest FROM thread_policies WHERE thread_id = ?1")?
         .query_row(params![session_id], |row| row.get::<_, Option<String>>(0))

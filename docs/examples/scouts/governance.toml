@@ -1,0 +1,64 @@
+# Merge into server.toml. Keep a single [collaboration] table and preserve
+# any other grants you need. Replace the session ID before enabling.
+[collaboration]
+spawn = ["scout", "reviewer"]
+
+[[schedules]]
+id = "rust-release-governance"
+enabled = false
+session = "REPLACE_WITH_DURABLE_SESSION_ID"
+role = "reviewer"
+every_secs = 86400
+max_runs = 42
+timeout_secs = 180
+tracking = { notify = "high" }
+prompt = """
+Check the latest stable Rust release against the official Rust Blog and
+the official Rust and Cargo release notes. Cite the original URLs.
+
+In the compiler survey, check language and compiler compatibility. In the
+cargo survey, check builds and dependency resolution. Independently verify
+the version and publication date each time. Use rust-stable for the release
+and the summary "Rust VERSION was released on YYYY-MM-DD." Replace both
+placeholders with verified values. Use compiler-migration and cargo-migration
+for separate migration claims. Reuse stable wording and canonical URLs for
+unchanged facts. Reserve high priority for changes requiring action.
+
+If assigned to ecosystem, check the official migration guidance for crate
+maintainers. Use ecosystem-migration for a separate migration claim.
+
+In the final report, describe verified changes and migration steps. Cite
+the supporting sources and identify unresolved claims and coverage gaps.
+If an accepted finding shows that crate maintainers need separate coverage,
+consider proposing ecosystem while it is absent from the active domains.
+"""
+
+[[schedules.team.scouts]]
+domain = "compiler"
+role = "scout"
+
+[[schedules.team.scouts]]
+domain = "cargo"
+role = "scout"
+
+[schedules.team.patrol]
+runs_per_cycle = 6
+recheck_after_secs = 604800
+# Optional thresholds require reported usage and known model prices.
+# The examples below allow an estimated USD 0.20 per cycle and USD 1 total.
+# cycle_budget_nano_usd = 200_000_000
+# total_budget_nano_usd = 1_000_000_000
+
+# The host assigns work and chooses the next interval within these bounds.
+# The base interval is one day. Allow one hour to three days between cycles.
+[schedules.team.patrol.planning]
+min_interval_secs = 3600
+max_interval_secs = 259200
+
+# New domains require manual approval. The candidate reuses a scout role.
+[schedules.team.governance]
+auto_add = []
+
+[[schedules.team.governance.candidates]]
+domain = "ecosystem"
+role = "scout"

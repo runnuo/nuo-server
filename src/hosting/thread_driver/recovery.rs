@@ -4,6 +4,10 @@ use super::*;
 
 pub(super) fn request_may_mutate_context(req: &AgentRequest) -> bool {
     match req {
+        AgentRequest::ToggleSkill { .. }
+        | AgentRequest::ToggleTool { .. }
+        | AgentRequest::ToggleMcpServer { .. }
+        | AgentRequest::ReconnectMcpServer { .. } => true,
         AgentRequest::SlashCommand(cmd) => {
             let name = cmd.split_whitespace().next().unwrap_or("");
             matches!(

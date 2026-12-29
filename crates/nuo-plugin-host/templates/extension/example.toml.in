@@ -1,0 +1,14 @@
+[[schedules]]
+id = "example"
+enabled = false
+session = "REPLACE_SESSION"
+role = "@AGENT@"
+prompt = "Summarize the supplied notes."
+every_secs = 600
+max_runs = 1
+
+[schedules.app]
+id = "@ID@"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+state_version = 1
+max_tasks = 1

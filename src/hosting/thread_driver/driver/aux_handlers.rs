@@ -1,49 +1,50 @@
-//! Auxiliary request-family handlers for [`DriverCtx`] (MCP, input history,
+//! Auxiliary request-family handlers for [`DriverCtx`] (capabilities, input history,
 //! server plugin configuration, and server endpoint inspection).
 
-use std::sync::Arc;
-
-use nuo_protocol::AgentRequest;
+use nuo_protocol::{AgentRequest, AgentResponse};
 
 use super::DriverCtx;
 
 impl DriverCtx {
-    /// MCP server toggle/reconnect requests.
-    pub(super) async fn handle_mcp(
-        &mut self,
-        req: AgentRequest,
-        config: &nuo_persistence::config::Config,
-    ) {
-        let agent = Arc::clone(&self.agent);
-        let skills_registry = Arc::clone(&self.skills_registry);
-        let mcp_runtime = Arc::clone(&self.mcp_runtime);
-        let resp_tx = self.resp_tx.clone();
-        match req {
+    /// Every capability mutation settles with the same authoritative view,
+    /// including rejected changes and requests that were already satisfied.
+    pub(super) async fn handle_capabilities(&mut self, req: AgentRequest) {
+        let result = match req {
+            AgentRequest::QueryThreadContext => Ok(()),
+            AgentRequest::ToggleSkill { name, enabled } => {
+                self.skills_registry.set_session_enabled(&name, enabled)
+            }
             AgentRequest::ToggleMcpServer { name, enabled } => {
-                crate::handlers::handlers_thread::toggle_mcp_server(
-                    &agent,
-                    &skills_registry,
-                    &mcp_runtime,
-                    config,
-                    &resp_tx,
-                    name,
-                    enabled,
-                )
-                .await;
+                self.mcp_runtime.set_enabled(&name, enabled).await
             }
-            AgentRequest::ReconnectMcpServer { name } => {
-                crate::handlers::handlers_thread::reconnect_mcp_server(
-                    &agent,
-                    &skills_registry,
-                    &mcp_runtime,
-                    config,
-                    &resp_tx,
-                    name,
-                )
-                .await;
+            AgentRequest::ReconnectMcpServer { name } => self.mcp_runtime.reconnect(&name).await,
+            AgentRequest::ToggleTool { name, enabled } => self
+                .agent
+                .set_tool_enabled(&name, enabled)
+                .then_some(())
+                .ok_or_else(|| {
+                    format!(
+                        "Tool '{name}' is unknown or already {}.",
+                        if enabled { "enabled" } else { "disabled" }
+                    )
+                }),
+            AgentRequest::RevokePermission { tool, scope } => self
+                .agent
+                .revoke_allowed_tool(&tool, &scope)
+                .then_some(())
+                .ok_or_else(|| format!("No cached always-allow rule for {tool} {scope}.")),
+            AgentRequest::ClearAllPermissions => {
+                self.agent.clear_allowed_tools();
+                Ok(())
             }
-            other => unreachable!("MCP request routed to wrong handler: {other:?}"),
+            other => unreachable!("capability request routed to wrong handler: {other:?}"),
+        };
+        if let Err(message) = result {
+            let _ = self.resp_tx.send(AgentResponse::Error(message));
         }
+        let snapshot =
+            crate::hosting::thread_view::build_session_context(&self.agent, &self.mcp_runtime);
+        let _ = self.resp_tx.send(AgentResponse::ThreadContext(snapshot));
     }
 
     /// Input history and history search.

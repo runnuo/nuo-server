@@ -187,7 +187,10 @@ pub struct ThreadData {
     pub(crate) role: Option<String>,
     /// Immutable role manifest snapshot captured at session creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) role_manifest: Option<nuo_protocol::ThreadRoleManifest>,
+    pub(crate) role_manifest: Option<nuo_protocol::ThreadAgentSnapshot>,
+    /// Multi-agent group chat room roster attached to this thread (ADR-0050).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) room_config: Option<nuo_protocol::RoomConfig>,
     /// The project context this thread's prompt is frozen against.
     ///
     /// Written once at birth, replaced only by an explicit `/context rebase`, and
@@ -229,7 +232,7 @@ pub struct ThreadData {
     pub(crate) round_counter: u64,
     /// Per-request token accounting for this session.
     #[serde(default)]
-    pub(crate) request_usage_records: Vec<nuo_protocol::RequestUsageRecord>,
+    pub(crate) request_usage_records: usage::Ledger,
     /// Durable command ledger.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) commands: Vec<nuo_protocol::CommandRecord>,
@@ -281,6 +284,7 @@ impl ThreadData {
             workspace: self.workspace.clone(),
             role: self.role.clone(),
             role_manifest: self.role_manifest.clone(),
+            room_config: self.room_config.clone(),
             context_baseline: self.context_baseline.clone(),
             schema_version: self.schema_version,
             checksum: self.checksum,
@@ -295,46 +299,70 @@ impl ThreadData {
             // and the changed usage upserts (passed separately to the save), so
             // the per-session usage mirror is *not* cloned here. Cloning it made
             // every turn O(total retained attempts).
-            request_usage_records: Vec::new(),
+            request_usage_records: usage::Ledger::default(),
             // command acts are appended as O(1) journal frames and
             // normalized rows; ordinary turns never clone or rewrite the ledger.
             commands: Vec::new(),
             round_interrupts: self.round_interrupts.clone(),
-            round_summaries: self.round_summaries.clone(),
+            // Completion commits attach just the changed round separately.
+            round_summaries: Vec::new(),
             retry_pending: self.retry_pending.clone(),
             unattended: self.unattended,
         }
     }
 }
 
+enum SummaryUndo {
+    Inserted(usize),
+    Replaced(usize, nuo_protocol::RoundSummary),
+}
+
 impl ThreadData {
+    /// Keep the summaries ordered for both normal completion and a retry
+    /// replacing a previous round.
+    fn upsert_summary(&mut self, summary: nuo_protocol::RoundSummary) -> Option<SummaryUndo> {
+        let summaries = &mut self.round_summaries;
+        match summaries.binary_search_by_key(&summary.round, |row| row.round) {
+            Ok(index) if summaries[index] == summary => None,
+            Ok(index) => {
+                let old = std::mem::replace(&mut summaries[index], summary);
+                Some(SummaryUndo::Replaced(index, old))
+            }
+            Err(index) => {
+                summaries.insert(index, summary);
+                Some(SummaryUndo::Inserted(index))
+            }
+        }
+    }
+
     /// Apply one journal frame to the in-memory state.
     ///
     /// A journal frame carries the same shape the projection uses, so replay
     /// and live apply share one rule:
     ///
-    /// - `FullRewrite` replaces the whole state;
+    /// - `FullRewrite` replaces the transcript and working state;
     /// - `MetadataOnly` replaces the working state and keeps the transcript;
     /// - `Delta` replaces the working state and appends the frame's new
     ///   entries and directives.
     ///
-    /// Fold the frame's usage upserts into the session mirror. The journal
-    /// carries them beside the transcript delta so a reload reconstructs the
-    /// same accounting the live state had.
-    pub(crate) fn apply_usage_upserts(&mut self, records: &[nuo_protocol::RequestUsageRecord]) {
-        for record in records {
-            match self
-                .request_usage_records
-                .iter_mut()
-                .find(|existing| existing.key == record.key)
-            {
-                Some(existing) => *existing = record.clone(),
-                None => self.request_usage_records.push(record.clone()),
+    /// Attempts are keyed independently of transcript lineage. Legacy full
+    /// frames may carry just the dirty keys, as do modern turn deltas.
+    pub(crate) fn apply_journal_commit(
+        &mut self,
+        mut incoming: ThreadData,
+        mode: crate::db::SaveMode,
+    ) {
+        let attempts = std::mem::take(&mut incoming.request_usage_records);
+        incoming.request_usage_records = std::mem::take(&mut self.request_usage_records);
+        incoming.apply_usage_upserts(attempts.records());
+        if mode != crate::db::SaveMode::FullRewrite {
+            // Legacy incremental frames carry all rounds. New ones carry
+            // only the completed or retried round. Both merge by round id.
+            for summary in incoming.round_summaries.drain(..) {
+                self.upsert_summary(summary);
             }
+            incoming.round_summaries = std::mem::take(&mut self.round_summaries);
         }
-    }
-
-    pub(crate) fn apply_journal_commit(&mut self, incoming: ThreadData, mode: crate::db::SaveMode) {
         // A delta/metadata frame omits the graph on purpose: it only extends
         // the active transcript. Carry the previously materialised graph
         // forward; a branch/full frame supplies its own and replaces it.
@@ -409,6 +437,7 @@ impl Default for ThreadData {
             workspace: default_workspace(),
             role: None,
             role_manifest: None,
+            room_config: None,
             context_baseline: None,
             schema_version: CURRENT_SCHEMA_VERSION,
             checksum: None,
@@ -419,7 +448,7 @@ impl Default for ThreadData {
             provider_selection: None,
             disabled_tools: std::collections::HashSet::new(),
             round_counter: 0,
-            request_usage_records: Vec::new(),
+            request_usage_records: usage::Ledger::default(),
             commands: Vec::new(),
             round_interrupts: Vec::new(),
             round_summaries: Vec::new(),
@@ -433,7 +462,7 @@ impl ThreadData {
     /// The single authority for "this session has no substantive content yet"
     ///. A session is empty while it carries neither dialogue
     /// (active `model_window` or `archived_transcript`), nor any *substantive*
-    /// piece of session state — a non-empty todo list, at least one scheduled job,
+    /// piece of session state — a non-empty todo list,
     /// a non-empty disabled-tool mask, or a started round counter. Any one of
     /// those is a real user action worth durably recording, so it materialises
     /// the session.
@@ -462,6 +491,8 @@ impl ThreadData {
             && self.transcript.derive_todos().is_none_or(|t| t.is_empty())
             && self.disabled_tools.is_empty()
             && self.round_counter == 0
+            // A dispatched request can be billable before the first response.
+            && self.request_usage_records.records().is_empty()
             // A frozen context baseline is never auxiliary: it is the record of
             // what this thread's prompt was assembled from, and a thread that lost
             // it would silently adopt whatever `AGENTS.md` says on the next open
@@ -470,6 +501,7 @@ impl ThreadData {
             // rebase` on a thread that has not spoken yet — and decides it in
             // favour of durable truth.
             && self.context_baseline.is_none()
+            && self.room_config.is_none()
     }
 }
 
@@ -534,6 +566,8 @@ struct SessionRowChecksumView<'a> {
     provider_selection: Option<&'a ProviderSelection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_pending: Option<&'a nuo_protocol::RetryPoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    room_config: Option<&'a nuo_protocol::RoomConfig>,
     round_counter: u64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     round_interrupts: &'a Vec<nuo_protocol::RoundInterrupt>,
@@ -561,6 +595,7 @@ impl<'a> From<&'a ThreadData> for SessionRowChecksumView<'a> {
             workspace: data.workspace.as_ref(),
             provider_selection: data.provider_selection.as_ref(),
             retry_pending: data.retry_pending.as_ref(),
+            room_config: data.room_config.as_ref(),
             round_counter: data.round_counter,
             round_interrupts: &data.round_interrupts,
             schema_version: data.schema_version,
@@ -1031,8 +1066,9 @@ pub(crate) struct SessionUndo {
     round_counter: u64,
     retry_pending: Option<nuo_protocol::RetryPoint>,
     round_interrupts_len: usize,
-    round_summaries: Vec<nuo_protocol::RoundSummary>,
-    request_usage_records: Vec<nuo_protocol::RequestUsageRecord>,
+    round_summary: Option<SummaryUndo>,
+    usage: usage::Undo,
+    room_config: Option<nuo_protocol::RoomConfig>,
     defer_persist: bool,
     active_branch_head: Option<(Option<nuo_protocol::FactId>, u64)>,
     /// Present iff the commit may replace the transcript wholesale: the exact
@@ -1062,8 +1098,9 @@ impl SessionUndo {
             round_counter: state.data.round_counter,
             retry_pending: state.data.retry_pending.clone(),
             round_interrupts_len: state.data.round_interrupts.len(),
-            round_summaries: state.data.round_summaries.clone(),
-            request_usage_records: state.data.request_usage_records.clone(),
+            round_summary: None,
+            usage: Vec::new(),
+            room_config: state.data.room_config.clone(),
             defer_persist: state.defer_persist,
             active_branch_head,
             replaced: None,
@@ -1118,8 +1155,15 @@ impl SessionUndo {
             .data
             .round_interrupts
             .truncate(self.round_interrupts_len);
-        state.data.round_summaries = self.round_summaries;
-        state.data.request_usage_records = self.request_usage_records;
+        match self.round_summary {
+            Some(SummaryUndo::Inserted(index)) => {
+                state.data.round_summaries.remove(index);
+            }
+            Some(SummaryUndo::Replaced(index, old)) => state.data.round_summaries[index] = old,
+            None => {}
+        }
+        state.data.request_usage_records.restore(self.usage);
+        state.data.room_config = self.room_config;
         state.defer_persist = self.defer_persist;
         // The projection cache mirrors whatever transcript was current; after a
         // rollback it is unknown, and a lazy reprojection is always correct.
@@ -1130,6 +1174,8 @@ impl SessionUndo {
 pub struct ThreadSession {
     workspace: std::sync::RwLock<Option<nuo_protocol::WorkspaceBinding>>,
     role: std::sync::RwLock<Option<String>>,
+    agent_name: std::sync::RwLock<Option<String>>,
+    room_config: std::sync::RwLock<Option<nuo_protocol::RoomConfig>>,
     /// Directory holding every session file for this project (or, for
     /// [`ThreadSession::for_path`], the parent of the pinned snapshot). All
     /// `reset` / `fork` / `open` targets live here, so the store never writes
@@ -1140,7 +1186,8 @@ pub struct ThreadSession {
     blob_store: BlobStore,
     pub(crate) writer: crate::db::PersistenceHandle,
     state: Mutex<ThreadSessionState>,
-    /// FIFO commit gate for snapshot writes.
+    /// FIFO ordering from pre-mutation validation through journal ack and
+    /// projection enqueue, including detached request-start checkpoints.
     persist_gate: Mutex<()>,
 }
 
@@ -1205,7 +1252,7 @@ fn seed_fresh_session(
     writer: Option<&crate::db::PersistenceHandle>,
     legacy_file: Option<&Path>,
     workspace: Option<&nuo_protocol::WorkspaceBinding>,
-    manifest: Option<&nuo_protocol::ThreadRoleManifest>,
+    manifest: Option<&nuo_protocol::ThreadAgentSnapshot>,
     target_id: &str,
 ) -> ThreadData {
     let id = if target_id.len() >= 32
@@ -1239,7 +1286,7 @@ fn load_or_seed(
     session_id: &str,
     blob_store: &BlobStore,
     workspace: Option<&nuo_protocol::WorkspaceBinding>,
-    manifest: Option<&nuo_protocol::ThreadRoleManifest>,
+    manifest: Option<&nuo_protocol::ThreadAgentSnapshot>,
     legacy_file: Option<&Path>,
 ) -> ThreadData {
     // Path alias maps a legacy snapshot path to its session id. The journal
@@ -1277,17 +1324,14 @@ fn load_or_seed(
     // journal has not been materialised yet.
     if let Some(writer) = writer {
         let journal = open_journal(writer.db_path(), target_id);
-        match journal.load() {
-            Ok(Some(mut data)) => {
-                if let Err(error) = load_session_blobs(&mut data, blob_store) {
-                    tracing::warn!(error = %error, "could not load session blobs for journal state");
-                }
+        let durable_seq = journal.durable_seq();
+        match journal.load_with_effects() {
+            Ok((Some(mut data), effects)) => {
                 // The journal is authoritative; the derived row or content shard
                 // may be missing, behind, or diverged when a process died
                 // between fsync and projection or after an earlier shard write.
                 // Rebuild it once on this cold open so catalog and shards agree
                 // with the journal.
-                let durable_seq = journal.durable_seq();
                 let expected_msg_count = data.transcript.message_count() as i64;
                 let stale = match reader {
                     Some(reader) => {
@@ -1309,22 +1353,24 @@ fn load_or_seed(
                     }
                     None => true,
                 };
-                if stale && !writer.is_lock_contention() {
-                    let mut projection = data.clone();
-                    match compute_checksum(&projection) {
-                        Ok(checksum) => projection.checksum = Some(checksum),
-                        Err(error) => {
-                            tracing::warn!(%error, "could not checksum the journal state")
-                        }
-                    }
-                    if let Err(error) = writer.save_session_blocking(projection, Some(durable_seq))
-                    {
-                        tracing::warn!(%error, "could not rebuild the derived row from the journal");
-                    }
+                if stale
+                    && writer.ensure_ready().is_ok()
+                    && let Err(error) = restore_projection(
+                        writer,
+                        target_id,
+                        durable_seq,
+                        Some(data.clone()),
+                        effects,
+                    )
+                {
+                    tracing::warn!(%error, "could not rebuild the derived row from the journal");
+                }
+                if let Err(error) = load_session_blobs(&mut data, blob_store) {
+                    tracing::warn!(error = %error, "could not load session blobs for journal state");
                 }
                 return migrate_session_data(data);
             }
-            Ok(None) => {
+            Ok((None, _)) => {
                 if journal.is_deleted() {
                     // A terminal tombstone outranks a stale derived row: never
                     // resurrect a deleted session by falling back to SQLite.
@@ -1541,258 +1587,18 @@ pub async fn delete_thread(
 mod fields;
 mod history;
 mod projection;
+pub(crate) mod usage;
 pub(crate) use history::{thread_from_session_data, transcript_from_thread};
 pub(crate) use projection::{ProjectionJob, ProjectionState};
 
 pub use history::{CommitTurn, ForkTarget};
 pub mod catalog;
 mod store;
+use store::JournalWrite;
 #[cfg(test)]
 mod tests;
 
-/// Rebuild any derived session whose watermark is behind its journal head.
-///
-/// This is the startup catch-up for a crash between the journal fsync and the
-/// projection, or for a shard that was deleted. It is idempotent and safe to
-/// run while the server is idle; the projector remains the steady-state path
-pub fn catch_up_projections_for(handle: &crate::db::PersistenceHandle) -> Result<usize, String> {
-    let root = journal_root(handle.db_path());
-    // Reclaim bodies left by a crash between the deletion marker and cleanup;
-    // the marker already decided the outcome.
-    crate::journal::sweep_deleted(&root);
-    let entries = match fs::read_dir(&root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(format!("could not scan the journal root: {error}")),
-    };
-    struct PendingRepair {
-        id: String,
-        durable: u64,
-        present: bool,
-        data: Option<ThreadData>,
-        effects: Vec<crate::workspace_effects::WorkspaceEffect>,
-    }
-
-    let mut pending = Vec::new();
-    for entry in entries.flatten() {
-        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
-            continue;
-        }
-        let id = entry.file_name().to_string_lossy().into_owned();
-        if id == "aliases" {
-            continue;
-        }
-        let journal = crate::journal::SessionJournal::shared(&root, &id);
-        if journal.is_deleted() {
-            continue;
-        }
-        let durable = journal.durable_seq();
-        if durable == 0 {
-            continue;
-        }
-        let reader = handle.reader().ok();
-        let present = reader
-            .as_ref()
-            .and_then(|reader| reader.get_session(&id).ok().flatten())
-            .is_some();
-        let watermark = reader
-            .as_ref()
-            .and_then(|reader| reader.projection_watermark(&id).ok().flatten())
-            .unwrap_or(0);
-        if present && watermark >= durable {
-            continue;
-        }
-        let effects = journal.load_workspace_effects().unwrap_or_default();
-        let data = match journal.load()? {
-            Some(mut data) if !journal.is_deleted() => {
-                data.checksum = Some(compute_checksum(&data)?);
-                Some(data)
-            }
-            _ => None,
-        };
-        pending.push(PendingRepair {
-            id,
-            durable,
-            present,
-            data,
-            effects,
-        });
-    }
-
-    // Compute full ancestor depth so arbitrarily deep hierarchies
-    // (`root -> subagent -> sub-subagent -> ...`) replay strictly parent-before-child
-    // regardless of filesystem directory traversal order.
-    let parent_by_id: std::collections::HashMap<String, Option<String>> = pending
-        .iter()
-        .map(|item| {
-            (
-                item.id.clone(),
-                item.data.as_ref().and_then(|d| d.parent_id.clone()),
-            )
-        })
-        .collect();
-    let mut depth_memo: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for id in parent_by_id.keys() {
-        let mut visiting = std::collections::HashSet::new();
-        let _ = ancestor_depth(id, &parent_by_id, &mut depth_memo, &mut visiting);
-    }
-    pending.sort_by_key(|item| {
-        (
-            depth_memo.get(&item.id).copied().unwrap_or(0),
-            item.id.clone(),
-        )
-    });
-
-    let mut repaired = 0usize;
-    for item in pending {
-        if let Some(mut data) = item.data {
-            if let Some(blob_store) = handle.blob_store() {
-                rehydrate_text_blobs_for_projection(&mut data, blob_store);
-            }
-            match handle.save_session_blocking(data, Some(item.durable)) {
-                Ok(()) => {
-                    repaired = repaired.saturating_add(1);
-                    tracing::info!(session = %item.id, seq = item.durable, "rebuilt a derived session from its journal");
-                }
-                Err(error) => {
-                    tracing::warn!(session = %item.id, %error, "could not rebuild a derived session");
-                }
-            }
-        }
-        if !item.effects.is_empty() {
-            if let Err(error) = handle.replay_workspace_effects_blocking(
-                item.id.clone(),
-                item.effects,
-                Some(item.durable),
-            ) {
-                tracing::warn!(session = %item.id, %error, "could not replay workspace effects from journal");
-            } else if !item.present {
-                repaired = repaired.saturating_add(1);
-            }
-        }
-    }
-    Ok(repaired)
-}
-
-/// Cycle-safe recursive ancestor depth over a pending rebuild map.
-fn ancestor_depth(
-    id: &str,
-    parents: &std::collections::HashMap<String, Option<String>>,
-    memo: &mut std::collections::HashMap<String, usize>,
-    visiting: &mut std::collections::HashSet<String>,
-) -> usize {
-    if let Some(&depth) = memo.get(id) {
-        return depth;
-    }
-    if !visiting.insert(id.to_string()) {
-        return 0;
-    }
-    let depth = match parents.get(id).and_then(|p| p.as_deref()) {
-        Some(parent_id) if parents.contains_key(parent_id) => {
-            ancestor_depth(parent_id, parents, memo, visiting).saturating_add(1)
-        }
-        _ => 0,
-    };
-    visiting.remove(id);
-    memo.insert(id.to_string(), depth);
-    depth
-}
-
-/// Replay a single session's journal into the catalog + owning content shard
-/// on demand (runtime self-healing when a disposable shard is deleted or
-/// invalidated while the server is running).
-///
-/// Deliberately avoids calling `handle.reader()` so it can be invoked safely
-/// from inside an active `DbReader` without risking reader-pool exhaustion.
-pub(crate) fn catch_up_single_session(
-    handle: &crate::db::PersistenceHandle,
-    session_id: &str,
-) -> Result<bool, String> {
-    if handle.is_lock_contention() {
-        return Ok(false);
-    }
-    let root = journal_root(handle.db_path());
-    if !root.join(session_id).is_dir() {
-        return Ok(false);
-    }
-    let journal = crate::journal::SessionJournal::shared(&root, session_id);
-    if journal.is_deleted() {
-        return Ok(false);
-    }
-    let durable = journal.durable_seq();
-    if durable == 0 {
-        return Ok(false);
-    }
-    let mut repaired = false;
-    if let Some(mut data) = journal.load()?
-        && !journal.is_deleted()
-    {
-        if let Some(blob_store) = handle.blob_store() {
-            rehydrate_text_blobs_for_projection(&mut data, blob_store);
-        }
-        data.checksum = Some(compute_checksum(&data)?);
-        handle
-            .save_session_blocking(data, Some(durable))
-            .map_err(|error| error.to_string())?;
-        repaired = true;
-    }
-    let effects = journal.load_workspace_effects().unwrap_or_default();
-    if !effects.is_empty() {
-        handle
-            .replay_workspace_effects_blocking(session_id.to_string(), effects, Some(durable))
-            .map_err(|error| error.to_string())?;
-        repaired = true;
-    }
-    if repaired {
-        tracing::info!(
-            session = %session_id,
-            seq = durable,
-            "self-healed missing/outdated content shard from session journal"
-        );
-    }
-    Ok(repaired)
-}
-
-/// True iff every non-deleted session journal on disk with commits has been
-/// absorbed by both the catalog plane and its owning content shard
-/// (`projection_watermark >= durable_seq`).
-///
-/// Used as a fail-closed gate before CAS garbage collection: if any
-/// journal is still ahead of its derived shard, sweeping `blobs/` would risk
-/// deleting authoritative blobs not yet recorded in `thread_blob_refs`.
-pub(crate) fn all_journals_caught_up(
-    handle: &crate::db::PersistenceHandle,
-) -> Result<bool, String> {
-    let root = journal_root(handle.db_path());
-    let Ok(entries) = fs::read_dir(&root) else {
-        return Ok(true);
-    };
-    let reader = handle
-        .reader()
-        .map_err(|error| format!("could not open reader to verify catch-up: {error}"))?;
-    for entry in entries.flatten() {
-        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
-            continue;
-        }
-        let id = entry.file_name().to_string_lossy().into_owned();
-        if id == "aliases" {
-            continue;
-        }
-        let journal = crate::journal::SessionJournal::shared(&root, &id);
-        if journal.is_deleted() {
-            continue;
-        }
-        let durable = journal.durable_seq();
-        if durable == 0 {
-            continue;
-        }
-        let watermark = reader
-            .projection_watermark(&id)
-            .map_err(|error| error.to_string())?
-            .unwrap_or(0);
-        if watermark < durable {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
+mod recovery;
+pub use recovery::catch_up_projections_for;
+use recovery::restore_projection;
+pub(crate) use recovery::{all_journals_caught_up, catch_up_single_session};

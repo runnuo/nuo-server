@@ -124,7 +124,7 @@ where
         let _guard = ConnGuard { conns, id };
         let (wire_sink, wire_source) = native_framed_split(stream);
         let result = tokio::select! {
-            r = handle_wire_stream(wire_sink, wire_source, registry, gate, endpoints, true) => r,
+            r = handle_wire_stream(wire_sink, wire_source, registry, gate, endpoints, Access::Owner) => r,
             _ = conn_cancel.cancelled() => {
                 tracing::debug!(%peer, "nuo server: closing local connection for drain");
                 Ok(())
@@ -230,30 +230,48 @@ fn non_ready_refusal(phase: &ServerPhase) -> Option<(&'static str, String)> {
 }
 
 /// Process and listener management belong to the local supervisor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Owner,
+    Authenticated,
+    Anonymous,
+}
+
 async fn execute_control(
     wire_sink: &mut BoxWireSink,
     registry: &Arc<crate::hosting::registry::ThreadRegistry>,
     endpoints: &ListenerEndpoints,
     request_id: u64,
     request: ControlRequest,
-    owner_ipc: bool,
+    access: Access,
+    subs: &SubscriptionTable,
 ) -> Result<(), String> {
     if matches!(
         request,
-        ControlRequest::QueryPluginInventory
+        ControlRequest::PreviewSkill { .. }
+            | ControlRequest::ManageSkillPackage { .. }
+            | ControlRequest::ManageBundle { .. }
+            | ControlRequest::QueryPluginInventory
+            | ControlRequest::ManageKnowledge { .. }
+            | ControlRequest::SetupWorkflow { .. }
+            | ControlRequest::ManageWorkflow { .. }
+            | ControlRequest::QueryWorkflowHistory { .. }
+            | ControlRequest::ActivateExtensionMember { .. }
+            | ControlRequest::RemovePluginRevision { .. }
             | ControlRequest::InstallPlugin { .. }
+            | ControlRequest::ApplyReviewedPlugin { .. }
             | ControlRequest::UninstallPlugin { .. }
             | ControlRequest::ApprovePlugin { .. }
             | ControlRequest::RevokePlugin { .. }
             | ControlRequest::ReloadPlugins { .. }
-    ) && !owner_ipc
+    ) && access != Access::Owner
     {
         return wire_sink
             .send(Wire::ControlReply {
                 request_id,
                 ok: false,
                 thread_id: None,
-                error: Some("plugin management requires local IPC".into()),
+                error: Some("this operation requires local IPC".into()),
                 code: Some("owner_ipc_required".into()),
                 payload: None,
             })
@@ -282,8 +300,109 @@ async fn execute_control(
     }
 
     let (ok, session_id, error, payload) = match request {
+        ControlRequest::ManageBundle { request } => {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::composition::bundle_receipts::manage(request)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            match result {
+                Ok(payload) => (true, None, None, Some(payload)),
+                Err(e) => (false, None, Some(e), None),
+            }
+        }
+        ControlRequest::ManageSkillPackage { request } => {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::composition::skills_host::managed::manage(request)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            match result {
+                Ok(payload) => (true, None, None, Some(payload)),
+                Err(e) => (false, None, Some(e), None),
+            }
+        }
+        ControlRequest::PreviewSkill { thread_id, name } => {
+            match subs.preview_skill(&thread_id, &name).await {
+                Ok(body) => (true, Some(thread_id), None, Some(body)),
+                Err(error) => (false, Some(thread_id), Some(error), None),
+            }
+        }
+        ControlRequest::ManageWorkflow { request } => {
+            match crate::schedules::manage(request, registry.as_ref()).await {
+                Ok(p) => (true, None, None, Some(p)),
+                Err(e) => (false, None, Some(e), None),
+            }
+        }
+        ControlRequest::QueryWorkflowHistory { request } => {
+            let result =
+                tokio::task::spawn_blocking(move || crate::schedules::query_history(request))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|inner| inner);
+            match result {
+                Ok(p) => (true, None, None, Some(p)),
+                Err(e) => (false, None, Some(e), None),
+            }
+        }
+        ControlRequest::ManageKnowledge { request } => {
+            let result = match *request {
+                nuo_protocol::knowledge::Request::Media(operation) => {
+                    registry.media.manage(operation).await
+                }
+                nuo_protocol::knowledge::Request::Memory(operation) => {
+                    crate::hosting::registry::memory::manage(registry.as_ref(), operation)
+                        .await
+                        .and_then(|reply| serde_json::to_string(&reply).map_err(|e| e.to_string()))
+                }
+                operation => {
+                    let store = nuo_host::data::DataStore::new(nuo_host::paths::get().data_dir);
+                    tokio::task::spawn_blocking(move || store.execute_owner(operation))
+                        .await
+                        .map_err(|e| e.to_string())?
+                }
+            };
+            match result {
+                Ok(payload) => (true, None, None, Some(payload)),
+                Err(e) => (false, None, Some(e), None),
+            }
+        }
+        ControlRequest::SetupWorkflow { request } => {
+            match crate::schedules::setup(request, registry.as_ref()).await {
+                Ok(payload) => (true, None, None, Some(payload)),
+                Err(e) => (false, None, Some(e), None),
+            }
+        }
+        action
+        @ (ControlRequest::ListExtensionActions | ControlRequest::InvokeExtension { .. }) => {
+            let owner = access == Access::Owner;
+            let result = match action {
+                _ if access == Access::Anonymous => {
+                    Err("extension access requires authentication".into())
+                }
+                ControlRequest::InvokeExtension { invocation } => {
+                    tokio::task::spawn_blocking(move || crate::schedules::invoke(invocation, owner))
+                        .await
+                        .map_err(|e| e.to_string())?
+                }
+                _ => crate::schedules::extensions(owner, registry.as_ref()).await,
+            };
+            match result {
+                Ok(p) => (true, None, None, Some(p)),
+                Err(_) if !owner => (
+                    false,
+                    None,
+                    Some("extension action unavailable".into()),
+                    None,
+                ),
+                Err(e) => (false, None, Some(e), None),
+            }
+        }
         action @ (ControlRequest::QueryPluginInventory
+        | ControlRequest::ActivateExtensionMember { .. }
+        | ControlRequest::RemovePluginRevision { .. }
         | ControlRequest::InstallPlugin { .. }
+        | ControlRequest::ApplyReviewedPlugin { .. }
         | ControlRequest::UninstallPlugin { .. }
         | ControlRequest::ApprovePlugin { .. }
         | ControlRequest::RevokePlugin { .. }
@@ -494,7 +613,7 @@ async fn execute_control(
             }
         }
         ControlRequest::GetServerEndpoints => {
-            let payload = serde_json::to_string(&endpoints.report(owner_ipc))
+            let payload = serde_json::to_string(&endpoints.report(access == Access::Owner))
                 .map_err(|err| err.to_string())?;
             (true, None, None, Some(payload))
         }
@@ -662,7 +781,7 @@ async fn handle_wire_stream(
     registry: Arc<crate::hosting::registry::ThreadRegistry>,
     gate: Arc<ShutdownGate>,
     endpoints: Arc<ListenerEndpoints>,
-    owner_ipc: bool,
+    access: Access,
 ) -> Result<(), String> {
     let (client_protocol, client_version, client_posture, monitor_action) =
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, wire_source.next())
@@ -748,7 +867,7 @@ async fn handle_wire_stream(
         registry,
         gate,
         endpoints,
-        owner_ipc,
+        access,
         client_posture,
         monitor_action,
         phase_rx,
@@ -759,7 +878,7 @@ async fn handle_wire_stream(
 
 struct SessionLoopParams {
     client_posture: nuo_protocol::human_request::HumanChannelPosture,
-    owner_ipc: bool,
+    access: Access,
     wire_sink: BoxWireSink,
     wire_source: BoxWireStream,
     registry: Arc<crate::hosting::registry::ThreadRegistry>,
@@ -786,7 +905,7 @@ async fn run_session_loop(params: SessionLoopParams) -> Result<(), String> {
         registry,
         gate,
         endpoints,
-        owner_ipc,
+        access,
         client_posture,
         monitor_action,
         mut phase_rx,
@@ -798,6 +917,7 @@ async fn run_session_loop(params: SessionLoopParams) -> Result<(), String> {
     let mut pending_delta: Option<PendingDelta> = None;
     let mut flush_deadline: Option<tokio::time::Instant> = None;
     let mut drain_latched = false;
+    let mut dedicated = monitor_action.is_none();
 
     let drain = gate.triggered();
     tokio::pin!(drain);
@@ -895,21 +1015,54 @@ async fn run_session_loop(params: SessionLoopParams) -> Result<(), String> {
                     break res;
                 }
             }
-            msg = wire_source.next() => match msg {
-                Some(Ok(WireFrame::Wire(Wire::Control { request_id, request }))) => {
+            msg = wire_source.next() => match (std::mem::take(&mut dedicated), msg) {
+                (first, Some(Ok(WireFrame::Wire(frame @ (Wire::Voice { .. } | Wire::Computer { .. }))))) => {
+                    // These sessions consume one fresh connection. They must
+                    // never inherit a subscription, a monitor or prior consent.
+                    let refusal = if access != Access::Owner {
+                        Some("owner_ipc_required")
+                    } else if !first {
+                        Some("dedicated_ipc_required")
+                    } else if drain_latched {
+                        Some(ERR_SERVER_DRAINING)
+                    } else {
+                        non_ready_refusal(&registry.server_phase()).map(|(code, _)| code)
+                    };
+                    if let Some(code) = refusal {
+                        if matches!(frame, Wire::Voice { .. }) {
+                            crate::voice::reject(&mut wire_sink, code).await;
+                        } else {
+                            crate::computer::reject(&mut wire_sink, code).await;
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = &mut drain => {},
+                            _ = async {
+                                match frame {
+                                    Wire::Voice { request } => crate::voice::serve(&mut wire_sink, &mut wire_source, request).await,
+                                    Wire::Computer { request } => crate::computer::serve(&mut wire_sink, &mut wire_source, request).await,
+                                    _ => unreachable!(),
+                                }
+                            } => {},
+                        }
+                    }
+                    break Ok(());
+                }
+                (_, Some(Ok(WireFrame::Wire(Wire::Control { request_id, request })))) => {
                     if let Err(e) = flush_delta(&mut wire_sink, &mut pending_delta).await {
                         break Err(e);
                     }
                     flush_deadline = None;
-                    if let Err(error) = execute_control(&mut wire_sink, &registry, &endpoints, request_id, request, owner_ipc).await {
+                    if let Err(error) = execute_control(&mut wire_sink, &registry, &endpoints, request_id, request, access, &subs).await {
                         break Err(error);
                     }
                 }
-                Some(Ok(WireFrame::Wire(Wire::Subscribe {
+                (_, Some(Ok(WireFrame::Wire(Wire::Subscribe {
                     request_id,
                     target,
                     project: sub_project,
-                }))) => {
+                })))) => {
                     if let Err(e) = flush_delta(&mut wire_sink, &mut pending_delta).await {
                         break Err(e);
                     }
@@ -932,25 +1085,29 @@ async fn run_session_loop(params: SessionLoopParams) -> Result<(), String> {
                         break res;
                     }
                 }
-                Some(Ok(WireFrame::Wire(Wire::Unsubscribe { thread_id }))) => {
+                (_, Some(Ok(WireFrame::Wire(Wire::Unsubscribe { thread_id })))) => {
                     if let Err(e) = flush_delta(&mut wire_sink, &mut pending_delta).await {
                         break Err(e);
                     }
                     flush_deadline = None;
                     subs.unsubscribe(&thread_id);
                 }
-                Some(Ok(WireFrame::Wire(Wire::Request {
+                (_, Some(Ok(WireFrame::Wire(Wire::Request {
                     thread_id,
                     request: AgentRequest::EndThread,
-                }))) => {
+                })))) => {
                     if let Err(err) = handle_end_thread(&thread_id, &registry, &subs, &mut wire_sink).await {
                         break Err(err);
                     }
                 }
-                Some(Ok(WireFrame::Wire(Wire::Request { thread_id, request }))) => {
-                    forward_thread_request(&thread_id, request, &subs, &mut wire_sink).await;
+                (_, Some(Ok(WireFrame::Wire(Wire::Request { thread_id, request })))) => {
+                    if matches!(request, AgentRequest::ToggleSkill { .. }) && access != Access::Owner {
+                        send_error_with_code(&mut wire_sink, None, "skill changes require local IPC", Some("owner_ipc_required")).await?;
+                    } else {
+                        forward_thread_request(&thread_id, request, &subs, &mut wire_sink).await;
+                    }
                 }
-                Some(Ok(WireFrame::Undecodable { envelope, detail })) => {
+                (_, Some(Ok(WireFrame::Undecodable { envelope, detail }))) => {
                     tracing::warn!(
                         envelope = envelope.as_deref().unwrap_or("<none>"),
                         %detail,
@@ -958,11 +1115,11 @@ async fn run_session_loop(params: SessionLoopParams) -> Result<(), String> {
                     );
                     if let Err(e) = send_error_with_code(&mut wire_sink,None,"invalid client frame",Some("invalid_frame")).await {break Err(e);}
                 }
-                Some(Ok(WireFrame::Wire(_))) => {
+                (_, Some(Ok(WireFrame::Wire(_)))) => {
                     if let Err(e) = send_error_with_code(&mut wire_sink,None,"unexpected client frame",Some("invalid_frame")).await {break Err(e);}
                 }
-                Some(Err(e)) => tracing::warn!(error = %e, "nuo server: bad wire request"),
-                None => {
+                (_, Some(Err(e))) => tracing::warn!(error = %e, "nuo server: bad wire request"),
+                (_, None) => {
                     let _ = flush_delta(&mut wire_sink, &mut pending_delta).await;
                     break Ok(());
                 }
@@ -998,6 +1155,11 @@ where
         gate,
         endpoints,
     } = params;
+    let access = if token.as_ref().is_some_and(|t| !t.is_empty()) {
+        Access::Authenticated
+    } else {
+        Access::Anonymous
+    };
     // One handshake path for every TCP connection, token or not:
     // the callback is where browser-origin and Host validation live, and
     // those checks apply to unauthenticated loopback listeners too.
@@ -1033,7 +1195,7 @@ where
     .map_err(|e| format!("ws handshake: {e}"))?;
 
     let (wire_sink, wire_source) = websocket_split(ws_stream);
-    handle_wire_stream(wire_sink, wire_source, registry, gate, endpoints, false).await
+    handle_wire_stream(wire_sink, wire_source, registry, gate, endpoints, access).await
 }
 
 /// Send one server lifecycle / monitor stream frame.

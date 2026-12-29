@@ -26,6 +26,7 @@
 pub mod cli;
 pub mod mock;
 pub mod sandbox;
+pub(crate) mod streaming;
 
 pub use cli::{ChildGuard, Cli};
 pub use mock::MockProvider;
@@ -65,6 +66,19 @@ pub fn binary_path() -> Result<PathBuf> {
     probe_target_binary()
 }
 
+fn cli_root() -> PathBuf {
+    std::env::var_os("NUO_CLI_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let root = workspace_root();
+            root.with_file_name(if root.ends_with("nuo-server-local") {
+                "nuo-cli-local"
+            } else {
+                "nuo-cli"
+            })
+        })
+}
+
 /// Resolve `target/<profile>/nuo` from the running test executable's own path,
 /// accepting it only when it is **not older than the newest workspace source**.
 ///
@@ -84,15 +98,19 @@ fn probe_target_binary() -> Result<PathBuf> {
     // (`target/<profile>/build/<pkg>/<hash>/out`) and libtest's
     // (`target/<profile>/deps`) both sit under it.
     let mut candidate = None;
-    for ancestor in exe.ancestors().skip(1) {
-        let path = ancestor.join(name);
-        if path.is_file() {
-            candidate = Some(path.canonicalize().unwrap_or(path));
-            break;
+    // An explicit or local CLI checkout must win over stale shared targets.
+    if std::env::var_os("NUO_CLI_ROOT").is_none() && !workspace_root().ends_with("nuo-server-local")
+    {
+        for ancestor in exe.ancestors().skip(1) {
+            let path = ancestor.join(name);
+            if path.is_file() {
+                candidate = Some(path.canonicalize().unwrap_or(path));
+                break;
+            }
         }
     }
     if candidate.is_none() {
-        let sibling = workspace_root().join("../nuo-cli/target/debug").join(name);
+        let sibling = cli_root().join("target/debug").join(name);
         if sibling.is_file() {
             candidate = Some(sibling.canonicalize().unwrap_or(sibling));
         }
@@ -100,7 +118,7 @@ fn probe_target_binary() -> Result<PathBuf> {
     let Some(candidate) = candidate else {
         return Err(format!(
             "no `nuo` binary beside this test executable ({}); build it with \
-             `cargo build --manifest-path ../nuo-cli/Cargo.toml --bin nuo`, or enter E2E through \
+             `cargo build --locked --bin nuo` in the matching CLI checkout, or enter E2E through \
              `cargo nextest run --profile e2e` in the server workspace (its setup script exports \
              NUO_TEST_BIN)",
             exe.display()
@@ -120,7 +138,7 @@ fn probe_target_binary() -> Result<PathBuf> {
         return Err(format!(
             "the `nuo` binary at {} is stale: {source} is newer than it by {age}s, so the \
              binary does not correspond to the code under test. Rebuild it with \
-             `cargo build --manifest-path ../nuo-cli/Cargo.toml --bin nuo`, or enter E2E through \
+             `cargo build --locked --bin nuo` in the matching CLI checkout, or enter E2E through \
              `cargo nextest run --profile e2e` in the server workspace",
             candidate.display(),
             source = source.display()
@@ -149,7 +167,7 @@ fn newest_source() -> Option<(std::path::PathBuf, std::time::SystemTime)> {
         std::sync::OnceLock::new();
     NEWEST
         .get_or_init(|| {
-            let cli = workspace_root().join("../nuo-cli");
+            let cli = cli_root();
             let lib = workspace_root().join("../nuo-lib");
             let mut newest: Option<(std::path::PathBuf, std::time::SystemTime)> = None;
             let mut consider = |path: &std::path::Path| {
@@ -159,13 +177,14 @@ fn newest_source() -> Option<(std::path::PathBuf, std::time::SystemTime)> {
                     newest = Some((path.to_path_buf(), time));
                 }
             };
-            let mut stack = vec![cli.join("crates")];
-            for root in [&cli, &lib] {
-                consider(&root.join("Cargo.toml"));
-            }
+            let mut stack = vec![cli.join("crates"), cli.join("src")];
+            consider(&cli.join("Cargo.toml"));
             consider(&cli.join("Cargo.lock"));
-            for name in ["nuo-protocol", "nuo-host"] {
-                stack.push(lib.join("crates").join(name));
+            if std::env::var_os("NUO_CLI_ROOT").is_some() {
+                consider(&lib.join("Cargo.toml"));
+                for name in ["nuo-protocol", "nuo-host", "nuo-ui-view"] {
+                    stack.push(lib.join("crates").join(name));
+                }
             }
             while let Some(dir) = stack.pop() {
                 // Test-only trees: never compiled into the library or the binary.
@@ -255,3 +274,4 @@ pub fn eventually<T>(timeout: Duration, mut probe: impl FnMut() -> Option<T>) ->
         std::thread::sleep(Duration::from_millis(25));
     }
 }
+pub(crate) mod ws;

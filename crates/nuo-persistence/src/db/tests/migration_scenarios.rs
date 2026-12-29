@@ -597,3 +597,47 @@ fn v8_to_v9_purifies_catalog_and_converts_empty_workspace_to_null() {
         "v9 CHECK constraint must reject empty-string workspace_root"
     );
 }
+
+#[test]
+fn v13_to_v14_adds_validated_room_config_json_column() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    migrate_to_for_tests(&mut conn, 13).unwrap();
+
+    conn.execute_batch(
+        r#"
+        INSERT INTO threads(id, title, origin, created_at_ms, updated_at_ms)
+            VALUES('t-pre', 'Existing', 'trunk', 1000, 2000);
+        INSERT INTO thread_policies(thread_id, workspace_root, system_role, updated_at_ms)
+            VALUES('t-pre', '/repo/a', 'developer', 2000);
+        "#,
+    )
+    .unwrap();
+
+    migrate_schema(&mut conn).unwrap();
+
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT room_config_json FROM thread_policies WHERE thread_id = 't-pre'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(existing, None);
+
+    // Valid JSON persists cleanly.
+    conn.execute(
+        "UPDATE thread_policies SET room_config_json = ?1 WHERE thread_id = 't-pre'",
+        rusqlite::params![r#"{"members":[{"id":"developer","name":"Developer"},{"id":"philosophist","name":"Philosophist"}]}"#],
+    )
+    .unwrap();
+
+    // Malformed JSON is rejected by the CHECK constraint.
+    assert!(
+        conn.execute(
+            "UPDATE thread_policies SET room_config_json = '{not-json' WHERE thread_id = 't-pre'",
+            [],
+        )
+        .is_err(),
+        "v14 CHECK constraint must reject invalid JSON in room_config_json"
+    );
+}

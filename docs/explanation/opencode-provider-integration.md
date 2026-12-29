@@ -1,6 +1,6 @@
 # OpenCode Provider Integration
 
-OpenCode surfaces ship as independent Provider Plugin packages such as `nuo-provider-opencode-go`.
+OpenCode surfaces ship as independent extensions such as `nuo-ext-opencode-go` (package ID `opencode-go`).
 
 ## Package Responsibilities
 
@@ -20,9 +20,11 @@ state.
 
 ## Installation
 
+Run this example from `runnuo/workspace/nuo-server-local/` with `NUO_LIB` set to a [nuo-lib checkout with SDK 0.0.1](../dev/internals/plugins.md).
+
 ```bash
-(cd ../providers/opencode-go && python3 ../../nuo-lib/scripts/plugin.py build)
-nuo-server plugin install ../providers/opencode-go/dist/opencode-go
+(cd ../nuo-ext-opencode-go && python3 ../nuo-server-local/scripts/plugin.py build)
+nuo-server plugin install ../nuo-ext-opencode-go/dist/opencode-go
 nuo-server plugin approve provider opencode-go
 ```
 

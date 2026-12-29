@@ -120,9 +120,139 @@ pub fn effective_default_provider_id(config: &Config, stores: &Stores) -> String
     effective_default_connection_id(config, stores)
 }
 
+/// Configuration-only check. Do not instantiate a provider or fetch a catalog.
+pub fn default_route_check(config: &Config) -> nuo_protocol::plugin::readiness::DefaultRoute {
+    use nuo_protocol::plugin::readiness::DefaultRoute;
+    let stores = Stores::load();
+    let Some(connection) = stores
+        .connections
+        .effective_default(&config.default_connection)
+    else {
+        return DefaultRoute::NoConnection;
+    };
+    let entry = derive_entry(connection, &stores.inputs());
+    let Some(model) = active_model_id_for_entry(config, &entry, &ConnectionUsage::default()) else {
+        return DefaultRoute::NoModel;
+    };
+    let Some(channel) = entry.channels.iter().find(|c| c.model == model) else {
+        return DefaultRoute::NoModel;
+    };
+    if !channel.key_ready() {
+        return DefaultRoute::MissingCredential;
+    }
+    if !effective_availability(
+        connection,
+        &model,
+        channel.remote.as_ref(),
+        &stores.providers,
+    )
+    .0
+    .usable
+    {
+        return DefaultRoute::Unavailable;
+    }
+    DefaultRoute::Configured
+}
+
 pub fn build_routes() -> Vec<ProviderEntry> {
     let stores = Stores::load();
     derive_entries(&stores.connections, &stores.inputs())
+}
+
+/// Resolve one owner-approved destination. A picker may substitute a default
+/// channel. A scheduled prompt must never leave on such a substitution.
+pub fn workflow_channel(
+    route: &nuo_persistence::config::AppRoute,
+    connection: &nuo_persistence::connections::Connection,
+    inputs: &DerivationInputs<'_>,
+    rules: &[nuo_protocol::ModelAvailabilityRule],
+) -> Option<crate::catalog::Channel> {
+    if connection.name != route.connection
+        || connection.provider != route.provider
+        || connection.auth.is_negotiated()
+        || !route_models(connection, inputs.cache, inputs.providers).contains(&route.model)
+    {
+        return None;
+    }
+    let channel = derive_channel(connection, &route.model, inputs).ok()?;
+    let endpoint = nuo_protocol::ApiRoot::parse(&route.endpoint)
+        .ok()?
+        .append("chat/completions");
+    if channel.model != route.model
+        || !matches!(&channel.transport, crate::catalog::Transport::OpenAiChatCompletions { base_url, .. } if base_url == &endpoint)
+        || !channel.key_ready()
+        || !workflow_limits_cover_declarations(connection, inputs, &channel)
+        || channel.transport.headers().iter().any(|(k, _)| {
+            matches!(
+                k.trim().to_ascii_lowercase().as_str(),
+                "host"
+                    | "authorization"
+                    | "proxy-authorization"
+                    | "content-length"
+                    | "transfer-encoding"
+            )
+        })
+    {
+        return None;
+    }
+    // Interactive scope overrides cannot silently override an upstream
+    // account restriction on an unattended run.
+    let (availability, overridden) = effective_availability_with_rules(
+        connection,
+        &route.model,
+        channel.remote.as_ref(),
+        inputs.providers,
+        rules,
+    );
+    (availability.usable && !overridden).then_some(channel)
+}
+
+// Interactive settings may reduce a local working window. They cannot lower
+// a spending reservation: the remote service still accepts the larger size.
+// Require an actual declared window instead of the generic unknown-model size.
+fn workflow_limits_cover_declarations(
+    connection: &nuo_persistence::connections::Connection,
+    inputs: &DerivationInputs<'_>,
+    channel: &crate::catalog::Channel,
+) -> bool {
+    let model = &channel.model;
+    let remote = inputs.cache.remote_metadata_for(&connection.name, model);
+    let declared = inputs
+        .providers
+        .get(&connection.provider)
+        .and_then(|p| p.find_included(model));
+    let local = connection.models.find_included(model);
+    let baseline = crate::model_provider_spec(&connection.provider).and_then(|p| {
+        p.baselines
+            .iter()
+            .find(|m| m.id == model)
+            .map(|m| m.context_window)
+    });
+    let Some(context) = [
+        baseline,
+        remote.and_then(|m| m.context_window),
+        declared.and_then(|m| m.context_window),
+        local.and_then(|m| m.context_window),
+    ]
+    .into_iter()
+    .flatten()
+    .max() else {
+        return false;
+    };
+    let output = [
+        remote.and_then(|m| m.max_output_tokens),
+        declared.and_then(|m| m.max_output_tokens),
+        local.and_then(|m| m.max_output_tokens),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    let caps = channel.capabilities();
+    context > 0
+        && caps.context_window >= context
+        && caps
+            .max_output_tokens
+            .is_none_or(|size| size as usize >= output.map_or(context, |n| n as usize))
 }
 
 /// Effective provider plus resolved UI/wire tunings produced by routing one

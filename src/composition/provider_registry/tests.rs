@@ -14,6 +14,64 @@ fn fixture_specs() -> Vec<std::sync::Arc<ModelProviderSpec>> {
 }
 
 #[test]
+fn chat_credentials_recheck_revocation_and_installed_revision() {
+    use nuo_plugin_host::provider_plugins::{
+        ProviderPluginRegistry, approve_provider_plugin, deny_provider_plugin,
+    };
+    use nuo_protocol::{ProviderError, RetryDisposition, static_credential};
+
+    // Legacy provider aliases select the same installed package. They must
+    // not get the unrestricted source used for a user-declared endpoint.
+    init();
+    let source = static_credential("test-key");
+    for alias in ["google", "gemini"] {
+        let guarded = chat::bind(alias, source.clone());
+        assert!(!Arc::ptr_eq(&source, &guarded));
+    }
+    assert!(Arc::ptr_eq(
+        &source,
+        &chat::bind("uninstalled-example", source.clone())
+    ));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = nuo_persistence::db::PersistenceHandle::spawn(tmp.path().join("trust.db"), None);
+    let package = tmp.path().join("studio-chat");
+    std::fs::create_dir(&package).unwrap();
+    let load = |revision| {
+        std::fs::write(
+            package.join("provider.toml"),
+            format!("schema_version=1\nid='studio-chat'\nname='Studio Chat'\nroot_url='https://chat.example/v{revision}'\n"),
+        )
+        .unwrap();
+        ProviderPluginRegistry::load_from_dir(tmp.path())
+    };
+    let initial = load(1);
+    let plugin = &initial.plugins["studio-chat"];
+    let spec = nuo_model_routing::model_provider_spec_from_manifest(&plugin.manifest).unwrap();
+    let capture =
+        |registry| chat::ChatCredentials::capture(&spec, registry, static_credential("test-key"));
+    let pinned = capture(&initial);
+    pinned.authorize(&db, &initial).unwrap();
+    deny_provider_plugin(&db, plugin).unwrap();
+    let refusal = pinned.authorize(&db, &initial).unwrap_err();
+    assert_eq!(refusal, "provider plugin revoked");
+    assert_eq!(
+        ProviderError::authentication("echo-demo", refusal).retry_disposition(),
+        RetryDisposition::Never
+    );
+    approve_provider_plugin(&db, plugin, 100).unwrap();
+    pinned.authorize(&db, &initial).unwrap();
+    let next = load(2);
+    assert!(pinned.authorize(&db, &next).is_err());
+    assert!(capture(&next).authorize(&db, &next).is_err());
+    assert!(
+        pinned
+            .authorize(&db, &ProviderPluginRegistry::default())
+            .is_err()
+    );
+}
+
+#[test]
 fn installed_provider_specs_have_unique_nonempty_ids_and_resolve() {
     let specs = fixture_specs();
     assert!(!specs.is_empty(), "fixture catalog must expose specs");
@@ -247,14 +305,16 @@ fn openai_channel_without_override_defaults_effort_on_the_wire() {
         retry_profile: nuo_protocol::RetryProfile::Standard,
         prompt_cache: nuo_protocol::PromptCacheCapabilities::unsupported(),
     };
-    let provider = build_provider_for_channel(&channel, "glm-coding-cn", "glm-coding-cn", None);
+    let provider =
+        build_provider_for_channel(&channel, "glm-coding-plan-cn", "glm-coding-plan-cn", None);
     assert_eq!(provider.effort(), Some(nuo_protocol::Effort::High));
 
     // A user choice is a tuning on the channel, so overriding it must take
     // effect without touching the transport at all.
     let mut pinned = channel;
     pinned.tunings.set_effort(Some(nuo_protocol::Effort::Low));
-    let provider = build_provider_for_channel(&pinned, "glm-coding-cn", "glm-coding-cn", None);
+    let provider =
+        build_provider_for_channel(&pinned, "glm-coding-plan-cn", "glm-coding-plan-cn", None);
     assert_eq!(provider.effort(), Some(nuo_protocol::Effort::Low));
 }
 
@@ -456,7 +516,7 @@ fn unstated_responses_storage_replays_the_full_context() {
             nuo_protocol::ResponsesState::Stored,
             nuo_protocol::OpenAiResponsesDialect::PlaintextReasoning,
         ),
-        "deepseek",
+        "deepseek-api",
         "deepseek",
         None,
     );

@@ -34,4 +34,4 @@ instructions through the trust gate. Plugin scaffolding stays under
 `nuo-server plugin init`. Supervisor registration and lifecycle belong to
 the deployment scripts under `scripts/dev/` and the OS supervisor.
 
-See [local verification](local-verification.md) for fixture ownership and process tests.
+See [local verification](guides/local-verification.md) for fixture ownership and process tests.

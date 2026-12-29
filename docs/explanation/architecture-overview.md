@@ -23,7 +23,7 @@
 
 ## Boundaries That Matter
 
-- **Wire boundary**: clients require Wire 50. Product versions are diagnostic metadata.
+- **Wire boundary**. Clients require Wire 54. Product versions are diagnostic metadata.
   Each subscription owns one event forwarder and a human availability guard.
 - **Composition** lives in the root package. The daemon owns process lifetime
   and injects the concrete provider and tool implementations. Session hosting
@@ -34,7 +34,7 @@
 - **Wire** connection admission, framing, health checks and discovery live in
   `nuo-wire-server`. The application binds requests to hosted threads.
 - **Security**: the server verifies project content against stored grants and supplies its tool policy to the synchronous gates in `nuo-authorization`.
-- **Workspace ownership**: workspaces are co-located with `nuo-server`. The server is the sole authority over workspace paths, project asset discovery (`.nuo/skills/`, `.nuo/mcp.json`, rules, hooks), and trust attestation. Any client-supplied workspace path must be an absolute directory path on the server; omitted paths create unbound sessions rather than guessing the daemon's working directory.
+- **Workspace ownership**: workspaces are co-located with `nuo-server`. The server is the sole authority over workspace paths, project asset discovery (`.nuo/skills/`, `.agents/skills/`, `.nuo/mcp.json`, rules, hooks), and trust attestation. Any client-supplied workspace path must be an absolute directory path on the server; omitted paths create unbound sessions rather than guessing the daemon's working directory.
 - **Persistence**: durable thread state and projections are owned by
   `nuo-persistence`; the server never duplicates storage logic.
 - **Plugins**: `nuo_plugin_host` owns package validation, digesting, admission,
@@ -100,5 +100,4 @@ files and catalog caches are never imported into these records.
 
 - [Wire Protocol Reference](../reference/wire-protocol.md)
 - [Security Model](security-model.md)
-- [Subsystem Boundaries](../dev/subsystems.md)
 - [Architectural Decision Records](../adr/README.md)

@@ -59,7 +59,7 @@ pub(crate) fn mark_deleted(writer: &PersistenceHandle, session_id: &str) {
         .unwrap_or_else(|e| e.into_inner())
         .insert(session_id.to_owned());
 }
-fn is_deleted(writer: &PersistenceHandle, session_id: &str) -> bool {
+pub(super) fn is_deleted(writer: &PersistenceHandle, session_id: &str) -> bool {
     writer
         .deleted_threads
         .lock()

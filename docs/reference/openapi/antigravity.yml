@@ -1,6 +1,6 @@
 # OpenAPI 3.1 reference for the Google Antigravity (Cloud Code) v1internal surface,
 # reverse engineered from Google Antigravity CLI (`agy`) 1.5.12
-# (/home/ming/.local/bin/agy, stripped Go ELF, 269,443,784 bytes,
+# (~/.local/bin/agy, stripped Go ELF, 269,443,784 bytes,
 # sha256 94104f028e6962fa2f71d393a7ae27d835ceba1c4898422a103e22c6a5fd6828)
 # and live-verified against a real consumer (Google One) account.
 #
@@ -156,7 +156,7 @@
 # surface is the entity suffix itself.
 #
 # Consumers: the implementer maintaining the `antigravity` channel in
-# Nuo (providers/google-antigravity package). This file never encodes code
+# Nuo (nuo-ext-antigravity package). This file never encodes code
 # decisions — it states the contract exactly as the endpoint enforces it.
 #
 # Method note: `agy` was run under an intercepting HTTPS proxy with a locally
@@ -2245,7 +2245,7 @@ x-network-fingerprint:
     tlsProfileStream: netune::Preset::AntigravityCliStream ("antigravity-cli-stream")
     http2Fingerprint: netune_http2::H2Fingerprint::go() ("go-nethttp", paired via H2Registry::default_for_tls)
     selection: >-
-      providers/google-antigravity stamps the unary profile
+      nuo-ext-antigravity stamps the unary profile
       (`antigravity_tls_profile(is_stream)` resolves to it for both lanes
       since the decrypted 1.5.12 capture) on every Cloud Code inference,
       retry, loadCodeAssist, onboardUser, retrieveUserQuotaSummary and

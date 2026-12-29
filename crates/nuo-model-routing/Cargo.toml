@@ -10,7 +10,6 @@ license.workspace = true
 nuo-persistence.workspace = true
 glob.workspace = true
 http.workspace = true
-netune.workspace = true
 nuo-protocol.workspace = true
 nuo-host.workspace = true
 nuo-model-wire.workspace = true

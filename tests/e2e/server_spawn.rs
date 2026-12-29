@@ -128,6 +128,7 @@ async fn host_thread(
     )));
     registry
         .host(HostedThread {
+            spawn: None,
             workspace_root: Some(project.to_path_buf()),
             human_channel: Default::default(),
             security: Arc::new(
@@ -304,7 +305,7 @@ async fn thread_ls_and_rm_are_role_scoped_and_durable() {
     let project = tmp.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
     // The plugin id must not collide with a built-in role id or a /role
-    // subcommand; `RolePluginManifest::validate` rejects reserved ids.
+    // subcommand; `AgentDefinitionManifest::validate` rejects reserved ids.
     let reviewer_role_dir = home
         .join("nuo-server")
         .join("config")

@@ -146,6 +146,7 @@ impl ThreadSession {
     /// decision history is cleared — the caller asserts the window is the
     /// whole truth.
     pub async fn replace_messages(&self, messages: Vec<Message>) -> Result<(), String> {
+        let _gate = self.persist_gate.lock().await;
         let (data, children, undo, should_persist) = {
             let mut state = self.state.lock().await;
             let undo = SessionUndo::replacing(&state);
@@ -184,6 +185,7 @@ impl ThreadSession {
     where
         F: FnOnce(&mut Vec<nuo_protocol::CommandRecord>),
     {
+        let _gate = self.persist_gate.lock().await;
         enum Action {
             Noop,
             Append {
@@ -269,13 +271,21 @@ impl ThreadSession {
     /// prior entries, clearing `ThreadData::graph`, or emitting
     /// `SaveMode::FullRewrite`.
     pub async fn commit_turn(&self, commit: CommitTurn<'_>) -> Result<u64, String> {
+        let _gate = self.persist_gate.lock().await;
         let guard = crate::db::CommitGuard {
             operation_id: commit.operation_id.clone(),
             expected_revision: commit.expected_revision,
         };
         let (data, mode, children, usage_upserts, undo) = {
             let mut state = self.state.lock().await;
-            let undo = SessionUndo::appending(&state);
+            let mut undo = SessionUndo::appending(&state);
+            // Validate before changing the transcript or the round counter.
+            let usage_upserts = state
+                .data
+                .stage_usage(commit.usage_records, &mut undo.usage)?;
+            if !usage_upserts.is_empty() {
+                state.data.updated_at = unix_timestamp();
+            }
 
             // 1. Append newly produced messages onto the durable transcript.
             let old_entries_len = state.data.transcript.entries.len();
@@ -315,48 +325,7 @@ impl ThreadSession {
                 state.data.updated_at = unix_timestamp();
             }
 
-            // 3. Usage records — upsert only the records that changed. The
-            // durable ledger lives in its own key-addressed table, so the
-            // changed records ride to the save as upserts; the
-            // in-memory mirror feeds the token ledger.
-            let mut usage_upserts: Vec<nuo_protocol::RequestUsageRecord> = Vec::new();
-            if !commit.usage_records.is_empty() {
-                if commit
-                    .usage_records
-                    .iter()
-                    .any(|record| record.key.session_id != state.data.id)
-                {
-                    return Err("request usage record belongs to another session".to_string());
-                }
-                let mut index: std::collections::HashMap<nuo_protocol::RequestUsageKey, usize> =
-                    state
-                        .data
-                        .request_usage_records
-                        .iter()
-                        .enumerate()
-                        .map(|(i, record)| (record.key.clone(), i))
-                        .collect();
-                for record in commit.usage_records {
-                    match index.get(&record.key) {
-                        Some(&i) => {
-                            if state.data.request_usage_records[i] != *record {
-                                state.data.request_usage_records[i] = record.clone();
-                                usage_upserts.push(record.clone());
-                                state.data.updated_at = unix_timestamp();
-                            }
-                        }
-                        None => {
-                            index
-                                .insert(record.key.clone(), state.data.request_usage_records.len());
-                            state.data.request_usage_records.push(record.clone());
-                            usage_upserts.push(record.clone());
-                            state.data.updated_at = unix_timestamp();
-                        }
-                    }
-                }
-            }
-
-            // 4. Retry point (None = untouched, Some(None) = clear, Some(Some(point)) = arm).
+            // 3. Retry point (None = untouched, Some(None) = clear, Some(Some(point)) = arm).
             if let Some(target) = commit.retry_point {
                 match target {
                     Some(point) => {
@@ -374,7 +343,7 @@ impl ThreadSession {
                 }
             }
 
-            // 5. Round interrupt.
+            // 4. Round interrupt.
             if let Some(record) = commit.round_interrupt {
                 let already = state.data.round_interrupts.iter().any(|existing| {
                     existing.reason == record.reason && existing.round == record.round
@@ -385,43 +354,25 @@ impl ThreadSession {
                 }
             }
 
-            // 6. Round completion summary ( `[INV-TRACE-03]`): upsert by
-            // `summary.round` so a resumed `/retry` overwrites its own round slot
-            // cleanly and summaries stay sorted ascending by round.
+            // 5. Keep the completion and the turn in the same commit.
             if let Some(summary) = commit.round_summary
                 && summary.round > 0
+                && let Some(change) = state.data.upsert_summary(summary)
             {
-                match state
-                    .data
-                    .round_summaries
-                    .iter_mut()
-                    .find(|existing| existing.round == summary.round)
-                {
-                    Some(existing) => {
-                        if *existing != summary {
-                            *existing = summary;
-                            state.data.updated_at = unix_timestamp();
-                        }
-                    }
-                    None => {
-                        state.data.round_summaries.push(summary);
-                        state.data.round_summaries.sort_by_key(|s| s.round);
-                        state.data.updated_at = unix_timestamp();
-                    }
-                }
+                undo.round_summary = Some(change);
+                state.data.updated_at = unix_timestamp();
             }
 
             state.defer_persist = false;
-            let (data, mode) = if old_entries_len == state.data.transcript.entries.len() {
-                (
-                    state.data.clone_metadata_without_history(),
-                    crate::db::SaveMode::MetadataOnly,
-                )
+            let mut data = state.data.clone_metadata_without_history();
+            if undo.round_summary.is_some() {
+                data.round_summaries.extend(commit.round_summary);
+            }
+            let mode = if old_entries_len == state.data.transcript.entries.len() {
+                JournalWrite::Metadata
             } else {
-                let mut delta = state.data.clone_metadata_without_history();
-                delta.transcript.entries =
-                    state.data.transcript.entries[old_entries_len..].to_vec();
-                (delta, crate::db::SaveMode::Delta)
+                data.transcript.entries = state.data.transcript.entries[old_entries_len..].to_vec();
+                JournalWrite::Delta
             };
             (data, mode, children, usage_upserts, undo)
         };
@@ -440,41 +391,27 @@ impl ThreadSession {
     /// signal (which this clears). Idempotent: once reclassified in memory, a
     /// second call finds nothing to settle.
     pub async fn settle_abandoned_attempts(&self) -> Result<usize, String> {
+        let _gate = self.persist_gate.lock().await;
         use nuo_protocol::{RequestUsageSource, RequestUsageStatus};
-        let (data, settled, undo): (
-            ThreadData,
-            Vec<nuo_protocol::RequestUsageRecord>,
-            SessionUndo,
-        ) = {
-            let mut state = self.state.lock().await;
-            let undo = SessionUndo::appending(&state);
-            let mut settled = Vec::new();
-            for record in state.data.request_usage_records.iter_mut() {
-                if record.status == RequestUsageStatus::InFlight {
-                    record.status = RequestUsageStatus::Abandoned;
-                    record.source = RequestUsageSource::Estimated;
-                    record.prompt_tokens = record.projected_prompt_tokens.max(0);
-                    record.total_tokens = record.prompt_tokens;
-                    settled.push(record.clone());
-                }
-            }
-            if settled.is_empty() {
-                return Ok(0);
-            }
-            state.data.updated_at = unix_timestamp();
-            state.defer_persist = false;
-            (state.data.clone_metadata_without_history(), settled, undo)
-        };
-        let count = settled.len();
-        self.persist_with_mode_guarded(
-            data,
-            crate::db::SaveMode::MetadataOnly,
-            settled,
-            crate::db::CommitGuard::default(),
-            undo,
-        )
-        .await?;
-        Ok(count)
+        let settled: Vec<_> = self
+            .state
+            .lock()
+            .await
+            .data
+            .request_usage_records
+            .records()
+            .iter()
+            .filter(|record| record.status == RequestUsageStatus::InFlight)
+            .cloned()
+            .map(|mut record| {
+                record.status = RequestUsageStatus::Abandoned;
+                record.source = RequestUsageSource::Estimated;
+                record.prompt_tokens = record.projected_prompt_tokens.max(0);
+                record.total_tokens = record.prompt_tokens;
+                record
+            })
+            .collect();
+        self.checkpoint_usage(&settled).await
     }
 
     /// Durably record a model-context projection (tool-output prune or media
@@ -490,6 +427,7 @@ impl ThreadSession {
         &self,
         result: ContextProjectionResult,
     ) -> Result<(), String> {
+        let _gate = self.persist_gate.lock().await;
         let delta_and_undo: Option<(ThreadData, SessionUndo)> = {
             let mut state = self.state.lock().await;
             let undo = SessionUndo::appending(&state);
@@ -592,7 +530,7 @@ impl ThreadSession {
         if let Some((delta, undo)) = delta_and_undo {
             self.persist_with_mode_guarded(
                 delta,
-                crate::db::SaveMode::Delta,
+                JournalWrite::Delta,
                 Vec::new(),
                 crate::db::CommitGuard::default(),
                 undo,
@@ -610,6 +548,7 @@ impl ThreadSession {
         target: ForkTarget,
         name: impl Into<String>,
     ) -> Result<nuo_protocol::BranchId, String> {
+        let _gate = self.persist_gate.lock().await;
         let (data, id, undo) = {
             let mut state = self.state.lock().await;
             let undo = SessionUndo::replacing(&state);
@@ -701,6 +640,7 @@ impl ThreadSession {
         name: impl Into<String>,
         from: Option<nuo_protocol::FactId>,
     ) -> Result<nuo_protocol::BranchId, String> {
+        let _gate = self.persist_gate.lock().await;
         let (data, id, undo) = {
             let mut state = self.state.lock().await;
             let undo = SessionUndo::replacing(&state);
@@ -740,6 +680,7 @@ impl ThreadSession {
     /// transcript it projects commit atomically, and the derived SQLite view
     /// materialises both from the same snapshot.
     pub async fn switch_branch(&self, branch: nuo_protocol::BranchId) -> Result<(), String> {
+        let _gate = self.persist_gate.lock().await;
         let (data, undo) = {
             let mut state = self.state.lock().await;
             let undo = SessionUndo::replacing(&state);
@@ -762,6 +703,7 @@ impl ThreadSession {
 
     /// Delete a branch cursor. Facts remain while another branch reaches them.
     pub async fn delete_branch(&self, branch: nuo_protocol::BranchId) -> Result<(), String> {
+        let _gate = self.persist_gate.lock().await;
         let (data, undo) = {
             let mut state = self.state.lock().await;
             let undo = SessionUndo::replacing(&state);
@@ -787,6 +729,7 @@ impl ThreadSession {
     /// Replace the in-memory transcript with `thread`'s projection and persist
     /// the whole session (transcript, cursors, working state) as one frame.
     pub async fn commit_thread(&self, thread: &nuo_protocol::Thread) -> Result<u64, String> {
+        let _gate = self.persist_gate.lock().await;
         let (data, revision, undo) = {
             let mut state = self.state.lock().await;
             let undo = SessionUndo::replacing(&state);

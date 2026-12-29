@@ -30,15 +30,8 @@
 //! - **Google native**: `GET {base}/v1beta/models`, `x-goog-api-key: <key>`,
 //!   body `{models: [{name: "models/<id>", supportedGenerationMethods: […]}, …]}`
 //!   — only `generateContent`-capable text models are kept.
-//! - **Google Antigravity (cloudcode)**: `POST {base}/v1internal:fetchAvailableModels`,
-//!   bearer `Authorization` when a key is set — a distinct scheme from the
-//!   Google native surface (see [`CatalogShape::GoogleCloudCode`]).
-//! - **ChatGPT Codex**: `GET {base}/backend-api/codex/models` with
-//!   `client_version` + `originator` headers.
-//! - **OpenCode Console**: `GET {root}/api/config` with bearer session token +
-//!   `x-org-id` workspace header; body `{config: {provider: {opencode:
-//!   {npm, models}}}}`, where each model may override its wire (`provider.npm`)
-//!   and inference root (`provider.api`).
+//!
+//! Provider plugins own nonstandard catalog endpoints and response schemas.
 //!
 //! ## Endpoint derivation
 //!

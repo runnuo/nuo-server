@@ -7,6 +7,8 @@ license.workspace = true
 
 publish = false
 [dependencies]
+netune-egress.workspace = true
+url.workspace = true
 nuo-trust.workspace = true
 nuo-authorization = { workspace = true }
 nuo-protocol = { workspace = true }
@@ -18,6 +20,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 toml = { workspace = true }
 uuid = { workspace = true }
 sha2 = { workspace = true }
+jiff.workspace = true
 tracing = { workspace = true }
 crc32c = "0.6"
 hex = { workspace = true }

@@ -315,32 +315,16 @@ impl ThreadRegistry {
         };
 
         if let Some(ref manifest) = manifest {
-            let role_identity = manifest.identity.clone();
-            let mut role = nuo_protocol::AgentRoleProfile::with_identity(
-                manifest.role_id.clone(),
-                role_identity.clone(),
-            );
-            role.tools = nuo_protocol::ToolSelection::from_allowlist(&manifest.tools);
-            role.admit_mcp = manifest.admit_mcp.clone();
-            role.permissions = manifest.permissions.clone();
-            identity = role_identity;
-            preset = role;
+            preset = AgentDefinition::from_manifest(manifest);
+            identity = preset.identity.clone();
         } else if let Some(role_id) = role_id.as_deref() {
-            if let Some(plugin) = nuo_plugin_host::roles::RolePluginRegistry::load_one(role_id) {
+            if let Some(plugin) = nuo_plugin_host::roles::AgentDefinitionRegistry::load_one(role_id)
+            {
                 manifest = Some(nuo_plugin_host::roles::manifest_for_plugin(&plugin));
-                let role_identity = plugin.identity();
-                let mut role = nuo_protocol::AgentRoleProfile::with_identity(
-                    plugin.manifest.id.clone(),
-                    role_identity.clone(),
-                );
-                role.tools = nuo_protocol::ToolSelection::from_allowlist(
-                    &plugin.manifest.capabilities.tools,
-                );
-                role.permissions = plugin.manifest.permissions.clone();
-                identity = role_identity;
-                preset = role;
-            } else if let Some(builtin) = nuo_protocol::MainAgentRole::parse(role_id) {
-                let role = nuo_protocol::AgentRoleProfile::from_role(builtin, &identity);
+                preset = AgentDefinition::from_plugin(&plugin);
+                identity = preset.identity.clone();
+            } else if let Some(builtin) = nuo_protocol::AgentSelection::parse(role_id) {
+                let role = nuo_protocol::AgentDefinition::from_selection(builtin, &identity);
                 identity = role.identity.clone();
                 preset = role;
             } else {
@@ -351,8 +335,7 @@ impl ThreadRegistry {
             }
         }
         let workspace_root = workspace.as_ref().map(|binding| binding.root.clone());
-        // The session's lifetime token: shared by the build task and the
-        // background `/schedule` scheduler inside the assemble.
+        // The builder, live driver and any hosted work share this lifetime.
         let cancel = CancellationToken::new();
         // Per-session channel accounting — attach/detach on the
         // WS layer keeps this fresh; the agent reads it live.
@@ -416,6 +399,7 @@ impl ThreadRegistry {
         };
         let pending = Arc::new(PendingSession {
             id: session_id.clone(),
+            spawn: Default::default(),
             workspace_root: workspace_root.clone(),
             role: role_id.clone().unwrap_or_else(|| "developer".to_string()),
             events: events_tx,
@@ -570,35 +554,25 @@ impl ThreadRegistry {
         }
         let session = boot.session.clone();
         let session_id = session.id().await;
-        // Mesh registration: the session's master joins the server
-        // mesh at `session/<id>`, parented to the Hypervisor. Failure is not
-        // session-fatal (mesh delivery is fail-open observability), so a
-        // duplicate registration simply replaces the mailbox.
-        let mailbox_handle = self
-            .register_session_mailbox(&session_id, &pending.events, &pending.cancel)
-            .await;
-        // step 8 / wire ACP collaboration tools into the
-        // live agent through its dynamic-tool sink (the same seam MCP uses).
-        #[cfg(feature = "collaboration")]
-        {
-            if let (Ok(addr), Some(mailbox)) = (
-                crate::acp::AgentAddress::parse(&format!("agent://local/session/{session_id}")),
-                mailbox_handle,
-            ) {
-                let ctx = Arc::new(crate::acp::AcpToolContext::for_fabric(
-                    addr,
-                    self.fabric.clone(),
-                    mailbox,
-                    std::time::Duration::from_secs(120),
-                ));
-                let acp_tools = crate::acp::create_acp_tools(ctx);
-                boot.agent.dynamic_tool_sink().replace("acp", acp_tools);
-            }
-        }
-        #[cfg(not(feature = "collaboration"))]
-        {
-            let _ = mailbox_handle;
-        }
+        let spawn = self
+            .register_spawn(
+                &pending,
+                boot.spawn,
+                &boot.initial_collaboration,
+                session.persistence(),
+            )
+            .await?;
+        self.register_session_mailbox(
+            &session_id,
+            &pending.events,
+            &pending.cancel,
+            Some(SessionParticipant {
+                agent: &boot.agent,
+                provider: boot.driver.ctx.provider_holder.clone(),
+                workspace: pending.workspace_root.as_deref(),
+            }),
+        )
+        .await;
         let req_tx = boot.req_tx.clone();
         let command_catalog = boot.command_catalog.clone();
         let events_tx = pending.events.clone();
@@ -733,6 +707,7 @@ impl ThreadRegistry {
             }
         });
         let hosted = Arc::new(HostedThread {
+            spawn: Some(spawn),
             workspace_root: pending.workspace_root.clone(),
             human_channel: pending.human_channel.clone(),
             security: boot.security.clone(),

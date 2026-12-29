@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use nuo_agent::{CatalogMaintenance, KernelHost, RoleCatalog};
 use nuo_agent_tools::memory::{RecalledMemory, RoleMemory};
-use nuo_plugin_host::roles::RolePluginRegistry;
-use nuo_protocol::ResolvedRolePlugin;
+use nuo_plugin_host::roles::AgentDefinitionRegistry;
+use nuo_protocol::ResolvedAgentDefinition;
 
 /// Role plugin packages from `$XDG_CONFIG_HOME/nuo-server/roles/<id>/role.toml`.
 #[derive(Default)]
@@ -25,8 +25,8 @@ impl ProductRoles {
 }
 
 impl RoleCatalog for ProductRoles {
-    fn declaration(&self, role: &str) -> Option<ResolvedRolePlugin> {
-        RolePluginRegistry::load_one(role)
+    fn declaration(&self, role: &str) -> Option<ResolvedAgentDefinition> {
+        AgentDefinitionRegistry::load_one(role)
     }
 }
 
@@ -69,7 +69,7 @@ impl RoleMemory for ProductRoleMemory {
         let query = query.to_owned();
         let reinforce = m
             .memory
-            .is_some_and(|p| p.write == nuo_protocol::RoleMemoryWrite::Turn);
+            .is_some_and(|p| p.write == nuo_protocol::AgentMemoryWrite::Turn);
         tokio::task::spawn_blocking(move || self.lookup(&key, &query, limit, reinforce))
             .await
             .map_err(|e| e.to_string())?

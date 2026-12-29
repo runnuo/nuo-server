@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use super::McpConnectionStatus;
+use super::McpServerState;
 use nuo_persistence::config::McpServerConfig;
 use nuo_tool_sdk::DynamicToolSink;
 use nuo_tool_sdk::Tool;
@@ -40,7 +40,29 @@ struct McpEntry {
     name: String,
     server: Option<Arc<McpServer>>,
     tools: Vec<Arc<dyn Tool>>,
-    status: McpConnectionStatus,
+    status: McpServerState,
+}
+
+impl McpEntry {
+    fn initial_status(enabled: bool) -> McpServerState {
+        if enabled {
+            McpServerState::Connecting
+        } else {
+            McpServerState::Disabled
+        }
+    }
+
+    /// A failed discovery must drop the connection too. Otherwise enabling
+    /// the server becomes a no-op and old adapters can keep using its handle.
+    fn update(&mut self, tools: Vec<Arc<dyn Tool>>, status: McpServerState) {
+        if status != McpServerState::Connected
+            && let Some(server) = self.server.take()
+        {
+            server.retire();
+        }
+        self.tools = tools;
+        self.status = status;
+    }
 }
 
 /// Outcome of [`McpRuntime::reconfigure`] — what the diff did, surfaced to the
@@ -72,16 +94,17 @@ pub struct McpRuntime {
     /// Synchronously-readable status table (name → status, name-sorted), kept in
     /// step with `entries`. The session-context snapshot is built from a sync
     /// context, so it reads this rather than the async `entries` mutex.
-    statuses: RwLock<Vec<(String, McpConnectionStatus)>>,
+    statuses: RwLock<Vec<(String, McpServerState)>>,
     /// Connector-neutral publication port implemented by the consuming agent.
     sink: Arc<dyn DynamicToolSink>,
     /// Server names whose catalog changed. The worker coalesces bursts and
     /// reconnects only the affected server.
-    change_tx: mpsc::UnboundedSender<String>,
+    changes: Arc<std::sync::Mutex<HashSet<String>>>,
+    change_tx: mpsc::Sender<()>,
     /// Taken by [`Self::spawn_list_change_worker`] exactly once. Keeping it in
     /// the runtime until then means a notification arriving before the worker
     /// starts is buffered rather than dropped.
-    change_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<String>>>,
+    change_rx: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl McpRuntime {
@@ -106,28 +129,23 @@ impl McpRuntime {
             .map(|name| McpEntry {
                 server: None,
                 tools: Vec::new(),
-                status: if configs[name].enabled {
-                    McpConnectionStatus::Connecting
-                } else {
-                    McpConnectionStatus::Disabled
-                },
+                status: McpEntry::initial_status(configs[name].enabled),
                 name: name.clone(),
             })
             .collect();
         // Seed the sync status table directly from the initial entries — no
         // background task has touched it yet, so there is nothing to lock.
-        let statuses: Vec<(String, McpConnectionStatus)> = entries
-            .iter()
-            .map(|e| (e.name.clone(), e.status.clone()))
-            .collect();
+        let statuses: Vec<(String, McpServerState)> =
+            entries.iter().map(|e| (e.name.clone(), e.status)).collect();
 
-        let (change_tx, change_rx) = mpsc::unbounded_channel();
+        let (change_tx, change_rx) = mpsc::channel(1);
         let runtime = Self {
             security,
             configs: RwLock::new(configs),
             entries: Mutex::new(entries),
             statuses: RwLock::new(statuses),
             sink,
+            changes: Arc::default(),
             change_tx,
             change_rx: std::sync::Mutex::new(Some(change_rx)),
         };
@@ -144,11 +162,18 @@ impl McpRuntime {
 
     /// A name-sorted snapshot of every configured server's connection status,
     /// readable synchronously (for the session-context snapshot).
-    pub fn statuses_snapshot(&self) -> Vec<(String, McpConnectionStatus)> {
-        self.statuses
-            .read()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+    pub fn statuses_snapshot(&self) -> Vec<(String, McpServerState)> {
+        self.with_statuses(|statuses| statuses.to_vec())
+    }
+
+    /// Read the installed tools and statuses in a single publication. The
+    /// callback must be synchronous. Network I/O never holds this lock.
+    pub(crate) fn with_statuses<T>(
+        &self,
+        read: impl FnOnce(&[(String, McpServerState)]) -> T,
+    ) -> T {
+        let statuses = self.statuses.read().unwrap_or_else(|e| e.into_inner());
+        read(&statuses)
     }
 
     /// Enable or disable one server for the live session. Enabling connects it
@@ -156,6 +181,7 @@ impl McpRuntime {
     /// closes the connection. Returns `Ok(())` once applied, or `Err` when the
     /// name is not configured.
     pub async fn set_enabled(&self, name: &str, enabled: bool) -> Result<(), String> {
+        let mut entries = self.entries.lock().await;
         let Some(config) = self
             .configs
             .read()
@@ -165,7 +191,6 @@ impl McpRuntime {
         else {
             return Err(format!("MCP server '{name}' is not configured."));
         };
-        let mut entries = self.entries.lock().await;
         let Some(entry) = entries.iter_mut().find(|e| e.name == name) else {
             return Err(format!("MCP server '{name}' is not configured."));
         };
@@ -176,10 +201,7 @@ impl McpRuntime {
             }
             *entry = connect_entry(name.to_string(), &config, &self.security).await;
         } else {
-            // Dropping the handle kills the child process (kill_on_drop).
-            entry.server = None;
-            entry.tools.clear();
-            entry.status = McpConnectionStatus::Disabled;
+            entry.update(Vec::new(), McpServerState::Disabled);
         }
         if let Some(server) = &entry.server {
             self.attach_notifications(name, server).await;
@@ -192,6 +214,7 @@ impl McpRuntime {
     /// its tools. A no-op for a disabled server. Returns `Err` when the name is
     /// not configured.
     pub async fn reconnect(&self, name: &str) -> Result<(), String> {
+        let mut entries = self.entries.lock().await;
         let Some(config) = self
             .configs
             .read()
@@ -201,19 +224,17 @@ impl McpRuntime {
         else {
             return Err(format!("MCP server '{name}' is not configured."));
         };
-        let mut entries = self.entries.lock().await;
         let Some(entry) = entries.iter_mut().find(|e| e.name == name) else {
             return Err(format!("MCP server '{name}' is not configured."));
         };
-        if matches!(entry.status, McpConnectionStatus::Disabled) {
+        if entry.status == McpServerState::Disabled {
             return Ok(());
         }
         match &entry.server {
             // Connected: reset + re-discover through the existing handle.
             Some(server) => {
                 let (tools, status) = reconnect_server(server).await;
-                entry.tools = tools;
-                entry.status = status;
+                entry.update(tools, status);
             }
             // Failed earlier (no live handle): try a fresh connect.
             None => *entry = connect_entry(name.to_string(), &config, &self.security).await,
@@ -227,8 +248,9 @@ impl McpRuntime {
 
     /// Re-discover one server's tools over its existing connection, falling
     /// back to a reset+reconnect only if the live request fails. This is what a
-    /// `tools/list_changed` or `resources/list_changed` notification drives.
+    /// tools, resources or prompts list-change notification drives.
     pub async fn refresh_catalog(&self, name: &str) -> Result<(), String> {
+        let mut entries = self.entries.lock().await;
         let Some(config) = self
             .configs
             .read()
@@ -238,24 +260,22 @@ impl McpRuntime {
         else {
             return Err(format!("MCP server '{name}' is not configured."));
         };
-        let mut entries = self.entries.lock().await;
         let Some(entry) = entries.iter_mut().find(|e| e.name == name) else {
             return Err(format!("MCP server '{name}' is not configured."));
         };
-        if matches!(entry.status, McpConnectionStatus::Disabled) {
+        if entry.status == McpServerState::Disabled {
             return Ok(());
         }
         match &entry.server {
             Some(server) => {
                 let (mut tools, mut status) = refresh_server_tools(server).await;
-                if matches!(status, McpConnectionStatus::Failed(_)) {
+                if matches!(status, McpServerState::Failed(_)) {
                     // The existing connection is unusable; recover once with a
                     // fresh one rather than leaving the server permanently
                     // degraded until the periodic refresh.
                     (tools, status) = reconnect_server(server).await;
                 }
-                entry.tools = tools;
-                entry.status = status;
+                entry.update(tools, status);
             }
             None => *entry = connect_entry(name.to_string(), &config, &self.security).await,
         }
@@ -283,13 +303,13 @@ impl McpRuntime {
     ///
     /// Returns a report of what changed so the caller (`/reload`) can surface
     /// it. The replacement is atomic from a config-read perspective (the
-    /// `configs` map is swapped under one write lock); the per-server
-    /// connect/disconnect I/O runs afterward without holding the config lock,
-    /// mirroring `refresh_all`'s lock-then-release-for-I/O pattern.
+    /// `configs` map is swapped under one write lock). Network I/O runs without the config lock,
+    /// serialized with other mutations by the entries lock.
     pub async fn reconfigure(
         &self,
         new_configs: HashMap<String, McpServerConfig>,
     ) -> ReconfigureReport {
+        let mut entries = self.entries.lock().await;
         // 1. Compute the diff against the current configs.
         let (removed, added_or_changed, unchanged): (
             Vec<String>,
@@ -320,37 +340,32 @@ impl McpRuntime {
             (removed, added_or_changed, unchanged)
         };
 
-        // 2. Swap the configs map atomically.
-        *self.configs.write().unwrap_or_else(|e| e.into_inner()) = new_configs;
+        // 2. Revoke old handles before publishing replacements. Removal
+        // from the sink alone cannot affect in-flight dispatch snapshots.
+        entries.retain(|entry| {
+            if unchanged.contains(&entry.name) {
+                return true;
+            }
+            if let Some(server) = &entry.server {
+                server.retire();
+            }
+            false
+        });
 
-        // 3. Apply the entry changes. Removed/changed names leave the entry
-        //    list; added/changed names get a fresh entry. Run the new
-        //    connections concurrently (independent I/O), then splice results
-        //    back. This mirrors refresh_all: minimal lock time, parallel I/O.
-        let to_disconnect: std::collections::HashSet<&str> =
-            removed.iter().map(String::as_str).collect();
-
-        // Existing entries we keep verbatim (unchanged names only).
-        let entries = self.entries.lock().await;
-        let kept: Vec<McpEntry> = entries
-            .iter()
-            .filter(|e| {
-                !to_disconnect.contains(e.name.as_str())
-                    && !added_or_changed.iter().any(|(n, _)| n == &e.name)
-            })
-            .cloned()
-            .collect();
-        // Disconnect signal: remove dropped sources from the sink now so their
-        // tools vanish immediately even before the new connects resolve.
-        for name in &removed {
-            self.sink.remove(&source_id(name));
+        // 3. Withdraw stale tools and their old connection states in the
+        // same publication, before waiting for any replacement connections.
+        {
+            let mut statuses = self.statuses.write().unwrap_or_else(|e| e.into_inner());
+            statuses.retain(|(name, _)| unchanged.contains(name));
+            for name in &removed {
+                self.sink.remove(&source_id(name));
+            }
+            for (name, config) in &added_or_changed {
+                self.sink.replace(&source_id(name), Vec::new());
+                statuses.push((name.clone(), McpEntry::initial_status(config.enabled)));
+            }
+            statuses.sort_by(|a, b| a.0.cmp(&b.0));
         }
-        for (name, _) in &added_or_changed {
-            // A changed server's old source is the same id; remove first to
-            // clear stale tools, the connect below re-populates it.
-            self.sink.replace(&source_id(name), Vec::new());
-        }
-        drop(entries);
 
         // 4. Connect every added/changed server concurrently.
         let connect_futures = added_or_changed
@@ -361,7 +376,7 @@ impl McpRuntime {
                         name,
                         server: None,
                         tools: Vec::new(),
-                        status: McpConnectionStatus::Disabled,
+                        status: McpServerState::Disabled,
                     }
                 } else {
                     connect_entry(name, &config, &self.security).await
@@ -379,22 +394,14 @@ impl McpRuntime {
         // by the splice below.
         let report_connected: Vec<(String, bool)> = connected
             .iter()
-            .map(|e| {
-                (
-                    e.name.clone(),
-                    matches!(e.status, McpConnectionStatus::Connected { .. }),
-                )
-            })
+            .map(|e| (e.name.clone(), e.status == McpServerState::Connected))
             .collect();
 
-        // 5. Splice: kept + connected, name-sorted, then publish.
-        let mut entries = self.entries.lock().await;
-        let mut combined = kept;
-        combined.extend(connected);
-        combined.sort_by(|a, b| a.name.cmp(&b.name));
-        *entries = combined;
+        // 5. Publish the completed config and live entries together.
+        *self.configs.write().unwrap_or_else(|e| e.into_inner()) = new_configs;
+        entries.extend(connected);
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
         self.publish(&entries);
-        drop(entries);
 
         ReconfigureReport {
             connected: report_connected,
@@ -410,86 +417,33 @@ impl McpRuntime {
     /// independent, so connecting N servers in parallel takes the slowest
     /// single timeout rather than the sum.
     pub async fn refresh_all(&self) {
-        // Snapshot the work while holding the lock, then release it so the
-        // per-server I/O can run concurrently. Each item carries either a live
-        // server handle (to re-discover through) or marks a fresh connect.
-        enum Job {
-            Reconnect(Arc<McpServer>),
-            Connect,
-            Skip,
-        }
-        let jobs: Vec<(usize, String, Job)> = {
-            let entries = self.entries.lock().await;
-            entries
-                .iter()
-                .enumerate()
-                .map(|(idx, entry)| {
-                    if matches!(entry.status, McpConnectionStatus::Disabled) {
-                        return (idx, entry.name.clone(), Job::Skip);
-                    }
-                    match &entry.server {
-                        Some(server) => {
-                            (idx, entry.name.clone(), Job::Reconnect(Arc::clone(server)))
-                        }
-                        None => (idx, entry.name.clone(), Job::Connect),
-                    }
-                })
-                .collect()
-        };
-
-        // Run each job concurrently, producing a fresh entry per server.
-        let refresh_futures = jobs.into_iter().map(|(idx, name, job)| async move {
-            match job {
-                Job::Skip => (idx, None),
-                Job::Reconnect(server) => {
-                    let (tools, status) = reconnect_server(&server).await;
-                    (
-                        idx,
-                        Some(McpEntry {
-                            name,
-                            server: Some(server),
-                            tools,
-                            status,
-                        }),
-                    )
-                }
-                Job::Connect => {
-                    let config = self
-                        .configs
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&name)
-                        .cloned();
-                    let entry = match config {
-                        Some(config) => connect_entry(name.clone(), &config, &self.security).await,
-                        None => McpEntry {
-                            name,
-                            server: None,
-                            tools: Vec::new(),
-                            status: McpConnectionStatus::Failed("not configured".into()),
-                        },
-                    };
-                    (idx, Some(entry))
+        // A late background refresh must never overwrite a disable or a
+        // reconfiguration. Mutate distinct entries concurrently under the
+        // same lock as the other mutators. Sync status readers stay live.
+        let mut entries = self.entries.lock().await;
+        futures::future::join_all(entries.iter_mut().map(|entry| async move {
+            if entry.status == McpServerState::Disabled {
+                return;
+            }
+            if let Some(server) = &entry.server {
+                let (tools, status) = reconnect_server(server).await;
+                entry.update(tools, status);
+            } else {
+                let config = self
+                    .configs
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&entry.name)
+                    .cloned();
+                if let Some(config) = config {
+                    *entry = connect_entry(entry.name.clone(), &config, &self.security).await;
                 }
             }
-        });
-        let results: Vec<(usize, Option<McpEntry>)> =
-            futures::future::join_all(refresh_futures).await;
-        for (_, entry) in &results {
-            if let Some(entry) = entry
-                && let Some(server) = &entry.server
-            {
+            if let Some(server) = &entry.server {
                 self.attach_notifications(&entry.name, server).await;
             }
-        }
-
-        // Write the refreshed entries back and republish.
-        let mut entries = self.entries.lock().await;
-        for (idx, entry) in results {
-            if let Some(entry) = entry {
-                entries[idx] = entry;
-            }
-        }
+        }))
+        .await;
         self.publish(&entries);
     }
 
@@ -506,6 +460,7 @@ impl McpRuntime {
     /// notifications go to `tracing` (never the model transcript); a
     /// list_changed notification names the server on the coalescing channel.
     async fn attach_notifications(&self, name: &str, server: &Arc<McpServer>) {
+        let changes = Arc::clone(&self.changes);
         let sender = self.change_tx.clone();
         let server_name = name.to_string();
         let sink: McpNotificationSink = Arc::new(move |notification| match notification {
@@ -533,24 +488,32 @@ impl McpRuntime {
             McpNotification::ToolsListChanged
             | McpNotification::ResourcesListChanged
             | McpNotification::PromptsListChanged => {
-                let _ = sender.send(server_name.clone());
+                // One pending entry per server, even during a notification flood.
+                if changes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(server_name.clone())
+                {
+                    let _ = sender.try_send(());
+                }
             }
-            McpNotification::ResourceUpdated { uri } => {
-                tracing::debug!(server = %server_name, %uri, "MCP resource updated");
+            McpNotification::ResourceUpdated { .. } => {
+                // Reads always fetch fresh content. Do not log private URIs.
+                tracing::debug!(server = %server_name, "MCP resource updated");
             }
             McpNotification::RootsListChanged => {
                 tracing::debug!(server = %server_name, "MCP roots changed");
             }
-            McpNotification::Other { method, params } => {
-                tracing::trace!(server = %server_name, %method, %params, "MCP notification");
+            McpNotification::Other { method, .. } => {
+                tracing::trace!(server = %server_name, %method, "MCP notification");
             }
         });
         server.set_notification_sink(sink).await;
     }
 
     /// Spawn the worker that turns `tools/list_changed` and friends into a
-    /// targeted reconnect. Bursts are coalesced for 50 ms so a server that
-    /// emits several notifications during one edit reconnects once.
+    /// targeted catalog refresh on the live connection. Bursts are coalesced
+    /// for 50 ms so several notifications during one edit trigger one refresh.
     ///
     /// Call once after wrapping the runtime in `Arc`. If it is never called,
     /// notifications are recorded only by `tracing`; the periodic catalog
@@ -567,15 +530,13 @@ impl McpRuntime {
         };
         let runtime = Arc::downgrade(self);
         tokio::spawn(async move {
-            while let Some(first) = receiver.recv().await {
+            while receiver.recv().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 let Some(runtime) = runtime.upgrade() else {
                     return;
                 };
-                let mut pending = HashSet::from([first]);
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                while let Ok(name) = receiver.try_recv() {
-                    pending.insert(name);
-                }
+                let pending =
+                    std::mem::take(&mut *runtime.changes.lock().unwrap_or_else(|e| e.into_inner()));
                 for name in pending {
                     match runtime.refresh_catalog(&name).await {
                         Ok(()) => {
@@ -593,22 +554,22 @@ impl McpRuntime {
     /// Publish complete per-server tool snapshots and rebuild the synchronous
     /// status table. Called after every mutation.
     fn publish(&self, entries: &[McpEntry]) {
+        let mut statuses = self.statuses.write().unwrap_or_else(|e| e.into_inner());
         for entry in entries {
             self.sink
                 .replace(&source_id(&entry.name), entry.tools.clone());
         }
-        let statuses = entries
-            .iter()
-            .map(|e| (e.name.clone(), e.status.clone()))
-            .collect();
-        if let Ok(mut guard) = self.statuses.write() {
-            *guard = statuses;
-        }
+        *statuses = entries.iter().map(|e| (e.name.clone(), e.status)).collect();
     }
 }
 
 impl Drop for McpRuntime {
     fn drop(&mut self) {
+        for entry in self.entries.get_mut() {
+            if let Some(server) = &entry.server {
+                server.retire();
+            }
+        }
         for name in self
             .configs
             .get_mut()
@@ -632,20 +593,17 @@ async fn connect_entry(
     security: &Arc<WorkspaceSecurityStore>,
 ) -> McpEntry {
     match connect_server(&name, Arc::clone(security), config).await {
-        Ok((server, tools)) => {
-            let status = McpConnectionStatus::Connected { tools: tools.len() };
-            McpEntry {
-                name,
-                server: Some(server),
-                tools,
-                status,
-            }
-        }
+        Ok((server, tools)) => McpEntry {
+            name,
+            server: Some(server),
+            tools,
+            status: McpServerState::Connected,
+        },
         Err(error) => McpEntry {
             name,
             server: None,
             tools: Vec::new(),
-            status: McpConnectionStatus::Failed(error),
+            status: McpServerState::Failed(error),
         },
     }
 }
@@ -674,6 +632,196 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(source);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn catalog_only_server_retires_stale_adapters() {
+        use crate::security::user_assets::{AssetSpec, UserAsset, UserAssetAxis, UserAssetLedger};
+        use nuo_tool_sdk::ToolContext;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        // Refuse tools/list. Negotiated catalogs must work independently of it.
+        let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *'"method":"initialize"'*) data='{"capabilities":{"resources":{},"prompts":{}}}' ;;
+    *'"method":"resources/list"'*) data='{"resources":[{"uri":"desk://a"},{"uri":"desk://b"}],"nextCursor":"two"}' ;;
+    *'"method":"prompts/get"'*) data='{"messages":[{"role":"user","content":{"type":"text","text":"hello"}}]}' ;;
+    *) exit 1 ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$data"
+done
+"#;
+        let mut config = McpServerConfig {
+            command: vec!["sh".into(), "-c".into(), script.into()],
+            allow_resources: vec!["desk://a".into()],
+            enable_prompts: true,
+            ..Default::default()
+        };
+        let handle =
+            nuo_persistence::db::PersistenceHandle::spawn(dir.path().join("trust.db"), None);
+        UserAssetLedger::for_handle(handle.clone())
+            .decide(
+                &UserAsset::new(UserAssetAxis::Mcp, "desk"),
+                &AssetSpec::mcp(&config),
+                nuo_trust::TrustEffect::Granted,
+            )
+            .unwrap();
+        let sink = Arc::new(RecordingSink::default());
+        let runtime = McpRuntime::start_background(
+            HashMap::from([("desk".into(), config.clone())]),
+            sink.clone(),
+            Arc::new(WorkspaceSecurityStore::for_handle(handle)),
+        );
+        let tools = || sink.sources.read().unwrap()["mcp:desk"].clone();
+        let get = |name: &str| tools().into_iter().find(|t| t.name() == name).unwrap();
+        runtime.refresh_all().await;
+        assert_eq!(tools().len(), 4, "{:?}", runtime.statuses_snapshot());
+        let ctx = ToolContext::default();
+        let list = get("mcp__desk__list_resources");
+        let prompt = get("mcp__desk__get_prompt");
+        let args = json!({"name":"brief"});
+        let result = list.execute(&ctx, json!({})).await.unwrap();
+        assert_eq!(
+            result.structured_value().unwrap(),
+            &json!({"resources":[{"uri":"desk://a"}],"nextCursor":"two"})
+        );
+        assert!(
+            prompt
+                .execute(&ctx, args.clone())
+                .await
+                .unwrap()
+                .to_text()
+                .contains("hello")
+        );
+
+        config.enable_prompts = false;
+        config.deny_tools = vec!["read_resource".into()];
+        config.allow_resources = vec!["desk://b".into()];
+        let configs = HashMap::from([("desk".into(), config)]);
+        runtime.reconfigure(configs.clone()).await;
+        assert_eq!(tools().len(), 1, "{:?}", runtime.statuses_snapshot());
+        assert!(prompt.execute(&ctx, args).await.is_err());
+        assert!(list.execute(&ctx, json!({})).await.is_err());
+        let updated = get("mcp__desk__list_resources");
+        let result = updated.execute(&ctx, json!({})).await.unwrap();
+        assert_eq!(
+            result.structured_value().unwrap()["resources"],
+            json!([{"uri":"desk://b"}])
+        );
+
+        tokio::join!(runtime.refresh_all(), async {
+            runtime.set_enabled("desk", false).await.unwrap();
+        });
+        assert!(tools().is_empty());
+        assert!(updated.execute(&ctx, json!({})).await.is_err());
+        runtime.set_enabled("desk", true).await.unwrap();
+        let enabled = get("mcp__desk__list_resources");
+        runtime.reconfigure(HashMap::new()).await;
+        assert!(enabled.execute(&ctx, json!({})).await.is_err());
+        runtime.reconfigure(configs).await;
+        let last = get("mcp__desk__list_resources");
+        drop(runtime);
+        assert!(last.execute(&ctx, json!({})).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disabled_server_rechecks_admission_and_discards_private_peer_failures() {
+        use super::super::McpConnectionFailure;
+        use crate::security::user_assets::{AssetSpec, UserAsset, UserAssetAxis, UserAssetLedger};
+        use nuo_trust::TrustEffect;
+
+        let dir = tempfile::tempdir().unwrap();
+        let failure = dir.path().join("fail");
+        let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *'"method":"initialize"'*) data='"result":{"capabilities":{"tools":{}}}' ;;
+    *'"method":"tools/list"'*)
+      if [ -f "$1" ]; then
+        data='"error":{"code":-32603,"message":"https://private.test/?token=secret"}'
+      else
+        data='"result":{"tools":[{"name":"lookup"}]}'
+      fi ;;
+    *) exit 1 ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$data"
+done
+"#;
+        let config = McpServerConfig {
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                script.into(),
+                "desk".into(),
+                failure.display().to_string(),
+            ],
+            enabled: false,
+            ..Default::default()
+        };
+        let handle =
+            nuo_persistence::db::PersistenceHandle::spawn(dir.path().join("trust.db"), None);
+        let ledger = UserAssetLedger::for_handle(handle.clone());
+        let decide = |effect| {
+            ledger
+                .decide(
+                    &UserAsset::new(UserAssetAxis::Mcp, "desk"),
+                    &AssetSpec::mcp(&config),
+                    effect,
+                )
+                .unwrap()
+        };
+        let sink = Arc::new(RecordingSink::default());
+        let runtime = McpRuntime::start_background(
+            HashMap::from([("desk".into(), config.clone())]),
+            sink.clone(),
+            Arc::new(WorkspaceSecurityStore::for_handle(handle)),
+        );
+        let check = |expected, count| {
+            runtime.with_statuses(|statuses| {
+                assert_eq!(statuses, &[("desk".to_string(), expected)]);
+                assert_eq!(sink.sources.read().unwrap()["mcp:desk"].len(), count);
+            })
+        };
+        runtime.reconnect("desk").await.unwrap();
+        check(McpServerState::Disabled, 0);
+        runtime.set_enabled("desk", true).await.unwrap();
+        check(
+            McpServerState::Failed(McpConnectionFailure::TrustRequired),
+            0,
+        );
+        decide(TrustEffect::Granted);
+        runtime.set_enabled("desk", true).await.unwrap();
+        check(McpServerState::Connected, 1);
+        let old = runtime.entries.lock().await[0].server.clone().unwrap();
+        decide(TrustEffect::Denied);
+        runtime.reconnect("desk").await.unwrap();
+        check(
+            McpServerState::Failed(McpConnectionFailure::TrustRequired),
+            0,
+        );
+        assert!(old.is_retired());
+
+        decide(TrustEffect::Granted);
+        std::fs::write(&failure, "").unwrap();
+        runtime.set_enabled("desk", true).await.unwrap();
+        check(McpServerState::Failed(McpConnectionFailure::Unavailable), 0);
+        std::fs::remove_file(failure).unwrap();
+        runtime.reconnect("desk").await.unwrap();
+        check(McpServerState::Connected, 1);
+        // Server toggles are live-only. A config reload with no changes
+        // preserves the live override, leaving the original config intact.
+        runtime
+            .reconfigure(HashMap::from([("desk".into(), config)]))
+            .await;
+        check(McpServerState::Connected, 1);
+        assert!(!runtime.configs.read().unwrap()["desk"].enabled);
     }
 
     #[test]

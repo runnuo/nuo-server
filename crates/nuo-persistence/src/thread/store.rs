@@ -2,6 +2,28 @@
 use super::*;
 use std::sync::Arc;
 
+/// The SQLite projection uses MetadataOnly for both kinds of bookkeeping.
+/// Standalone usage frames omit all unrelated session fields on disk.
+pub(super) enum JournalWrite {
+    Metadata,
+    Delta,
+    Usage,
+}
+
+fn display_name_for_thread(
+    role_manifest: Option<&nuo_protocol::ThreadAgentSnapshot>,
+    role: Option<&str>,
+) -> Option<String> {
+    if let Some(manifest) = role_manifest {
+        return Some(manifest.display_label().to_string());
+    }
+    match role.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("developer") => Some("Developer".to_string()),
+        Some(other) => Some(other.to_string()),
+        None => None,
+    }
+}
+
 /// Retry a `save_session` across the supervisor's respawn window
 /// (D3). Only [`crate::db::PersistenceError::WriterDown`] is
 /// retried — it is the one transient variant (the actor is being
@@ -59,7 +81,7 @@ impl ThreadSession {
     pub fn for_workspace(
         writer: crate::db::PersistenceHandle,
         workspace: Option<nuo_protocol::WorkspaceBinding>,
-        manifest: nuo_protocol::ThreadRoleManifest,
+        manifest: nuo_protocol::ThreadAgentSnapshot,
     ) -> Self {
         let dirs = paths::get();
         let sessions_dir = match &workspace {
@@ -110,11 +132,15 @@ impl ThreadSession {
         );
         let defer_persist = !path.exists() && data.is_user_facing_empty();
         let role = data.role.clone();
+        let agent_name = display_name_for_thread(data.role_manifest.as_ref(), role.as_deref());
+        let room_config = data.room_config.clone();
         let journal = open_journal(&db_path, &data.id);
         let projection = ProjectionState::new();
         Self {
             workspace: std::sync::RwLock::new(workspace),
             role: std::sync::RwLock::new(role),
+            agent_name: std::sync::RwLock::new(agent_name),
+            room_config: std::sync::RwLock::new(room_config),
             sessions_dir,
             db_path,
             blob_store,
@@ -182,6 +208,8 @@ impl ThreadSession {
         }
         let parent_workspace = parent_data.workspace;
         let parent_role = parent_data.role;
+        let parent_agent_name =
+            display_name_for_thread(parent_data.role_manifest.as_ref(), parent_role.as_deref());
         let mut data = ThreadData {
             id: id.clone(),
             parent_id: Some(parent_id.clone()),
@@ -198,6 +226,8 @@ impl ThreadSession {
         let store = Self {
             workspace: std::sync::RwLock::new(parent_workspace),
             role: std::sync::RwLock::new(parent_role),
+            agent_name: std::sync::RwLock::new(parent_agent_name),
+            room_config: std::sync::RwLock::new(None),
             sessions_dir: parent.sessions_dir.clone(),
             db_path: parent.db_path.clone(),
             blob_store: parent.blob_store.clone(),
@@ -219,7 +249,7 @@ impl ThreadSession {
     fn pin_fresh(
         writer: crate::db::PersistenceHandle,
         workspace: Option<nuo_protocol::WorkspaceBinding>,
-        manifest: nuo_protocol::ThreadRoleManifest,
+        manifest: nuo_protocol::ThreadAgentSnapshot,
         sessions_dir: PathBuf,
         db_path: PathBuf,
         blob_store: BlobStore,
@@ -227,6 +257,7 @@ impl ThreadSession {
         let id = uuid::Uuid::new_v4().to_string();
         let path = sessions_dir.join(format!("{id}.json"));
         let role = Some(manifest.role_id.clone());
+        let agent_name = display_name_for_thread(Some(&manifest), role.as_deref());
         let role_manifest = Some(manifest);
         let data = ThreadData {
             id,
@@ -240,6 +271,8 @@ impl ThreadSession {
         Self {
             workspace: std::sync::RwLock::new(workspace),
             role: std::sync::RwLock::new(role),
+            agent_name: std::sync::RwLock::new(agent_name),
+            room_config: std::sync::RwLock::new(None),
             sessions_dir,
             db_path,
             blob_store,
@@ -270,13 +303,18 @@ impl ThreadSession {
     }
 
     /// Update the active role on the current thread in place.
-    pub async fn set_role(&self, manifest: nuo_protocol::ThreadRoleManifest) -> Result<(), String> {
+    pub async fn set_role(
+        &self,
+        manifest: nuo_protocol::ThreadAgentSnapshot,
+    ) -> Result<(), String> {
         let canonical = manifest.role_id.clone();
+        let agent_name = display_name_for_thread(Some(&manifest), Some(canonical.as_str()));
         let mut state = self.state.lock().await;
         state.data.role = Some(canonical.clone());
         state.data.role_manifest = Some(manifest);
         state.data.updated_at = unix_timestamp();
         *self.role.write().unwrap_or_else(|e| e.into_inner()) = Some(canonical);
+        *self.agent_name.write().unwrap_or_else(|e| e.into_inner()) = agent_name;
         if !Self::should_skip_persist(&state) {
             let data = state.data.clone();
             let guard = crate::db::CommitGuard::default();
@@ -295,9 +333,52 @@ impl ThreadSession {
         Ok(())
     }
 
-    /// The staffing role recorded on fresh sessions, if any.
+    /// The staffing role/agent ID recorded on this session, if any.
     pub fn role(&self) -> Option<String> {
         self.role.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Human-readable display name for the active agent on this session, if known.
+    pub fn agent_name(&self) -> Option<String> {
+        self.agent_name
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Multi-agent group chat room roster attached to this session, if any (ADR-0050).
+    pub fn room_config(&self) -> Option<nuo_protocol::RoomConfig> {
+        self.room_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Attach, update, or clear the multi-agent room roster on this thread and
+    /// persist durably to both the session journal and SQLite `thread_policies`.
+    pub async fn set_room_config(
+        &self,
+        room: Option<nuo_protocol::RoomConfig>,
+    ) -> Result<(), String> {
+        if let Some(cfg) = room.as_ref() {
+            cfg.validate()?;
+        }
+        let previous = self.room_config();
+        let next = room.clone();
+        *self.room_config.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
+        let result = self
+            .mutate_metadata_and_persist(|data| {
+                if data.room_config == next {
+                    return false;
+                }
+                data.room_config = next;
+                true
+            })
+            .await;
+        if result.is_err() {
+            *self.room_config.write().unwrap_or_else(|e| e.into_inner()) = previous;
+        }
+        result
     }
 
     /// The workspace root, when one is bound. `None` for the unbound set.
@@ -370,6 +451,7 @@ impl ThreadSession {
     /// Start a brand-new session and repoint this store at it, inheriting
     /// the current session's workspace and role.
     pub async fn reset(&self) -> Result<String, String> {
+        let _gate = self.persist_gate.lock().await;
         let mut state = self.state.lock().await;
         let workspace = state.data.workspace.clone();
         let role = state.data.role.clone();
@@ -381,8 +463,9 @@ impl ThreadSession {
     pub async fn reset_with(
         &self,
         workspace: Option<nuo_protocol::WorkspaceBinding>,
-        manifest: nuo_protocol::ThreadRoleManifest,
+        manifest: nuo_protocol::ThreadAgentSnapshot,
     ) -> Result<String, String> {
+        let _gate = self.persist_gate.lock().await;
         let mut state = self.state.lock().await;
         Ok(self.replace_thread(
             &mut state,
@@ -397,11 +480,12 @@ impl ThreadSession {
         state: &mut ThreadSessionState,
         workspace: Option<nuo_protocol::WorkspaceBinding>,
         role: Option<String>,
-        role_manifest: Option<nuo_protocol::ThreadRoleManifest>,
+        role_manifest: Option<nuo_protocol::ThreadAgentSnapshot>,
     ) -> String {
         let sessions_dir = self.sessions_dir.clone();
         let id = uuid::Uuid::new_v4().to_string();
         let path = sessions_dir.join(format!("{id}.json"));
+        let agent_name = display_name_for_thread(role_manifest.as_ref(), role.as_deref());
         let data = ThreadData {
             id: id.clone(),
             workspace: workspace.clone(),
@@ -411,6 +495,8 @@ impl ThreadSession {
         };
         *self.workspace.write().unwrap_or_else(|e| e.into_inner()) = workspace;
         *self.role.write().unwrap_or_else(|e| e.into_inner()) = role;
+        *self.agent_name.write().unwrap_or_else(|e| e.into_inner()) = agent_name;
+        *self.room_config.write().unwrap_or_else(|e| e.into_inner()) = None;
         state.path = path;
         state.data = data;
         state.journal = open_journal(&self.db_path, &state.data.id);
@@ -424,7 +510,7 @@ impl ThreadSession {
     /// combine the policy of one conversation with another conversation's key.
     pub async fn role_binding(
         &self,
-    ) -> Option<(String, nuo_protocol::ThreadRoleManifest, Option<PathBuf>)> {
+    ) -> Option<(String, nuo_protocol::ThreadAgentSnapshot, Option<PathBuf>)> {
         let state = self.state.lock().await;
         let data = &state.data;
         Some((
@@ -435,7 +521,7 @@ impl ThreadSession {
     }
 
     /// The immutable role manifest snapshot captured for this session, if any.
-    pub async fn role_manifest(&self) -> Option<nuo_protocol::ThreadRoleManifest> {
+    pub async fn role_manifest(&self) -> Option<nuo_protocol::ThreadAgentSnapshot> {
         self.state.lock().await.data.role_manifest.clone()
     }
 
@@ -533,6 +619,7 @@ impl ThreadSession {
 
     /// Switch this store to an existing session by id (or 4+-char hex prefix).
     pub async fn open(&self, id: &str) -> Result<(), String> {
+        let _gate = self.persist_gate.lock().await;
         let mut state = self.state.lock().await;
         let (resolved, path) = self.resolve_session(id, &state)?;
         // No-op when the caller asks for the session we already hold.
@@ -562,8 +649,11 @@ impl ThreadSession {
         })
         .await
         .map_err(|e| format!("session open task failed: {e}"))?;
+        let agent_name = display_name_for_thread(data.role_manifest.as_ref(), data.role.as_deref());
         *self.workspace.write().unwrap_or_else(|e| e.into_inner()) = data.workspace.clone();
         *self.role.write().unwrap_or_else(|e| e.into_inner()) = data.role.clone();
+        *self.agent_name.write().unwrap_or_else(|e| e.into_inner()) = agent_name;
+        *self.room_config.write().unwrap_or_else(|e| e.into_inner()) = data.room_config.clone();
         state.path = path;
         state.data = data;
         state.journal = open_journal(&self.db_path, &state.data.id);
@@ -754,7 +844,7 @@ impl ThreadSession {
     ) -> Result<(), String> {
         self.persist_with_mode_guarded(
             data,
-            crate::db::SaveMode::MetadataOnly,
+            JournalWrite::Metadata,
             Vec::new(),
             crate::db::CommitGuard::default(),
             undo,
@@ -773,6 +863,7 @@ impl ThreadSession {
     where
         F: FnOnce(&mut ThreadData) -> bool,
     {
+        let _gate = self.persist_gate.lock().await;
         let (data, undo) = {
             let mut state = self.state.lock().await;
             let undo = SessionUndo::appending(&state);
@@ -804,10 +895,13 @@ impl ThreadSession {
     /// caller's mutation is rolled back before the error is returned: a session
     /// that continued with state the journal does not contain would later
     /// persist a delta that silently omits those entries.
-    pub(crate) async fn persist_with_mode_guarded(
+    ///
+    /// The caller acquires `persist_gate` before staging changes so the
+    /// checkpoint task cannot race a terminal turn or roll back its successor.
+    pub(super) async fn persist_with_mode_guarded(
         &self,
         mut data: ThreadData,
-        mode: crate::db::SaveMode,
+        write: JournalWrite,
         usage_upserts: Vec<nuo_protocol::RequestUsageRecord>,
         mut guard: crate::db::CommitGuard,
         undo: SessionUndo,
@@ -820,7 +914,6 @@ impl ThreadSession {
                 "another process owns the durable store; this session is read-only".to_string(),
             );
         }
-        let _persist_gate = self.persist_gate.lock().await;
         data.checksum = Some(match compute_checksum(&data) {
             Ok(checksum) => checksum,
             Err(error) => {
@@ -834,41 +927,44 @@ impl ThreadSession {
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         guard.operation_id = Some(operation_id.clone());
 
-        // Offload oversized text & inline base64 images to CAS off the tokio
-        // runtime before writing the journal frame so neither the append log
-        // nor `snap-*.json` bloats with multi-megabyte payloads.
-        // The projection copy keeps hydrated text for FTS while carrying the
-        // same blob hashes (and stripping offloaded base64 pixels).
-        let journal_data = match self.prepare_offloaded_journal_data(&mut data).await {
-            Ok(offloaded) => offloaded,
-            Err(error) => {
-                self.roll_back(undo).await;
-                return Err(format!("session blob offload failed: {error}"));
-            }
-        };
-
         let (journal, projection) = {
             let state = self.state.lock().await;
             (state.journal.clone(), state.projection.clone())
         };
-        let append = match guard.expected_revision {
-            Some(expected) => {
-                let actual = journal.durable_seq();
-                if expected != actual {
+        let actual = journal.durable_seq();
+        if let Some(expected) = guard.expected_revision
+            && expected != actual
+        {
+            self.roll_back(undo).await;
+            return Err(format!(
+                "stale session revision: expected {expected}, durable revision is {actual}"
+            ));
+        }
+        let mode = match write {
+            JournalWrite::Delta => crate::db::SaveMode::Delta,
+            JournalWrite::Metadata | JournalWrite::Usage => crate::db::SaveMode::MetadataOnly,
+        };
+        // A first checkpoint must establish the session identity and metadata
+        // before replay can apply a standalone Usage frame.
+        let append = if matches!(write, JournalWrite::Usage) && journal.has_thread() {
+            journal.append_usage(&usage_upserts).await
+        } else {
+            // Offload oversized text & inline base64 images to CAS off the tokio
+            // runtime before writing the journal frame so neither the append log
+            // nor `snap-*.json` bloats with multi-megabyte payloads.
+            // The projection copy keeps hydrated text for FTS while carrying the
+            // same blob hashes (and stripping offloaded base64 pixels).
+            let journal_data = match self.prepare_offloaded_journal_data(&mut data).await {
+                Ok(offloaded) => offloaded,
+                Err(error) => {
                     self.roll_back(undo).await;
-                    return Err(format!(
-                        "stale session revision: expected {expected}, durable revision is {actual}"
-                    ));
+                    return Err(format!("session blob offload failed: {error}"));
                 }
-                journal
-                    .append(&operation_id, mode, &journal_data, &usage_upserts)
-                    .await
-            }
-            None => {
-                journal
-                    .append(&operation_id, mode, &journal_data, &usage_upserts)
-                    .await
-            }
+            };
+
+            journal
+                .append(&operation_id, mode, &journal_data, &usage_upserts)
+                .await
         };
         let seq = match append {
             Ok(seq) => seq,
@@ -896,7 +992,6 @@ impl ThreadSession {
             tracing::warn!(session = %session_id, duration_ms = elapsed.as_millis() as u64,
                 "slow local session journal append");
         }
-        self.maybe_compact_journal(&journal).await;
         Ok(seq)
     }
 
@@ -922,7 +1017,6 @@ impl ThreadSession {
                 "another process owns the durable store; this session is read-only".to_string(),
             );
         }
-        let _persist_gate = self.persist_gate.lock().await;
         let mut data = data;
         data.checksum = Some(match compute_checksum(&data) {
             Ok(checksum) => checksum,
@@ -971,9 +1065,8 @@ impl ThreadSession {
             writer: self.writer.clone(),
             journal: Arc::clone(&journal),
         });
-        self.maybe_compact_journal(&journal).await;
         // A full rewrite is a cold control-path operation (restore, branch
-        // commit, usage reseed). Its callers immediately read the projected
+        // commit). Its callers immediately read the projected
         // row, so make the view current before returning.
         self.flush_projection().await?;
         Ok(())
@@ -1020,37 +1113,6 @@ impl ThreadSession {
         .map_err(|error| format!("session projection repair failed: {error}"))?;
         projection.clear_desynced();
         Ok(())
-    }
-
-    /// Snapshot the journal occasionally so replay stays bounded. This runs
-    /// once every 512 commits, off the hot path (a blocking task), and never
-    /// changes what a commit means.
-    async fn maybe_compact_journal(&self, journal: &Arc<crate::journal::SessionJournal>) {
-        if !journal.should_compact() {
-            return;
-        }
-        let seq = journal.durable_seq();
-        let full = {
-            let state = self.state.lock().await;
-            state.data.clone()
-        };
-        if journal.durable_seq() != seq {
-            // A concurrent commit advanced the journal while the state was
-            // cloned; a snapshot labelled `seq` would contain newer state and
-            // replay would duplicate it. Compact on the next boundary instead.
-            return;
-        }
-        let journal = Arc::clone(journal);
-        let blob_store = self.blob_store.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut full = full;
-            if let Err(error) = offload_session_blobs(&mut full, &blob_store) {
-                tracing::warn!(%error, "could not offload blobs before journal compaction");
-            }
-            if let Err(error) = journal.compact_at(seq, &full) {
-                tracing::warn!(%error, "could not compact the session journal");
-            }
-        });
     }
 
     /// Produce an offloaded clone of `data` for the journal while copying the

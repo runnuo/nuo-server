@@ -38,6 +38,8 @@ pub(crate) enum FrameKind {
     CommandAct,
     /// Durable workspace effect lifecycle event.
     WorkspaceEffect,
+    /// Changed request attempts for an existing session.
+    Usage,
 }
 
 impl FrameKind {
@@ -57,6 +59,7 @@ impl FrameKind {
             Self::Deleted => 4,
             Self::CommandAct => 5,
             Self::WorkspaceEffect => 6,
+            Self::Usage => 7,
         }
     }
 
@@ -68,6 +71,7 @@ impl FrameKind {
             4 => Some(Self::Deleted),
             5 => Some(Self::CommandAct),
             6 => Some(Self::WorkspaceEffect),
+            7 => Some(Self::Usage),
             _ => None,
         }
     }
@@ -89,6 +93,7 @@ pub(crate) fn encode(seq: u64, kind: FrameKind, payload: &[u8]) -> Vec<u8> {
 }
 
 /// One decoded frame, borrowing its payload from the caller's buffer.
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct DecodedFrame<'a> {
     pub(crate) seq: u64,
@@ -156,10 +161,7 @@ pub(crate) fn decode_header(bytes: &[u8]) -> Result<Header, String> {
 }
 
 /// Validate a header against its already-read payload.
-pub(crate) fn verify_payload<'a>(
-    header: Header,
-    payload: &'a [u8],
-) -> Result<DecodedFrame<'a>, String> {
+pub(crate) fn verify_payload(header: Header, payload: &[u8]) -> Result<(), String> {
     if payload.len() != header.payload_len {
         return Err(format!(
             "journal frame seq {} payload length {} does not match the header ({})",
@@ -175,11 +177,7 @@ pub(crate) fn verify_payload<'a>(
             header.seq, header.crc
         ));
     }
-    Ok(DecodedFrame {
-        seq: header.seq,
-        kind: header.kind,
-        payload,
-    })
+    Ok(())
 }
 
 /// Decode the frame at the front of `bytes`.
@@ -197,7 +195,11 @@ pub(crate) fn decode(bytes: &[u8]) -> Decoded<'_> {
         return Decoded::Incomplete;
     }
     match verify_payload(header, &bytes[HEADER_LEN..total]) {
-        Ok(frame) => Decoded::Frame(frame),
+        Ok(()) => Decoded::Frame(DecodedFrame {
+            seq: header.seq,
+            kind: header.kind,
+            payload: &bytes[HEADER_LEN..total],
+        }),
         Err(error) => Decoded::Corrupt(error),
     }
 }
@@ -281,7 +283,7 @@ mod tests {
             }
             if case % 4 == 0 && buf.len() >= 7 {
                 buf[4..6].copy_from_slice(&VERSION.to_le_bytes());
-                buf[6] = ((case % 6) as u8) + 1;
+                buf[6] = ((case % 7) as u8) + 1;
             }
             let _ = decode(&buf);
         }

@@ -1,0 +1,22 @@
+[
+  {
+    "name": "delegate the objective",
+    "workflow": "@ID@",
+    "event": {
+      "abi": 2, "instance": "example", "cycle": 1, "started": 100, "now": 100,
+      "objective": "Summarize the supplied notes.", "settings": {}, "state": null,
+      "pages": [], "remaining": 1, "results": []
+    },
+    "expect": {"action": "run", "role": "@AGENT@", "prompt": "Summarize the supplied notes."}
+  },
+  {
+    "name": "publish the answer",
+    "workflow": "@ID@",
+    "event": {
+      "abi": 2, "instance": "example", "cycle": 1, "started": 100, "now": 100,
+      "objective": "Summarize the supplied notes.", "settings": {}, "state": null,
+      "pages": [], "remaining": 0, "results": [{"role": "@AGENT@", "answer": "Summary"}]
+    },
+    "expect": {"action": "commit", "state": null, "success": true, "report": "Summary"}
+  }
+]

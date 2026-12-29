@@ -15,6 +15,18 @@ use crate::db::migrations::open_content_shard_in_memory_for_tests;
 
 const THREAD: &str = "thread-1";
 
+fn expire_preimages(
+    conn: &Connection,
+    older_than_ms: u64,
+    now_ms: u64,
+) -> Result<usize, PersistenceError> {
+    let mut pending = std::collections::BTreeMap::new();
+    collect_expirations(conn, older_than_ms, &mut pending)?;
+    pending.into_iter().try_fold(0, |count, (thread, ids)| {
+        Ok(count + project_expirations(conn, &thread, &ids, now_ms)?)
+    })
+}
+
 /// A completed, reversible row with both images recorded.
 fn completed_row(conn: &Connection, before: &str, after: &str, created_at_ms: u64) -> i64 {
     let effect = NewWorkspaceEffect {

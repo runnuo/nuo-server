@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
+use super::session::AppendLease;
 use tokio::sync::{mpsc, oneshot};
 
 /// Bound on one lane's in-flight queue. Appends back-pressure the caller at
@@ -35,6 +36,7 @@ const LANE_QUEUE: usize = 1024;
 const MAX_BATCH: usize = 256;
 /// One append handed to a lane.
 pub(crate) struct LaneJob {
+    lease: Option<Arc<AppendLease>>,
     pub(crate) path: PathBuf,
     pub(crate) bytes: Vec<u8>,
     pub(crate) ack: oneshot::Sender<io::Result<()>>,
@@ -97,15 +99,31 @@ impl JournalRuntime {
     /// Returns the ack receiver; the caller awaits it. The `send` itself is
     /// async and yields when the lane queue is full, so no OS thread is
     /// blocked by a full journal.
+    #[cfg(test)]
     pub(crate) async fn submit(
         &self,
         key: &str,
         path: PathBuf,
         bytes: Vec<u8>,
     ) -> io::Result<oneshot::Receiver<io::Result<()>>> {
+        self.submit_with_lease(key, path, bytes, None).await
+    }
+
+    pub(super) async fn submit_with_lease(
+        &self,
+        key: &str,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        lease: Option<Arc<AppendLease>>,
+    ) -> io::Result<oneshot::Receiver<io::Result<()>>> {
         let index = (crc32c::crc32c(key.as_bytes()) as usize) % self.lanes.len();
         let (ack, rx) = oneshot::channel();
-        let job = LaneJob { path, bytes, ack };
+        let job = LaneJob {
+            path,
+            bytes,
+            ack,
+            lease,
+        };
         self.lanes[index]
             .send(job)
             .await
@@ -207,6 +225,7 @@ fn run_batch(files: &mut HashMap<PathBuf, File>, batch: Vec<LaneJob>) {
             },
             (None, None) => Err(io::Error::other("journal append lost its path")),
         };
+        drop(job.lease);
         let _ = job.ack.send(result);
     }
 }
@@ -230,6 +249,9 @@ fn write_one(files: &mut HashMap<PathBuf, File>, path: &Path, bytes: &[u8]) -> i
 
 fn handle<'a>(files: &'a mut HashMap<PathBuf, File>, path: &Path) -> io::Result<&'a mut File> {
     if !files.contains_key(path) {
+        if path.is_symlink() {
+            return Err(io::Error::other("refusing a symlinked journal segment"));
+        }
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -241,6 +263,15 @@ fn handle<'a>(files: &'a mut HashMap<PathBuf, File>, path: &Path) -> io::Result<
                 )
             })?;
         crate::fs_privacy::restrict_private_file(path);
+        // fdatasync on the segment alone cannot make its new directory
+        // entry durable. Cover that entry before acknowledging the first
+        // frame after rotation, including an empty segment from a crash.
+        #[cfg(unix)]
+        if file.metadata()?.len() == 0
+            && let Some(dir) = path.parent()
+        {
+            File::open(dir)?.sync_all()?;
+        }
         files.insert(path.to_path_buf(), file);
     }
     files
@@ -362,6 +393,7 @@ mod tests {
                 let (ack, rx) = oneshot::channel();
                 results.push(rx);
                 LaneJob {
+                    lease: None,
                     path,
                     bytes: vec![1],
                     ack,

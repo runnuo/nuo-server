@@ -1,7 +1,7 @@
 //! User-declared model provider customizations (`model_providers.toml`,
 //!
 //! Stores provider-level model scoping and capability customizations keyed by
-//! model provider id (e.g. `deepseek`, `anthropic`, `openai`). Applied across
+//! model provider id (e.g. `deepseek-api`, `anthropic`, `openai`). Applied across
 //! every connection that points at that provider — model semantics belong to
 //! the provider, not to a credential binding.
 use nuo_protocol::model::ModelScopeConfig;
@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn model_providers_roundtrip_toml() {
         let mut providers = ModelProviders::default();
-        let config = providers.get_or_create_mut("deepseek");
+        let config = providers.get_or_create_mut("deepseek-api");
         config.include.push(DeclaredModel {
             id: "deepseek-v4-preview".to_string(),
             context_window: Some(1_000_000),
@@ -272,10 +272,10 @@ mod tests {
         config.exclude.push("deepseek-chat-deprecated".to_string());
 
         let text = toml::to_string_pretty(&providers).unwrap();
-        assert!(text.contains("[model_providers.deepseek]"));
+        assert!(text.contains("[model_providers.deepseek-api]"));
         let parsed: ModelProviders = toml::from_str(&text).unwrap();
         assert_eq!(providers, parsed);
-        let deepseek = parsed.get("deepseek").unwrap();
+        let deepseek = parsed.get("deepseek-api").unwrap();
         assert_eq!(deepseek.include.len(), 1);
         assert_eq!(deepseek.include[0].id, "deepseek-v4-preview");
         assert_eq!(deepseek.exclude, vec!["deepseek-chat-deprecated"]);

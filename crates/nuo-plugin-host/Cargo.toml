@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+nuo-app-sdk.workspace = true
 nuo-trust.workspace = true
 tempfile.workspace = true
 nuo-host.workspace = true

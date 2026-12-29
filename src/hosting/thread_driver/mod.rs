@@ -40,6 +40,8 @@ pub async fn send_harness_state_for_session(
             workspace_security: agent.workspace_security(),
             retry_pending,
             role: agent.active_role().or_else(|| session.role()),
+            agent_name: agent.active_agent_name().or_else(|| session.agent_name()),
+            room: agent.room_config().or_else(|| session.room_config()),
             workspace: session
                 .workspace()
                 .map(|w| w.root.to_string_lossy().to_string())

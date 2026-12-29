@@ -68,7 +68,7 @@ async fn single_source_endpoint_failure_records_failure_and_preserves_determinis
         .create_async()
         .await;
 
-    let provider_id = "test-mock-glm-coding-cn";
+    let provider_id = "test-mock-glm-coding-plan-cn";
     register_mock_provider(
         provider_id,
         &server.url(),
@@ -78,7 +78,7 @@ async fn single_source_endpoint_failure_records_failure_and_preserves_determinis
     );
     let instances = Connections {
         connections: vec![Connection {
-            name: "glm-coding-cn".to_string(),
+            name: "glm-coding-plan-cn".to_string(),
             provider: provider_id.to_string(),
             ..Default::default()
         }],
@@ -94,7 +94,7 @@ async fn single_source_endpoint_failure_records_failure_and_preserves_determinis
         outcome
             .failures
             .iter()
-            .any(|failure| failure.connection == "glm-coding-cn"),
+            .any(|failure| failure.connection == "glm-coding-plan-cn"),
         "the failed endpoint must be reported as a failure: {:?}",
         outcome.failures
     );

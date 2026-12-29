@@ -2,9 +2,51 @@ use nuo_skills::{Skill, SkillDependency, SkillPolicy, SkillScope};
 use serde::Deserialize;
 use std::path::Path;
 
+// A SKILL.md is an instruction document. Keep larger assets in separate files.
+// The read limit also covers files growing between the size check and EOF.
+pub(super) const MAX_SKILL_BYTES: u64 = 1024 * 1024;
+
+fn read_document(path: &Path) -> Result<String, String> {
+    use std::io::{self, Read};
+    let read = || -> io::Result<String> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        if !path.symlink_metadata()?.is_file() {
+            return Err(io::Error::other("expected a regular file"));
+        }
+        let file = options.open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > MAX_SKILL_BYTES {
+            return Err(io::Error::other("expected a regular file of at most 1 MiB"));
+        }
+        let mut raw = String::new();
+        file.take(MAX_SKILL_BYTES + 1).read_to_string(&mut raw)?;
+        if raw.len() as u64 > MAX_SKILL_BYTES || raw.contains('\0') {
+            return Err(io::Error::other("invalid or oversized skill document"));
+        }
+        Ok(raw)
+    };
+    read().map_err(|e| format!("failed to read '{}': {e}", path.display()))
+}
+
 pub(super) fn load_body(skill: &Skill) -> Result<String, String> {
-    let raw = std::fs::read_to_string(&skill.source)
-        .map_err(|e| format!("failed to read '{}': {e}", skill.source.display()))?;
+    if skill.source != skill.root.join("SKILL.md")
+        || skill.source.canonicalize().ok().as_ref() != Some(&skill.source)
+    {
+        return Err("Skill source changed. Refresh the skill list.".into());
+    }
+    let raw = read_document(&skill.source)?;
+    // A watcher may still be debouncing a rename or a policy change.
+    let current =
+        parse_skill_from_str(&skill.source, &skill.root, skill.scope, skill.enabled, &raw)?;
+    if &current != skill {
+        return Err("Skill metadata changed. Refresh the skill list.".into());
+    }
     Ok(split_frontmatter(&raw).1.trim().to_owned())
 }
 
@@ -48,31 +90,30 @@ struct SkillFrontmatter {
     short_description: Option<String>,
     version: Option<String>,
     #[serde(default)]
+    metadata: SkillMetadata,
+    #[serde(default)]
     tags: Vec<String>,
     policy: Option<SkillPolicy>,
     #[serde(default)]
     dependencies: Vec<SkillDependency>,
 }
 
-/// Parse a skill file's frontmatter into a [`Skill`] without reading its body.
-///
-/// The body is loaded lazily on demand via `load_body` (typically
-/// through the skill discovery port) — so
-/// discovering a large catalog costs only the frontmatter reads, and body text
-/// enters memory only when a skill is actually used.
-///
-/// `root` is the skill directory; `source` is the `SKILL.md` path inside it.
-/// If the file has no YAML frontmatter, the name is derived from the parent
-/// directory.
+#[derive(Debug, Deserialize, Default)]
+struct SkillMetadata {
+    version: Option<String>,
+}
+
+/// Retain only metadata and the resolved location. The registry loads the
+/// body on demand and refuses to follow a replacement link.
 pub fn parse_skill_metadata(
     source: &Path,
     root: &Path,
     scope: SkillScope,
     enabled: bool,
 ) -> Result<Skill, String> {
-    let raw = std::fs::read_to_string(source)
-        .map_err(|e| format!("failed to read '{}': {}", source.display(), e))?;
-    parse_skill_from_str(source, root, scope, enabled, &raw)
+    let root = root.canonicalize().map_err(|err| err.to_string())?;
+    let raw = read_document(source)?;
+    parse_skill_from_str(&root.join("SKILL.md"), &root, scope, enabled, &raw)
 }
 
 /// Parse skill content already loaded into memory (e.g. from a compile-time
@@ -116,7 +157,10 @@ pub fn parse_skill_from_str(
         policy: meta.policy.unwrap_or_default(),
         dependencies: meta.dependencies,
         tags: meta.tags,
-        version: meta.version.filter(|s| !s.is_empty()),
+        version: meta
+            .version
+            .or(meta.metadata.version)
+            .filter(|s| !s.is_empty()),
         enabled,
         quarantined: false,
     })
@@ -184,6 +228,37 @@ mod tests {
         assert_eq!(skill.name, "my-skill");
         assert!(skill.description.is_empty());
         assert!(load_body(&skill).unwrap().contains("Just body"));
+    }
+
+    #[test]
+    fn bounded_reads_reject_replaced_metadata_and_large_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SKILL.md");
+        std::fs::write(&path, "---\nname: first\n---\nbody").unwrap();
+        let parse = || parse_skill_metadata(&path, dir.path(), SkillScope::User, true);
+        let skill = parse().unwrap();
+        std::fs::write(&path, "---\nname: other\n---\nbody").unwrap();
+        assert!(load_body(&skill).is_err());
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_SKILL_BYTES + 1)
+            .unwrap();
+        assert!(parse().is_err());
+        assert!(load_body(&skill).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_symlink_cannot_supply_a_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SKILL.md");
+        std::fs::write(&path, "before").unwrap();
+        let skill = parse_skill_metadata(&path, dir.path(), SkillScope::User, true).unwrap();
+        let outside = dir.path().join("other");
+        std::fs::write(&outside, "after").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(outside, &path).unwrap();
+        assert!(load_body(&skill).is_err());
     }
 
     #[test]

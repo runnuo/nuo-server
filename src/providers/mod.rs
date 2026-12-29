@@ -1,6 +1,8 @@
 //! Provider state shared by sessions belonging to one server.
+pub(crate) mod grants;
 pub mod proxy;
 pub mod quota_cache;
+pub(crate) mod stream;
 
 use nuo_persistence::{connection_usage::ConnectionUsage, db::PersistenceHandle};
 

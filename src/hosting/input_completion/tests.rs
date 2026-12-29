@@ -282,10 +282,15 @@ async fn skill_completions_trigger_inline_anywhere() {
         "policy": { "allow_implicit_invocation": true }
     }))
     .unwrap();
-    registry.replace(vec![skill]);
+    let mut explicit = skill.clone();
+    explicit.name = "tool-only".into();
+    explicit.policy.allow_implicit_invocation = false;
+    let mut invalid = skill.clone();
+    invalid.name = "two words".into();
+    registry.replace(vec![skill, explicit, invalid]);
 
-    let engine =
-        InputCompletionEngine::new(catalog(), temp.path().to_path_buf()).with_skills(registry);
+    let engine = InputCompletionEngine::new(catalog(), temp.path().to_path_buf())
+        .with_skills(registry.clone());
 
     // 1. Direct namespace trigger `@skill:`
     let input = "hello @skill:";
@@ -300,6 +305,17 @@ async fn skill_completions_trigger_inline_anywhere() {
             .iter()
             .any(|i| i.label == "@skill:skill-creator" && i.insert_text == "@skill:skill-creator ")
     );
+
+    assert_eq!(items.len(), 1);
+    registry
+        .set_session_enabled("skill-creator", false)
+        .unwrap();
+    assert!(
+        engine
+            .complete_skills(input, "skill:", 6, input.len())
+            .is_empty()
+    );
+    registry.set_session_enabled("skill-creator", true).unwrap();
 
     // 2. Multiline cursor anywhere in content
     let input = "First line\nSecond line with @skill:creat and more text";

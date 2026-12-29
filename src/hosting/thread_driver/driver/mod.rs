@@ -454,7 +454,6 @@ impl DriverCtx {
                 Incoming::Wake(wake_target) => self.handle_followup_wake(wake_target).await,
             }
         }
-        self.shutdown();
     }
 
     /// Wait for the next request or follow-up wake, servicing background
@@ -815,10 +814,7 @@ impl DriverCtx {
             | AgentRequest::InterruptSubagent { .. }
             | AgentRequest::PermissionReply { .. }
             | AgentRequest::UserQuestionReply { .. }
-            | AgentRequest::StdinReply { .. }
-            | AgentRequest::RevokePermission { .. }
-            | AgentRequest::ClearAllPermissions
-            | AgentRequest::ToggleTool { .. } => self.handle_permissions(req, &*config).await,
+            | AgentRequest::StdinReply { .. } => self.handle_permissions(req).await,
             AgentRequest::SwitchConnection { .. }
             | AgentRequest::RegisterProvider { .. }
             | AgentRequest::AddConnection { .. }
@@ -852,10 +848,9 @@ impl DriverCtx {
             | AgentRequest::QueryThreadTree
             | AgentRequest::QueryTokenUsage { .. }
             | AgentRequest::QueryUsageStats { .. }
-            | AgentRequest::QueryThreadContext
             | AgentRequest::QueryContextPlan
             | AgentRequest::ReloadRuntime
-            | AgentRequest::EndThread => self.handle_thread_lifecycle(req, &*config).await,
+            | AgentRequest::EndThread => self.handle_thread_lifecycle(req).await,
             AgentRequest::TrustWorkspace { domains, decision } => {
                 self.handle_trust_workspace(domains, decision).await
             }
@@ -864,9 +859,13 @@ impl DriverCtx {
             }
             AgentRequest::RevokeWorkspaceTrust => self.handle_revoke_workspace_trust().await,
             AgentRequest::SlashCommand(cmd) => self.handle_slash(cmd, config, provider_usage).await,
-            AgentRequest::ToggleMcpServer { .. } | AgentRequest::ReconnectMcpServer { .. } => {
-                self.handle_mcp(req, &*config).await
-            }
+            AgentRequest::QueryThreadContext
+            | AgentRequest::RevokePermission { .. }
+            | AgentRequest::ClearAllPermissions
+            | AgentRequest::ToggleSkill { .. }
+            | AgentRequest::ToggleTool { .. }
+            | AgentRequest::ToggleMcpServer { .. }
+            | AgentRequest::ReconnectMcpServer { .. } => self.handle_capabilities(req).await,
             AgentRequest::QueryInputHistory
             | AgentRequest::RecordInputHistory { .. }
             | AgentRequest::DeleteInputHistoryEntry { .. }
@@ -1013,19 +1012,13 @@ impl DriverCtx {
         }
     }
 
-    /// Permission and human-reply requests, plus session tool toggles.
-    async fn handle_permissions(
-        &mut self,
-        req: AgentRequest,
-        config: &nuo_persistence::config::Config,
-    ) {
+    /// Permission and human-reply requests.
+    async fn handle_permissions(&mut self, req: AgentRequest) {
         let agent = Arc::clone(&self.agent);
         let session = Arc::clone(&self.session);
         let resp_tx = self.resp_tx.clone();
         let lifecycle = Arc::clone(&self.lifecycle);
         let subagent_registry = Arc::clone(&self.subagent_registry);
-        let skills_registry = Arc::clone(&self.skills_registry);
-        let mcp_runtime = Arc::clone(&self.mcp_runtime);
         match req {
             AgentRequest::Interrupt => {
                 crate::handlers::handlers_permission::interrupt(
@@ -1092,48 +1085,13 @@ impl DriverCtx {
                 )
                 .await;
             }
-            AgentRequest::RevokePermission { tool, scope } => {
-                crate::handlers::handlers_thread::revoke_permission(
-                    &agent,
-                    &skills_registry,
-                    &mcp_runtime,
-                    config,
-                    &resp_tx,
-                    tool,
-                    scope,
-                );
-            }
-            AgentRequest::ClearAllPermissions => {
-                crate::handlers::handlers_thread::clear_all_permissions(
-                    &agent,
-                    &skills_registry,
-                    &mcp_runtime,
-                    config,
-                    &resp_tx,
-                );
-            }
-            AgentRequest::ToggleTool { name, enabled } => {
-                crate::handlers::handlers_thread::toggle_tool(
-                    &agent,
-                    &skills_registry,
-                    &mcp_runtime,
-                    config,
-                    &resp_tx,
-                    name,
-                    enabled,
-                );
-            }
             other => unreachable!("permission request routed to wrong handler: {other:?}"),
         }
     }
 
     /// Thread lifecycle, thread reads, runtime reload, and the unreachable
     /// driver-queue `EndThread`.
-    async fn handle_thread_lifecycle(
-        &mut self,
-        req: AgentRequest,
-        config: &nuo_persistence::config::Config,
-    ) {
+    async fn handle_thread_lifecycle(&mut self, req: AgentRequest) {
         let agent = Arc::clone(&self.agent);
         let session = Arc::clone(&self.session);
         let resp_tx = self.resp_tx.clone();
@@ -1196,15 +1154,6 @@ impl DriverCtx {
                     event_cap,
                 )
                 .await;
-            }
-            AgentRequest::QueryThreadContext => {
-                crate::handlers::handlers_thread::query_context(
-                    &agent,
-                    &skills_registry,
-                    &mcp_runtime,
-                    config,
-                    &resp_tx,
-                );
             }
             AgentRequest::QueryContextPlan => {
                 // The id and the plan must be captured together: a session
@@ -1290,9 +1239,12 @@ impl DriverCtx {
         )
         .await;
     }
+}
 
-    /// Abort any background tasks still owned by the loop.
-    fn shutdown(&mut self) {
+impl Drop for DriverCtx {
+    // EndThread can drop the driver before it handles a queued OAuth cancellation.
+    // Abort owned tasks here so the callback listener closes on every exit path.
+    fn drop(&mut self) {
         self.titler.abort();
         if let Some(task) = self.active_oauth_task.take() {
             task.abort();

@@ -343,7 +343,7 @@ mod tests {
     fn deepseek_with_extras() -> Connection {
         Connection {
             name: "deepseek-personal".into(),
-            provider: "deepseek".into(),
+            provider: "deepseek-api".into(),
             models: ModelScopeConfig {
                 filter: None,
                 include: vec![DeclaredModel {
@@ -422,7 +422,7 @@ mod tests {
             connections: vec![
                 Connection {
                     name: "metered-conn".into(),
-                    provider: "deepseek".into(),
+                    provider: "deepseek-api".into(),
                     entitlement: nuo_protocol::Entitlement::Metered,
                     ..Default::default()
                 },
@@ -464,7 +464,7 @@ mod tests {
                 },
                 Connection {
                     name: "good".into(),
-                    provider: "deepseek".into(),
+                    provider: "deepseek-api".into(),
                     ..Default::default()
                 },
             ],
@@ -506,7 +506,7 @@ mod tests {
             connections: vec![
                 Connection {
                     name: "dup".into(),
-                    provider: "deepseek".into(),
+                    provider: "deepseek-api".into(),
                     ..Default::default()
                 },
                 Connection {
@@ -521,7 +521,7 @@ mod tests {
 
         let loaded = Connections::load();
         assert_eq!(loaded.names(), vec!["dup".to_string()]);
-        assert_eq!(loaded.get("dup").unwrap().provider, "deepseek");
+        assert_eq!(loaded.get("dup").unwrap().provider, "deepseek-api");
     }
 
     #[test]

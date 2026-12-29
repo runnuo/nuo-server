@@ -52,9 +52,8 @@ pub(super) fn observe(prompt: &str, id: &str, now: i64) -> Option<Item> {
 
 impl DialogueMemory {
     pub(crate) fn profile(&self, key: &str) -> Result<Option<String>, String> {
-        let rows = self
-            .store
-            .transaction(|tx| tx.profile(key, current_time_s()))?;
+        let now = current_time_s();
+        let rows = self.scoped(key, now, |tx| tx.profile(key, now))?;
         if rows.is_empty() {
             return Ok(None);
         }
@@ -88,7 +87,7 @@ impl DialogueMemory {
         );
         match verb {
             "" => {
-                let items = self.store.transaction(|tx| tx.profile(key, now))?;
+                let items = self.scoped(key, now, |tx| tx.profile(key, now))?;
                 let status = self.semantic_status();
                 let rows = serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?;
                 Ok(format!(
@@ -111,7 +110,7 @@ impl DialogueMemory {
             "pin" | "set" if !writable => Err("Role memory is read-only.".into()),
             "pin" | "set" if valid && valid_value => {
                 let kind = if verb == "pin" { "instruction" } else { "fact" };
-                let saved = self.store.transaction(|tx| {
+                let saved = self.scoped(key, now, |tx| {
                     let rows = tx.profile(key, now)?;
                     if rows
                         .iter()

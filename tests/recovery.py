@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import threading
 
-from qualification import CLI, MockServer, Provider, cli, command, configure, daemon, ids, turn
+from qualification import CLI, SERVER, MockServer, Provider, cli, command, configure, daemon, ids, turn
 
 
 class PausedProvider(Provider):
@@ -22,6 +22,12 @@ class PausedProvider(Provider):
         super().do_POST()
 
 
+def storage(home, operation):
+    result = subprocess.run(**command(home, SERVER, "storage", operation),
+                            check=True, capture_output=True, timeout=30)
+    return json.loads(result.stdout)
+
+
 def exercise(home):
     record = home / "nuo-server/instance/server.json"
     with daemon(home) as proc:
@@ -34,6 +40,10 @@ def exercise(home):
             except ConnectionResetError:
                 pass
         before = ids(home)
+        assert storage(home, "status")["journal"]["segment_bytes"] > 0
+        busy = subprocess.run(**command(home, SERVER, "storage", "compact"),
+                              capture_output=True, timeout=10)
+        assert busy.returncode != 0 and b"lock" in busy.stderr
         assert len(before) == 1
         PausedProvider.pause.set()
         with subprocess.Popen(**command(home, CLI, "--new", "--headless", "-p", "interrupted", "--json"),
@@ -75,7 +85,15 @@ def exercise(home):
     with daemon(home):
         assert saved <= ids(home)
         turn(home, "after journal repair")
-    print("slow header timeout, interrupted turn, token rotation, reconnect and journal failure passed")
+    report = storage(home, "compact")
+    assert report["failed_sessions"] == 0 and report["compacted_sessions"] > 0
+    assert report["after"]["checkpoint_bytes"] > 0
+    assert storage(home, "compact")["compacted_sessions"] == 0
+    with daemon(home):
+        assert saved <= ids(home)
+        resumed = cli(home, "--headless", "--resume", "-p", "after checkpoint", "--json")
+        assert '"round_completed"' in resumed and "pong" in resumed
+    print("slow header timeout, interrupted turn, token rotation, reconnect, journal failure and checkpoint recovery passed")
 
 
 if __name__ == "__main__":

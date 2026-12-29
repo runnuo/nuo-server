@@ -6,6 +6,8 @@ use super::*;
 /// Summary of unified storage maintenance operations.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StorageMaintenanceReport {
+    #[serde(default)]
+    pub journal: Option<JournalMaintenance>,
     pub reclaimed_blobs: usize,
     pub reclaimed_blob_bytes: u64,
     /// Pre-images whose retention window elapsed this pass. Their journal rows
@@ -45,6 +47,70 @@ impl PersistenceHandle {
         writer.ensure_ready()?;
         Ok(writer)
     }
+}
+
+/// Read an existing catalog from an owner CLI without acquiring a writer
+/// lease, creating an instance or attempting schema migration. The snapshot
+/// uses the same read-only connection and schema checks as a hosted reader.
+pub fn read_local_kv_prefix(
+    dirs: &nuo_host::paths::Dirs,
+    prefix: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let path = dirs.db_file();
+    if !path.try_exists().map_err(|error| error.to_string())? {
+        return Ok(Vec::new());
+    }
+    let conn = open_reader_snapshot(&path).map_err(|error| error.to_string())?;
+    super::kv_store::kv_with_prefix(&conn, prefix).map_err(|error| error.to_string())
+}
+
+/// List keys matching a literal, case-sensitive prefix in ascending binary order
+/// without reading values or acquiring a writer lease.
+pub fn read_local_kv_keys_with_prefix(
+    dirs: &nuo_host::paths::Dirs,
+    prefix: &str,
+) -> Result<Vec<String>, String> {
+    let path = dirs.db_file();
+    if !path.try_exists().map_err(|error| error.to_string())? {
+        return Ok(Vec::new());
+    }
+    let conn = open_reader_snapshot(&path).map_err(|error| error.to_string())?;
+    super::kv_store::kv_keys_with_prefix(&conn, prefix).map_err(|error| error.to_string())
+}
+
+/// Read only requested keys in a single read transaction. Missing keys
+/// are absent from the result, including before the first database creation.
+pub fn read_local_kv_keys(
+    dirs: &nuo_host::paths::Dirs,
+    keys: impl IntoIterator<Item = String>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut values = std::collections::HashMap::new();
+    let mut keys = keys.into_iter().peekable();
+    let path = dirs.db_file();
+    if keys.peek().is_none() || !path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(values);
+    }
+    let conn = open_reader_snapshot(&path).map_err(|e| e.to_string())?;
+    for key in keys {
+        if let Some(value) = super::kv_store::get_kv(&conn, &key).map_err(|e| e.to_string())? {
+            values.insert(key, value);
+        }
+    }
+    Ok(values)
+}
+
+fn open_reader_snapshot(path: &Path) -> Result<Connection> {
+    let fresh = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    fresh.pragma_update(None, "query_only", true)?;
+    fresh.busy_timeout(Duration::from_millis(250))?;
+    fresh.pragma_update(None, "cache_size", -8192)?; // 8 MiB page cache per reader
+    let _ = fresh.pragma_update(None, "mmap_size", 268_435_456_i64);
+    fresh.set_prepared_statement_cache_capacity(64);
+    prepare_checked_out_reader(&fresh)?;
+    Ok(fresh)
 }
 
 fn prepare_checked_out_reader(conn: &Connection) -> Result<()> {
@@ -545,7 +611,10 @@ impl PersistenceHandle {
         older_than_ms: u64,
         now_ms: u64,
     ) -> Result<usize, PersistenceError> {
-        self.shards.expire_preimages(older_than_ms, now_ms).await
+        let handle = self.clone();
+        tokio::task::spawn_blocking(move || handle.expire_preimages_blocking(older_than_ms, now_ms))
+            .await
+            .map_err(|_| PersistenceError::WriterDown)?
     }
 
     /// Blocking variant of [`Self::expire_preimages`], for the maintenance pass.
@@ -554,7 +623,40 @@ impl PersistenceHandle {
         older_than_ms: u64,
         now_ms: u64,
     ) -> Result<usize, PersistenceError> {
-        self.shards.expire_preimages_blocking(older_than_ms, now_ms)
+        self.ensure_ready()
+            .map_err(|_| PersistenceError::WriterDown)?;
+        let mut total = 0;
+        let root = crate::thread::journal_root(&self.db_path);
+        for (thread_id, ids) in self.shards.pending_expirations(older_than_ms)? {
+            // Derived state cannot nominate a path outside this journal root
+            // or recreate a journal that was removed offline.
+            if thread_id.is_empty()
+                || matches!(thread_id.as_str(), "." | ".." | "aliases")
+                || thread_id.contains(['/', '\\', '\0'])
+                || !root
+                    .join(&thread_id)
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_dir())
+            {
+                return Err(PersistenceError::Encode(
+                    "missing or invalid journal for pre-image expiry".into(),
+                ));
+            }
+            let journal = crate::thread::open_journal(&self.db_path, &thread_id);
+            if journal.is_deleted() {
+                continue;
+            }
+            for batch in ids.chunks(1024) {
+                futures::executor::block_on(
+                    journal.append_workspace_effects_expired(batch, now_ms),
+                )
+                .map_err(PersistenceError::Encode)?;
+                total += futures::executor::block_on(
+                    self.shards.project_expirations(&thread_id, batch, now_ms),
+                )?;
+            }
+        }
+        Ok(total)
     }
 
     /// Read the newest confirmed, not-yet-reversed reversible effects from the
@@ -628,6 +730,54 @@ impl PersistenceHandle {
             .await
             .map_err(|_| PersistenceError::WriterDown)?;
         ack_rx.await.map_err(|_| PersistenceError::WriterDown)?
+    }
+
+    /// Atomically replace an exact stored string, or create a missing entry
+    /// when `expected` is `None`. A conflict returns `Ok(false)`. Success is
+    /// acknowledged after SQLite commits. If the caller drops its future or
+    /// loses the acknowledgement, it must re-read before assuming ownership.
+    pub async fn compare_exchange_kv(
+        &self,
+        key: String,
+        expected: Option<String>,
+        value: String,
+    ) -> Result<bool, PersistenceError> {
+        let (ack, rx) = oneshot::channel();
+        self.supervisor
+            .send(PersistenceCommand::CompareExchangeKV {
+                key,
+                expected,
+                value,
+                ack,
+            })
+            .await
+            .map_err(|_| PersistenceError::WriterDown)?;
+        rx.await.map_err(|_| PersistenceError::WriterDown)?
+    }
+
+    /// Atomically CAS `key`, persist evicted archive entries, and prune oldest
+    /// entries under `prune` beyond `keep` inside one SQLite transaction.
+    pub async fn compare_exchange_kv_with_archive(
+        &self,
+        key: String,
+        expected: Option<String>,
+        value: String,
+        archive_entries: Vec<(String, String)>,
+        prune: Option<(String, usize)>,
+    ) -> Result<bool, PersistenceError> {
+        let (ack, rx) = oneshot::channel();
+        self.supervisor
+            .send(PersistenceCommand::CompareExchangeKVWithArchive {
+                key,
+                expected,
+                value,
+                archive_entries,
+                prune,
+                ack,
+            })
+            .await
+            .map_err(|_| PersistenceError::WriterDown)?;
+        rx.await.map_err(|_| PersistenceError::WriterDown)?
     }
 
     /// Synchronously set a key-value entry.
@@ -835,18 +985,7 @@ impl PersistenceHandle {
                     // Stale or wedged pooled handle; discard and try another or cold-open.
                     continue;
                 }
-                let fresh = Connection::open_with_flags(
-                    &self.db_path,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )?;
-                fresh.pragma_update(None, "query_only", true)?;
-                fresh.busy_timeout(Duration::from_millis(250))?;
-                fresh.pragma_update(None, "cache_size", -8192)?; // 8 MiB page cache per reader
-                let _ = fresh.pragma_update(None, "mmap_size", 268_435_456_i64);
-                fresh.set_prepared_statement_cache_capacity(64);
-                prepare_checked_out_reader(&fresh)?;
-                break fresh;
+                break open_reader_snapshot(&self.db_path)?;
             };
             // Register only after every fallible step: an error must not leak a
             // registration whose guard was never constructed.
@@ -1217,12 +1356,12 @@ impl PersistenceHandle {
         &self,
         retention_limit: usize,
     ) -> Result<StorageMaintenanceReport, PersistenceError> {
+        self.ensure_ready()
+            .map_err(|_| PersistenceError::WriterDown)?;
         let mut report = StorageMaintenanceReport::default();
 
         // 1. Fail-closed catch-up before GC: ensure derived content shards
-        //    reflect every authoritative journal before computing live blobs
-        //. A lagging or missing shard must never cause GC to
-        //    delete blobs still referenced by journals.
+        // reflect every authoritative journal before computing live blobs.
         let projections_caught_up = match crate::thread::catch_up_projections_for(self) {
             Ok(_) => match crate::thread::all_journals_caught_up(self) {
                 Ok(true) => true,
@@ -1249,29 +1388,25 @@ impl PersistenceHandle {
             }
         };
 
-        // 2. Expire pre-images past the retention window, *then* sweep the CAS.
-        //
-        // Order is load-bearing: the sweep's live set is derived from the journal,
-        // so expiring first is what makes an aged-out pre-image actually
-        // reclaimable. Sweeping first would keep every pre-image alive forever,
-        // because nothing would ever remove it from the live set.
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        // 2. Select candidates only from caught-up projections. An expiry
+        // frame must be durable before its bytes can leave the live set.
+        let now_ms = super::unix_ms();
         let window_ms = crate::workspace_effects::DEFAULT_PREIMAGE_RETENTION_DAYS
             .saturating_mul(24 * 60 * 60 * 1000);
-        match self.expire_preimages_blocking(now_ms.saturating_sub(window_ms), now_ms) {
-            Ok(expired) => report.expired_preimages = expired,
-            Err(error) => {
-                tracing::warn!(%error, "pre-image retention sweep failed; keeping all pre-images");
-            }
-        }
+        let safe_to_sweep = projections_caught_up
+            && match self.expire_preimages_blocking(now_ms.saturating_sub(window_ms), now_ms) {
+                Ok(expired) => {
+                    report.expired_preimages = expired;
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "pre-image retention failed, skipping blob collection");
+                    false
+                }
+            };
 
-        // 3. Fail-closed CAS blob sweep against reader snapshot with an mtime
-        //    grace window so freshly written blobs in `prepare_save` cannot
-        // race with GC.
-        if projections_caught_up && let Some(ref blob_store) = self.blob_store {
+        // 3. Preserve the grace period for concurrent unprojected writes.
+        if safe_to_sweep && let Some(ref blob_store) = self.blob_store {
             let (blob_count, blob_bytes) = match self.reader().and_then(|r| r.live_blob_hashes()) {
                 Ok(live) => {
                     blob_store.retain_only_with_grace(&live, crate::blobs::DEFAULT_BLOB_GC_GRACE)
@@ -1322,7 +1457,9 @@ impl PersistenceHandle {
             for entry in entries.flatten() {
                 let file = entry.path().join("memory.db");
                 if entry.file_type().is_ok_and(|t| t.is_dir())
-                    && nuo_protocol::is_valid_role_id(&entry.file_name().to_string_lossy())
+                    && nuo_protocol::is_valid_agent_definition_id(
+                        &entry.file_name().to_string_lossy(),
+                    )
                     && !file.is_symlink()
                     && file.is_file()
                 {
@@ -1345,13 +1482,25 @@ impl PersistenceHandle {
         }
 
         let journal_root = crate::thread::journal_root(&self.db_path);
-        match backup_mgr.create_journal_snapshot_with_pruned(&journal_root, retention_limit) {
-            Ok((path, pruned)) => {
-                report.created_journal_backup = path;
-                report.pruned_backups = report.pruned_backups.saturating_add(pruned);
-            }
-            Err(error) => {
-                tracing::warn!(%error, "rolling journal snapshot failed during maintenance");
+        // Seal even small tails before backup. A failed checkpoint must not
+        // evict the last good generation or promote unreadable input.
+        match super::journal_maintenance::compact(&journal_root, true) {
+            Ok(summary) => report.journal = Some(summary),
+            Err(error) => tracing::warn!(%error, "journal maintenance scan failed"),
+        }
+        if report
+            .journal
+            .as_ref()
+            .is_some_and(|summary| summary.failed_sessions == 0)
+        {
+            match backup_mgr.create_journal_snapshot_with_pruned(&journal_root, retention_limit) {
+                Ok((path, pruned)) => {
+                    report.created_journal_backup = path;
+                    report.pruned_backups = report.pruned_backups.saturating_add(pruned);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "rolling journal snapshot failed during maintenance");
+                }
             }
         }
 

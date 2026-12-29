@@ -57,6 +57,12 @@ pub(crate) async fn build_full_session_snapshot(
         workspace_security,
         retry_pending: session.retry_pending().await.is_some(),
         role: session.role(),
+        agent_name: hosted
+            .agent_for_session_end
+            .as_ref()
+            .and_then(|agent| agent.active_agent_name())
+            .or_else(|| session.agent_name()),
+        room: session.room_config(),
         workspace: session
             .workspace()
             .map(|workspace| workspace.root.to_string_lossy().to_string()),

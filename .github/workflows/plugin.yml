@@ -53,8 +53,8 @@ jobs:
         working-directory: plugin
         run: |
           if test -f Cargo.toml; then
-            python3 ../nuo-lib/scripts/plugin.py configure
+            python3 ../nuo-server/scripts/plugin.py configure
             cargo fmt --all --check
             cargo clippy --locked --all-targets -- -D warnings
           fi
-          python3 ../nuo-lib/scripts/plugin.py test --server ../nuo-server/target/debug/nuo-server
+          python3 ../nuo-server/scripts/plugin.py test --server ../nuo-server/target/debug/nuo-server

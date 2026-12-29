@@ -57,6 +57,10 @@ pub enum Projection {
 /// of treating it as an unrecorded project path.
 pub const PROJECT_CONFIG_FILE: &str = ".nuo/config.toml";
 
+/// Shared skills are scanned first so a Nuo-specific project skill wins.
+pub const SHARED_SKILLS: &str = ".agents/skills";
+pub const PROJECT_SKILLS: &str = ".nuo/skills";
+
 /// Every project surface the shipped build reads, 1:1 with [`TrustDomain::ALL`].
 ///
 /// `nuo-persistence`'s digest projection derives its path sets from this table
@@ -75,7 +79,7 @@ pub const ASSET_SOURCES: &[AssetSource] = &[
     },
     AssetSource {
         domain: TrustDomain::Skills,
-        paths: &[".nuo/skills"],
+        paths: &[SHARED_SKILLS, PROJECT_SKILLS],
         projection: Projection::None,
     },
     AssetSource {
@@ -118,10 +122,6 @@ pub struct ExcludedSource {
 
 /// Project surfaces that are deliberately not admitted.
 pub const EXCLUDED_SOURCES: &[ExcludedSource] = &[
-    ExcludedSource {
-        path: ".agents/skills",
-        reason: "project skills live under `.nuo/skills/`; `.agents/` is not read",
-    },
     ExcludedSource {
         path: ".nuo/commands",
         reason: "no loader ships; the markdown-template claims in slash_handler.rs, \

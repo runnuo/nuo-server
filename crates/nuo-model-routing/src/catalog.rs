@@ -154,7 +154,7 @@ pub async fn fetch_bearer_models_response(
     let root = nuo_protocol::ApiRoot::parse(req.base_url).map_err(ModelListError::BadEndpoint)?;
     let endpoint = root.append("models");
     let user_agent = req.user_agent.unwrap_or(nuo_model_wire::NUO_USER_AGENT);
-    let mut request = nuo_model_wire::transport::Request::new(netune::Method::GET, &endpoint)
+    let mut request = nuo_model_wire::transport::Request::new(http::Method::GET, &endpoint)
         .header("user-agent", user_agent);
     if !req.api_key.expose_secret().trim().is_empty() {
         request = request.header(

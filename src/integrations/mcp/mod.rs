@@ -12,23 +12,5 @@ mod runtime;
 pub use catalog::McpCatalog;
 pub use client::{McpNotification, McpNotificationSink, McpServer};
 use client::{connect_server, reconnect_server, refresh_server_tools};
+pub use nuo_protocol::{McpConnectionFailure, McpServerState};
 pub use runtime::{McpRuntime, ReconfigureReport};
-/// Runtime status reported by the MCP connector (owned by `nuo-server`) for each configured server.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum McpConnectionStatus {
-    Connecting,
-    Connected { tools: usize },
-    Disabled,
-    Failed(String),
-}
-
-impl std::fmt::Display for McpConnectionStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Connecting => write!(f, "connecting…"),
-            Self::Connected { tools } => write!(f, "connected ({} tools)", tools),
-            Self::Disabled => write!(f, "disabled"),
-            Self::Failed(error) => write!(f, "failed: {}", error),
-        }
-    }
-}

@@ -43,7 +43,7 @@ Alt-k → Provider Quotas
 ```
 
 The dashboard opens scoped to every provider; pick one row to scope it (for example
-`google-antigravity`). Provider connections themselves are managed from the Connections surface
+`antigravity`). Provider connections themselves are managed from the Connections surface
 (palette → Connections, or `a` in the model picker).
 
 Quota and usage are deliberately separate domains: quota reflects provider-enforced allowances, while usage reflects Nuo-side accounting.

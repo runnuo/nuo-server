@@ -12,7 +12,9 @@ use crate::hosting::thread_driver::send_harness_state_for_session;
 use crate::hosting::thread_view::{build_sessions_overview, short_session_id};
 use nuo_agent::Agent;
 use nuo_persistence::thread::ThreadSession;
+use nuo_plugin_host::roles::{ROLE_PLUGIN_TRUST_SCOPE, evaluate_role_plugin_admission};
 use nuo_protocol::{AgentResponse, CommandResult, LoopStatus};
+use nuo_trust::Admission;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -107,18 +109,18 @@ pub(crate) async fn apply_title(
     Ok(title)
 }
 
-pub(crate) async fn role(mut env: SlashEnv<'_>, name: &str, args: &str, parts: &[&str]) {
+pub(crate) async fn agent(mut env: SlashEnv<'_>, name: &str, args: &str, parts: &[&str]) {
     let SlashEnv {
         resp_tx, session, ..
     } = env;
-    // `/role [id] [--new]`:
+    // `/agent [id] [--new]`:
     // With no argument, list available built-in and global custom roles.
     // With an id, hot-swap the active role profile on the current thread in
     // place; pass `--new` / `-n` to start a fresh thread with that role.
     let target = parts.get(1).map(|s| s.trim()).filter(|s| !s.is_empty());
     match target {
         None => {
-            let registry = nuo_plugin_host::roles::RolePluginRegistry::load();
+            let registry = nuo_plugin_host::roles::AgentDefinitionRegistry::load();
             let mut lines = Vec::new();
 
             let current = session
@@ -130,11 +132,11 @@ pub(crate) async fn role(mut env: SlashEnv<'_>, name: &str, args: &str, parts: &
                 .workspace_root()
                 .map(|r| format!(" ({})", r.display()))
                 .unwrap_or_default();
-            lines.push(format!("Active role: `{current}`{ws_str}\n"));
+            lines.push(format!("Active agent: `{current}`{ws_str}\n"));
 
-            lines.push("Available roles:".to_string());
-            lines.push("  Built-in roles:".to_string());
-            for preset in nuo_protocol::MainAgentRole::ALL {
+            lines.push("Available agents:".to_string());
+            lines.push("  Built-in agents:".to_string());
+            for preset in nuo_protocol::AgentSelection::ALL {
                 lines.push(format!(
                     "    • `{}` — {}",
                     preset.as_str(),
@@ -144,25 +146,23 @@ pub(crate) async fn role(mut env: SlashEnv<'_>, name: &str, args: &str, parts: &
 
             if !registry.is_empty() {
                 lines.push(String::new());
-                lines.push(
-                    "  Role plugins (~/.config/nuo-server/roles/<id>/role.toml):".to_string(),
-                );
+                lines.push("  Installed agents:".to_string());
+                let now_s = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let grants = session
+                    .persistence()
+                    .load_workspace_trust_grants_blocking(ROLE_PLUGIN_TRUST_SCOPE);
                 for (id, plugin) in &registry.plugins {
                     let m = &plugin.manifest;
                     let desc = m.description.as_deref().unwrap_or(m.name.as_str());
-                    let admission_info = if plugin.requires_admission() {
-                        let now_s = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        let admission = nuo_plugin_host::roles::check_role_plugin_admission(
-                            session.persistence(),
-                            plugin,
-                            now_s,
-                        );
-                        format!(" [admission: {}]", admission.as_str())
-                    } else {
-                        String::new()
+                    let admission = grants.as_ref().map_or(Admission::Pending, |grants| {
+                        evaluate_role_plugin_admission(plugin, grants, now_s)
+                    });
+                    let admission_info = match admission {
+                        Admission::NotRequired => String::new(),
+                        _ => format!(" [admission: {}]", admission.as_str()),
                     };
                     let unbound_info = if !m.workspace_bound() {
                         " [unbound]"
@@ -184,7 +184,7 @@ pub(crate) async fn role(mut env: SlashEnv<'_>, name: &str, args: &str, parts: &
 
             lines.push(String::new());
             lines.push(
-                "Usage: `/role <id>` to switch roles in place, `/role <id> --new` for a fresh thread, or `/role approve|revoke <id>` for plugin admission."
+                "Usage: `/agent <id>` to switch agents in place, `/agent <id> --new` for a fresh thread, or `/agent approve|revoke <id>` for plugin admission."
                     .to_string(),
             );
 
@@ -205,19 +205,19 @@ pub(crate) async fn role(mut env: SlashEnv<'_>, name: &str, args: &str, parts: &
                     resp_tx,
                     name,
                     args,
-                    format!("Usage: `/role {verb} <plugin-id>`"),
+                    format!("Usage: `/agent {verb} <plugin-id>`"),
                 )
                 .await;
                 return;
             };
-            let Some(plugin) = nuo_plugin_host::roles::RolePluginRegistry::load_one(plugin_id)
+            let Some(plugin) = nuo_plugin_host::roles::AgentDefinitionRegistry::load_one(plugin_id)
             else {
                 record_error(
                     session,
                     resp_tx,
                     name,
                     args,
-                    format!("No installed role plugin named `{plugin_id}`."),
+                    format!("No installed agent named `{plugin_id}`."),
                 )
                 .await;
                 return;
@@ -263,6 +263,8 @@ pub(crate) async fn role(mut env: SlashEnv<'_>, name: &str, args: &str, parts: &
                         workspace_security: env.agent.workspace_security(),
                         retry_pending: false,
                         role: Some(plugin_id.to_string()),
+                        agent_name: Some(activation.switched.name.clone()),
+                        room: session.room_config(),
                         workspace: session
                             .workspace_root()
                             .map(|w| w.to_string_lossy().to_string()),

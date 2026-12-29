@@ -393,7 +393,7 @@ async fn install_role_fixture(id: &'static str) {
         use nuo_protocol::PluginKind as Kind;
         use std::fs;
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let role = nuo_plugin_host::lifecycle::root(Kind::Role).join(id);
+        let role = nuo_plugin_host::lifecycle::root(Kind::Agent).join(id);
         fs::create_dir_all(&role).unwrap();
         for item in fs::read_dir(source.join("roles").join(id)).unwrap() {
             let path = item.unwrap().path();
@@ -402,7 +402,7 @@ async fn install_role_fixture(id: &'static str) {
             }
         }
         let database = crate::test_support::database();
-        nuo_plugin_host::lifecycle::decide(&database, Kind::Role, id, true).unwrap();
+        nuo_plugin_host::lifecycle::decide(&database, Kind::Agent, id, true).unwrap();
         for name in ["filesystem", "shell", "web", "philosophy-corpus"] {
             let dir = nuo_plugin_host::lifecycle::root(Kind::Tool).join(name);
             fs::create_dir_all(dir.join("bin")).unwrap();
@@ -481,7 +481,7 @@ async fn test_ops_role_assembles_with_full_operational_toolset() {
     install_role_fixture("operator").await;
 
     let base_identity = nuo_protocol::AgentIdentity::new("operator", "system operator");
-    let ops_profile = nuo_protocol::AgentRoleProfile::with_identity(
+    let ops_profile = nuo_protocol::AgentDefinition::with_identity(
         "operator",
         nuo_protocol::AgentIdentity::from_directive("Role: ops. Maintain host systems."),
     )
@@ -496,9 +496,9 @@ async fn test_ops_role_assembles_with_full_operational_toolset() {
         nuo_tool_sdk::BuiltinTool::SearchWeb,
         nuo_tool_sdk::BuiltinTool::SpawnAgent,
     ]))
-    .with_permissions(nuo_protocol::RolePermissions {
+    .with_permissions(nuo_protocol::AgentPermissions {
         confined: false,
-        ..nuo_protocol::RolePermissions::default()
+        ..nuo_protocol::AgentPermissions::default()
     });
     let params = BootstrapParams {
         human_channel: None,
@@ -555,11 +555,7 @@ async fn test_ops_role_assembles_with_full_operational_toolset() {
         "ops must have spawn_agent"
     );
 
-    // AST-level code parsing and dialog memory are excluded by design:
-    assert!(
-        !tool_names.contains("code_query"),
-        "ops must not have code_query"
-    );
+    // Cross-session dialog memory is excluded by design:
     assert!(
         !tool_names.contains("recall_memory"),
         "ops must not have recall_memory"
@@ -572,7 +568,7 @@ async fn test_philosophist_role_assembles_with_only_philosophist_tools() {
     install_role_fixture("philosophist").await;
 
     let base_identity = nuo_protocol::AgentIdentity::new("philosophist", "philosopher");
-    let profile = nuo_protocol::AgentRoleProfile::with_identity(
+    let profile = nuo_protocol::AgentDefinition::with_identity(
         "philosophist",
         nuo_protocol::AgentIdentity::from_directive("Role: philosophist. Engage in inquiry."),
     )
@@ -654,8 +650,20 @@ async fn test_philosophist_role_assembles_with_only_philosophist_tools() {
     );
     assert!(evidence.contains("my previous view"), "{evidence}");
     assert!(evidence.contains("philosophy-corpus/search_philosophy") && evidence.contains("康德"));
+    assert!(boot.agent.set_tool_enabled("search_philosophy", false));
+    let masked = boot.agent.prepare_round_material(&id, "康德").await;
+    let evidence = masked.evidence.unwrap();
+    assert!(evidence.contains("my previous view") && !evidence.contains("philosophy-corpus"));
+    assert!(boot.agent.set_tool_enabled("search_philosophy", true));
+    let restored = boot.agent.prepare_round_material(&id, "康德").await;
+    assert!(
+        restored
+            .evidence
+            .unwrap()
+            .contains("philosophy-corpus/search_philosophy")
+    );
     let mut frozen = boot.session.role_manifest().await.unwrap();
-    frozen.memory.as_mut().unwrap().write = nuo_protocol::RoleMemoryWrite::Off;
+    frozen.memory.as_mut().unwrap().write = nuo_protocol::AgentMemoryWrite::Off;
     frozen.permissions.deny.push("search_philosophy".into());
     boot.session.set_role(frozen).await.unwrap();
     let restricted = boot.agent.prepare_round_material(&id, "康德").await;
@@ -721,7 +729,7 @@ async fn test_session_teardown_releases_shared_fs_watcher_and_mcp_runtime() {
     let mk_params = |root: PathBuf, cancel: tokio_util::sync::CancellationToken| BootstrapParams {
         human_channel: None,
         identity: nuo_protocol::AgentIdentity::new("test", "teardown probe"),
-        preset: nuo_protocol::AgentRoleProfile::developer(),
+        preset: nuo_protocol::AgentDefinition::developer(),
         startup: ThreadStart::Fresh,
         project_root: Some(root),
         role: None,
@@ -871,4 +879,100 @@ async fn test_mcp_watcher_cancel_releases_arc_mcp_runtime() {
         "McpRuntime must drop completely once session tasks exit ([INV-WATCH-03])"
     );
     assert_eq!(hub.watched_path_count(), 0);
+}
+
+#[tokio::test]
+async fn delegated_package_reads_follow_live_grants_and_admission() {
+    use nuo_agent::spawn::SpawnRequest;
+    use nuo_plugin_host::lifecycle;
+    use nuo_protocol::PluginKind;
+
+    let (_paths, _guard) = sandbox_paths();
+    install_role_fixture("philosophist").await;
+    let dir = lifecycle::root(PluginKind::Agent).join("researcher");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("agent.toml"),
+        r#"
+schema_version = 5
+workspace = "unbound"
+[dependencies]
+tools = ["philosophy-corpus"]
+[capabilities]
+tools = ["search_philosophy", "spawn_agent"]
+[bindings.tools.search_philosophy]
+package = "philosophy-corpus"
+version = "^0.0.1"
+[delegation]
+tools = ["search_philosophy"]
+"#,
+    )
+    .unwrap();
+
+    let plugin = nuo_plugin_host::roles::AgentDefinitionRegistry::load_one("researcher").unwrap();
+    let config = Config {
+        collaboration: toml::from_str(
+            r#"
+spawn = ["researcher"]
+delegated_tools = ["researcher/philosophy-corpus/search_philosophy"]
+"#,
+        )
+        .unwrap(),
+        ..Default::default()
+    };
+    let grants = config.collaboration.clone();
+    let boot = assemble(BootstrapParams {
+        human_channel: None,
+        identity: plugin.identity(),
+        preset: nuo_protocol::AgentDefinition::from_plugin(&plugin),
+        startup: ThreadStart::Fresh,
+        project_root: None,
+        role: Some("researcher".into()),
+        unattended: false,
+        confined: true,
+        teardown_token: None,
+        shared_config: Some(Arc::new(tokio::sync::RwLock::new(config))),
+        shared_provider_usage: None,
+        shared_fs_watcher: None,
+        phase_sink: None,
+    })
+    .await
+    .unwrap();
+    let db = boot.session.persistence();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let args = serde_json::json!({"query":"康德"});
+    let lookup = || {
+        boot.spawn.runtime.run_scheduled_tool(
+            SpawnRequest {
+                role: "researcher".into(),
+                description: "Look up evidence".into(),
+                prompt: "Look up evidence".into(),
+                background: false,
+            },
+            &cancel,
+            async |id| boot.spawn.revalidate(id, db).await,
+            "search_philosophy",
+            &args,
+        )
+    };
+    let payload = lookup().await.unwrap();
+    assert!(payload.structured.unwrap().is_array());
+    boot.spawn.sync_grants(grants.spawn.as_deref(), &[], db);
+    assert!(lookup().await.unwrap_err().contains("canonical tool"));
+    boot.spawn
+        .sync_grants(grants.spawn.as_deref(), &grants.delegated_tools, db);
+    assert_eq!(
+        boot.spawn
+            .runtime
+            .available_child_tools("researcher")
+            .unwrap(),
+        ["search_philosophy"]
+    );
+    let store = db.clone();
+    tokio::task::spawn_blocking(move || {
+        lifecycle::decide(&store, PluginKind::Tool, "philosophy-corpus", false).unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(lookup().await.is_err());
 }

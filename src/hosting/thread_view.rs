@@ -3,11 +3,10 @@
 //!
 //! Extracted verbatim from `main.rs` to keep the binary entry-point focused on
 //! wiring rather than presentation shaping.
-use crate::integrations::mcp::McpConnectionStatus;
+use crate::integrations::mcp::{McpRuntime, McpServerState};
 use nuo_agent::Agent;
 use nuo_persistence::{config::Config, thread::ThreadSession};
-use nuo_protocol::{McpServerInfo, ModelInfo, ThreadContextSnapshot, ThreadOverview};
-use nuo_skills::SkillRegistry;
+use nuo_protocol::{McpServerInfo, ModelInfo, ThreadContextSnapshot, ThreadOverview, ToolInfo};
 
 /// First 8 characters of a session id — short enough for picker rows while
 /// still disambiguating in practice.
@@ -29,19 +28,13 @@ pub fn provider_key_status(_config: &Config) -> Vec<(String, bool)> {
 
 /// Build a render-ready snapshot of the live session for the session-context
 /// modal. Pulls model info from the catalog, tools/permissions/skills from the
-/// agent, and MCP per-server tool names by matching the `mcp__<server>__*`
-/// naming convention against the agent's installed tools.
+/// agent, and MCP server state from the same publication as the tools.
 ///
 /// Sent in reply to [`nuo_protocol::AgentRequest::QueryThreadContext`] and re-sent
 /// after any mutation ([`nuo_protocol::AgentRequest::RevokePermission`] /
 /// [`nuo_protocol::AgentRequest::ToggleTool`]) so the modal always reflects the
 /// post-change state.
-pub fn build_session_context(
-    agent: &Agent,
-    _skills_registry: &SkillRegistry,
-    mcp_statuses: &[(String, McpConnectionStatus)],
-    _config: &Config,
-) -> ThreadContextSnapshot {
+pub fn build_session_context(agent: &Agent, mcp_runtime: &McpRuntime) -> ThreadContextSnapshot {
     let provider_id = agent.provider.provider_id();
     let model = agent.provider.model();
 
@@ -88,37 +81,13 @@ pub fn build_session_context(
         description,
     };
 
-    let tools = agent.snapshot_tools();
+    let (tools, mcp) = mcp_runtime.with_statuses(|statuses| {
+        let tools = agent.snapshot_tools();
+        let mcp = mcp_servers(statuses, &tools);
+        (tools, mcp)
+    });
     let permissions = agent.allowed_tools_structured();
     let skills = agent.snapshot_skills();
-
-    // Per-server tool names: match the agent's installed tools by their
-    // `mcp__<server>__<tool>` naming convention. The status enum only carries a
-    // count, so this is where the per-server list is reconstructed.
-    let mcp = mcp_statuses
-        .iter()
-        .map(|(name, status)| {
-            let prefix = format!("mcp:{}", name);
-            let tool_names: Vec<String> = tools
-                .iter()
-                .filter(|t| t.source == prefix)
-                .map(|t| t.name.clone())
-                .collect();
-            let (connected, disabled, failure) = match status {
-                McpConnectionStatus::Connected { .. } => (true, false, None),
-                McpConnectionStatus::Disabled => (false, true, None),
-                McpConnectionStatus::Failed(reason) => (false, false, Some(reason.clone())),
-                McpConnectionStatus::Connecting => (false, false, None),
-            };
-            McpServerInfo {
-                name: name.clone(),
-                connected,
-                disabled,
-                failure,
-                tool_names,
-            }
-        })
-        .collect();
 
     ThreadContextSnapshot {
         model: model_info,
@@ -127,6 +96,26 @@ pub fn build_session_context(
         skills,
         mcp,
     }
+}
+
+/// Tools are already filtered by the live agent's admission policy. Match
+/// their publisher, since a sanitized public name can lose punctuation and
+/// a configured name can contain the double-underscore separator.
+fn mcp_servers(statuses: &[(String, McpServerState)], tools: &[ToolInfo]) -> Vec<McpServerInfo> {
+    let mut by_server = std::collections::HashMap::<&str, Vec<String>>::new();
+    for tool in tools {
+        if let Some(name) = tool.source.strip_prefix("mcp:") {
+            by_server.entry(name).or_default().push(tool.name.clone());
+        }
+    }
+    statuses
+        .iter()
+        .map(|(name, state)| McpServerInfo {
+            name: name.clone(),
+            state: *state,
+            tool_names: by_server.remove(name.as_str()).unwrap_or_default(),
+        })
+        .collect()
 }
 
 /// Heuristic model-capability hints for the Tools / Mcp / Skills / Permissions
@@ -193,4 +182,54 @@ pub async fn build_sessions_overview(session: &ThreadSession) -> Vec<ThreadOverv
     }
 
     overview
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::integrations::mcp::McpConnectionFailure;
+
+    #[test]
+    fn mcp_projection_uses_admitted_tool_sources_and_distinct_connection_states() {
+        let tool = |name: &str, source: &str| ToolInfo {
+            name: name.into(),
+            source: source.into(),
+            description: String::new(),
+            enabled: false,
+            parameters: None,
+            risk: None,
+            requires_user: false,
+            requires_vision: false,
+        };
+        let servers = mcp_servers(
+            &[
+                ("desk__v2.example".into(), McpServerState::Connected),
+                ("desk".into(), McpServerState::Disabled),
+                ("new".into(), McpServerState::Connecting),
+                (
+                    "slow".into(),
+                    McpServerState::Failed(McpConnectionFailure::Timeout),
+                ),
+            ],
+            &[
+                tool("mcp__desk__spoof", "builtin"),
+                tool(
+                    "mcp__desk__v2_example_4da84__lookup",
+                    "mcp:desk__v2.example",
+                ),
+            ],
+        );
+        assert_eq!(servers[0].state, McpServerState::Connected);
+        assert_eq!(
+            servers[0].tool_names,
+            ["mcp__desk__v2_example_4da84__lookup"]
+        );
+        assert_eq!(servers[1].state, McpServerState::Disabled);
+        assert!(servers[1].tool_names.is_empty());
+        assert_eq!(servers[2].state, McpServerState::Connecting);
+        assert_eq!(
+            servers[3].state,
+            McpServerState::Failed(McpConnectionFailure::Timeout)
+        );
+    }
 }

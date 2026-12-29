@@ -49,7 +49,7 @@ pub(crate) async fn switch_role_in_place(
             resp_tx,
             name,
             args,
-            format!("Could not apply role `{role_id}`"),
+            format!("Could not apply agent `{role_id}`"),
         )
         .await;
         return;
@@ -79,6 +79,8 @@ pub(crate) async fn switch_role_in_place(
             workspace_security: agent.workspace_security(),
             retry_pending: false,
             role: Some(role_id.to_string()),
+            agent_name: Some(activation.switched.name.clone()),
+            room: session.room_config(),
             workspace: current_workspace.map(|w| w.to_string_lossy().to_string()),
         }),
     ));
@@ -89,7 +91,7 @@ pub(crate) async fn switch_role_in_place(
         name,
         args,
         CommandResult::Text(format!(
-            "Switched active role to `{}` (`{}`). Use `/role {role_id} --new` to start a fresh thread.",
+            "Switched active agent to `{}` (`{}`). Use `/agent {role_id} --new` to start a fresh thread.",
             activation.switched.name, activation.switched.id,
         )),
     )
@@ -137,7 +139,7 @@ pub(crate) async fn start_fresh_session_with_role(
             resp_tx,
             name,
             args,
-            format!("Could not apply role `{role_id}`"),
+            format!("Could not apply agent `{role_id}`"),
         )
         .await;
         return;
@@ -161,6 +163,7 @@ pub(crate) async fn start_fresh_session_with_role(
     {
         Ok(id) => {
             agent.set_thread_id(&id);
+            agent.set_room_config(None);
             let fresh_posture = session.unattended().await;
             if agent.unattended() != fresh_posture {
                 agent.set_unattended(fresh_posture);
@@ -204,6 +207,8 @@ pub(crate) async fn start_fresh_session_with_role(
                     workspace_security: agent.workspace_security(),
                     retry_pending: false,
                     role: Some(role_id.to_string()),
+                    agent_name: Some(activation.switched.name.clone()),
+                    room: None,
                     workspace: target_workspace
                         .as_ref()
                         .map(|w| w.root.to_string_lossy().to_string()),
@@ -220,7 +225,7 @@ pub(crate) async fn start_fresh_session_with_role(
                 name,
                 args,
                 CommandResult::Text(format!(
-                    "Started new session {id} with role `{}` (`{}`){ws_info} — {}. Conversation reset for this role.",
+                    "Started new session {id} with agent `{}` (`{}`){ws_info} — {}. Conversation reset for this agent.",
                     activation.switched.name,
                     activation.switched.id,
                     activation.switched.description,
@@ -240,18 +245,10 @@ pub(crate) async fn restore_session_runtime(
     resp_tx: &mpsc::UnboundedSender<AgentResponse>,
     source: nuo_protocol::HookStartSource,
 ) {
-    // Restore role and identity from the session's manifest or role metadata.
+    // Restore agent definition and identity from the session's frozen manifest or role metadata.
     if let Some(manifest) = session.role_manifest().await {
-        let role_identity = manifest.identity.clone();
-        let mut role = nuo_protocol::AgentRoleProfile::with_identity(
-            manifest.role_id.clone(),
-            role_identity.clone(),
-        );
-        role.tools = nuo_protocol::ToolSelection::from_allowlist(&manifest.tools);
-        role.admit_mcp = manifest.admit_mcp.clone();
-        role.permissions = manifest.permissions.clone();
+        let role = nuo_protocol::AgentDefinition::from_manifest(&manifest);
         agent.apply_profile(&role);
-        agent.set_active_role(Some(manifest.role_id));
     } else if let Some(role_id) = session.role() {
         let _ = agent.apply_role(&role_id);
     }
@@ -259,6 +256,7 @@ pub(crate) async fn restore_session_runtime(
         .active_role()
         .unwrap_or_else(|| "developer".to_string());
     agent.set_permission_scope(permission_role, session.workspace_root());
+    agent.set_room_config(session.room_config());
 
     // Restore the thread's frozen project context. A resume is exactly
     // the moment the live workspace has most likely moved on, and it is the one

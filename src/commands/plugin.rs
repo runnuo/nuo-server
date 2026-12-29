@@ -2,18 +2,36 @@ use nuo_protocol::{ControlRequest, PluginKind};
 pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let json = args.iter().any(|s| s == "--json");
     let force = args.iter().any(|s| s == "--force");
+    let isolated = args.iter().filter(|s| *s == "--isolated").count();
     let words = args
         .iter()
         .map(String::as_str)
-        .filter(|s| *s != "--json" && *s != "--force")
+        .filter(|s| !matches!(*s, "--json" | "--force" | "--isolated"))
         .collect::<Vec<_>>();
-    let parse = |k: &str| PluginKind::parse(k).ok_or("expected provider, role or tool");
+    if isolated > 1 || (isolated == 1 && !matches!(words.as_slice(), ["install", _])) {
+        return Err("--isolated is only valid once for plugin install DIR".into());
+    }
+    // Keep the private snapshot alive until the daemon finishes installation.
+    let _snapshot;
+    let parse = |k: &str| PluginKind::parse(k).ok_or("expected provider, agent or tool");
     let request = match words.as_slice() {
+        ["activate", digest, group, id] if !force => ControlRequest::ActivateExtensionMember {
+            digest: (*digest).into(),
+            group: (*group).into(),
+            id: (*id).into(),
+        },
         ["install", source] => {
             let path = std::path::Path::new(source);
             if path.is_symlink() {
                 return Err("refusing a symlinked plugin directory".into());
             }
+            let path = if isolated == 1 {
+                let (stage, checked) = nuo_plugin_host::lifecycle::stage_isolated(path)?;
+                _snapshot = stage;
+                checked
+            } else {
+                path.to_path_buf()
+            };
             ControlRequest::InstallPlugin {
                 source: path
                     .canonicalize()?
@@ -23,6 +41,9 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 force,
             }
         }
+        ["uninstall", "revision", digest] if !force => ControlRequest::RemovePluginRevision {
+            digest: digest.to_string(),
+        },
         ["uninstall", kind, id] => ControlRequest::UninstallPlugin {
             kind: parse(kind)?,
             id: id.to_string(),
@@ -41,7 +62,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         },
         ["--help"] | ["-h"] => {
             println!(
-                "nuo-server plugin list | install DIR [--force] | uninstall KIND ID [--force] | reload KIND | approve KIND ID | revoke KIND ID [--json]"
+                "nuo-server plugin list | doctor [--json] | install DIR [--isolated] [--force] | activate DIGEST GROUP ID | uninstall KIND ID [--force] | reload KIND | approve KIND ID | revoke KIND ID [--json]"
             );
             return Ok(());
         }
@@ -54,17 +75,64 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn send(request: ControlRequest, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let display_name = |item: &serde_json::Value| {
+        let name = item["name"]
+            .as_str()
+            .unwrap_or_default()
+            .replace(char::is_control, " ");
+        if let Ok(o) = serde_json::from_value::<nuo_protocol::extension_contract::MemberOrigin>(
+            item["origin"].clone(),
+        ) && o.valid()
+        {
+            format!(
+                "{name} · {}/{}@{}",
+                o.extension,
+                o.member,
+                &o.revision[..12]
+            )
+        } else {
+            name
+        }
+    };
     let payload = owner_control(request).await?;
     let data: serde_json::Value = serde_json::from_str(&payload)?;
     if !json && let Some(summary) = data["summary"].as_str() {
         println!("{summary}");
     } else if !json && let Some(entries) = data["entries"].as_array() {
+        for extension in data["extensions"].as_array().into_iter().flatten() {
+            let labels = extension["provides"]
+                .as_object()
+                .into_iter()
+                .flat_map(|map| map.keys().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(",");
+            println!(
+                "{}\t{}\t{}\t{}",
+                labels,
+                extension["metadata"]["id"].as_str().unwrap_or("?"),
+                extension["digest"].as_str().unwrap_or("?"),
+                display_name(&extension["metadata"])
+            );
+        }
+        for revision in data["bundles"].as_array().into_iter().flatten() {
+            println!(
+                "bundle\t{}\t{}\t{}",
+                revision["manifest"]["id"].as_str().unwrap_or("?"),
+                revision["digest"].as_str().unwrap_or("?"),
+                display_name(&revision["manifest"])
+            );
+        }
         for e in entries {
             println!(
-                "{}\t{}\t{}",
-                e["kind"].as_str().unwrap_or("?"),
+                "{}\t{}\t{}\t{}",
+                e["kind"]
+                    .as_str()
+                    .and_then(PluginKind::parse)
+                    .map(PluginKind::as_str)
+                    .unwrap_or("?"),
                 e["id"].as_str().unwrap_or("?"),
-                e["admission"].as_str().unwrap_or("?")
+                e["admission"].as_str().unwrap_or("?"),
+                display_name(e)
             )
         }
     } else {

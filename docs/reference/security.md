@@ -23,15 +23,41 @@ policy lives in `nuo-agent/crates/nuo-authorization`; wire vocabulary lives in
 
 ## Project Workspace Layout (`.nuo/`)
 
-All repository-owned Nuo assets live under `.nuo/` (plus root instruction files `AGENTS.md`, `.cursorrules`, `.windsurfrules`). `.agents/` is deliberately not read.
+Repository-owned Nuo assets live under `.nuo/`, the shared skill directory `.agents/skills/` and root instruction files `AGENTS.md`, `.cursorrules` and `.windsurfrules`.
 
 | Path | Trust Domain | Purpose |
 | :--- | :--- | :--- |
 | `.nuo/config.toml` | Per-table projection (`[mcp]`, `[[hooks]]`, `[workspace]`) | Shared project configuration tables |
 | `.nuo/mcp.json` | `Mcp` | Project MCP servers (`mcpServers` JSON, stdio `command` or Streamable HTTP `url`) |
-| `.nuo/skills/` | `Skills` | Project skills (`<name>/SKILL.md`) |
+| `.nuo/skills/`, `.agents/skills/` | `Skills` | Project skills (`<name>/SKILL.md`) |
 | `.nuo/instructions/` | `Instructions` | Scoped project instructions (`*.md`) |
 | `.nuo/hooks/` | `Hooks` | Project lifecycle hooks |
+
+## Skill installation
+
+The owner selects an installation scope on the server. Each directory holds
+a real `<name>/SKILL.md` and the reviewed companion files.
+
+| Scope | Root | Extra field |
+| --- | --- | --- |
+| `user` | Server data directory under `skills/` | |
+| `shared_user` | `~/.agents/skills/`, or `$NUO_HOME/.agents/skills/` in an isolated instance | |
+| `role` | Server data directory under `roles/<role>/skills/` | `role` |
+| `project` | `<project>/.nuo/skills/` | Absolute `project` |
+| `shared_project` | `<project>/.agents/skills/` | Absolute `project` |
+
+Both project directories contribute to the same Skills trust digest. A
+new or changed project skill needs workspace review. Installing a skill
+never grants tool permissions. Other clients that read shared directories
+apply their own policies. Within the user and project scopes, a Nuo-specific
+skill shadows a shared skill of the same name. From highest to lowest
+precedence, the scopes are project, configured paths, role, user and remote.
+
+The server records file ownership under `skill-receipts/` in its state
+directory. It accepts up to 256 regular files and 64 MiB per skill, including
+a UTF-8 `SKILL.md` of at most 1 MiB. It rejects links, hidden paths, nested
+skill manifests and empty directories. It installs files without executable
+bits. Review scripts separately before invoking them.
 
 ## Trust Ledger
 

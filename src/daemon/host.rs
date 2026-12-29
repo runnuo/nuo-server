@@ -29,7 +29,7 @@ use crate::hosting::registry::{HostParams, ThreadRegistry};
 use crate::transport::serve::{ServeExpose, ServeOptions, StartupParts, start_with_listeners};
 use nuo_host::lock::ProcessLock;
 use nuo_persistence::config::Config;
-use nuo_protocol::{AgentIdentity, AgentRoleProfile};
+use nuo_protocol::{AgentDefinition, AgentIdentity};
 use nuo_wire_server::serve_discovery as discovery;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -57,7 +57,7 @@ pub struct HostOptions {
 
 pub struct HostIdentity {
     pub identity: AgentIdentity,
-    pub preset: AgentRoleProfile,
+    pub preset: AgentDefinition,
 }
 
 /// The server lifecycle configuration, resolved once at startup.
@@ -502,6 +502,16 @@ async fn run_inner(
         }
     }
 
+    // The process lock fences recovery. Start only after storage and runtime
+    // are ready and stop admitting work at the first shutdown signal.
+    handle.tasks.track(
+        "schedules",
+        super::schedules::start(registry.clone(), database.clone(), gate.cancelled()),
+    );
+    handle
+        .tasks
+        .track("media", registry.media.start(gate.cancelled()));
+
     // Serving
     // Wait for a trigger, or the idle-exit timer.
     serve_until_trigger(&gate, &registry, &handle, lifecycle.idle_exit).await;
@@ -621,7 +631,7 @@ async fn serve_until_trigger(
     }
 }
 
-/// Resolves after `grace` of continuous zero-sessions-zero-connections.
+/// Resolves after `grace` with no sessions, connections or media work.
 /// Resets its timer on any activity, so spawn/exit flapping between
 /// back-to-back invocations never trips it.
 fn idle_exit_future(
@@ -635,7 +645,9 @@ fn idle_exit_future(
         let mut idle_since: Option<tokio::time::Instant> = None;
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            let empty = registry.session_count().await == 0 && conns.is_empty();
+            let empty = registry.session_count().await == 0
+                && conns.is_empty()
+                && !registry.media.has_work();
             if empty {
                 let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
                 if since.elapsed() >= grace {

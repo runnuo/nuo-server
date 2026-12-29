@@ -1,0 +1,37 @@
+# Merge into server.toml. Keep one [collaboration] table and preserve any
+# other grants you need. Replace the session ID before enabling this plan.
+[collaboration]
+spawn = ["scout", "reviewer"]
+
+[[schedules]]
+id = "rust-release-team"
+enabled = false
+session = "REPLACE_WITH_DURABLE_SESSION_ID"
+role = "reviewer"
+max_runs = 6
+timeout_secs = 180
+tracking = { notify = "high" }
+prompt = """
+Determine whether upgrading to the latest stable Rust release requires
+migration work. Use the official Rust Blog announcement and official Rust
+and Cargo release notes as primary sources. Cite the original URLs.
+
+In the compiler survey, check for language or compiler compatibility changes.
+In the cargo survey, check for build and dependency resolution changes.
+Each survey should independently verify the release. Use the key rust-stable
+with the summary "Rust VERSION was released on YYYY-MM-DD." Replace the
+placeholders with verified values. Keep separate migration claims under
+compiler-migration and cargo-migration. Reserve high priority for changes
+that require action. Propose a follow-up only for an open question.
+
+In the final report, identify verified migration steps, cite the relevant
+sources and call out missing coverage or unresolved disagreements.
+"""
+
+[[schedules.team.scouts]]
+domain = "compiler"
+role = "scout"
+
+[[schedules.team.scouts]]
+domain = "cargo"
+role = "scout"

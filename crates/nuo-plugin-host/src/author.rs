@@ -21,7 +21,7 @@ pub fn init(dir: &Path, options: &[String]) -> Result<()> {
         }
     }
     let id = id
-        .filter(|id| nuo_protocol::is_valid_role_id(id))
+        .filter(|id| nuo_protocol::is_valid_agent_definition_id(id))
         .ok_or("invalid plugin ID")?;
     let name = id.replace('-', "_");
     macro_rules! file {
@@ -33,6 +33,37 @@ pub fn init(dir: &Path, options: &[String]) -> Result<()> {
         };
     }
     let files: &[(&str, &str)] = match kind {
+        Some("extension" | "workflow") if id.len() > 48 => {
+            return Err("workflow IDs must fit in 48 bytes".into());
+        }
+        Some("extension") => &[
+            file!("extension", "plugin.toml"),
+            file!("extension", "cases.json"),
+            (
+                "workflows/@ID@/example.toml",
+                include_str!("../templates/extension/example.toml.in"),
+            ),
+            (
+                "agents/@ID@/agent.toml",
+                include_str!("../templates/extension/agent.toml.in"),
+            ),
+            (
+                "workflows/@ID@/plugin.toml",
+                include_str!("../templates/extension/workflow.toml.in"),
+            ),
+        ],
+        Some("workflow") => &[
+            (
+                "plugin.toml",
+                include_str!("../templates/extension/workflow.toml.in"),
+            ),
+            file!("extension", "example.toml"),
+            file!("extension", "cases.json"),
+        ],
+        Some("agent") => &[
+            ("agent.toml", include_str!("../templates/role/role.toml.in")),
+            file!("role", "prompt.md"),
+        ],
         Some("role") => &[file!("role", "role.toml"), file!("role", "prompt.md")],
         Some("provider") => &[
             file!("provider", "provider.toml"),
@@ -44,11 +75,19 @@ pub fn init(dir: &Path, options: &[String]) -> Result<()> {
             file!("tool-stdio", "Cargo.toml"),
             file!("tool-stdio", "src/main.rs"),
         ],
-        _ => return Err("use --kind provider|role|tool-stdio".into()),
+        _ => return Err("use --kind extension|workflow|provider|agent|tool-stdio".into()),
     };
     let mut output = Vec::new();
     for &(path, text) in files {
-        let mut source = text.replace("@ID@", id).replace("@NAME@", &name);
+        let agent = if kind == Some("workflow") {
+            "explore"
+        } else {
+            id
+        };
+        let mut source = text
+            .replace("@AGENT@", agent)
+            .replace("@ID@", id)
+            .replace("@NAME@", &name);
         for (tag, krate) in [("@SDK@", "nuo-provider-sdk"), ("@TOOL@", "nuo-tool-sdk")] {
             if source.contains(tag) {
                 let dep = sdk.join("crates").join(krate);
@@ -58,7 +97,7 @@ pub fn init(dir: &Path, options: &[String]) -> Result<()> {
                 source = source.replace(tag, &serde_json::to_string(&dep.canonicalize()?)?);
             }
         }
-        output.push((path, source));
+        output.push((path.replace("@ID@", id), source));
     }
     // Exclusive creation protects an existing project, including symlinks.
     fs::create_dir(dir)?;
@@ -91,5 +130,26 @@ pub fn test(dir: &Path, options: &[String]) -> Result<()> {
     let hook = hook.ok_or("supply --hook NAME")?;
     let result = crate::provider::test_offline_hook(&plugin, hook, &input)?;
     println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
+/// Offline CI entry point. Keep stdout machine-readable on failure too.
+pub fn verify(dir: &Path, options: &[String]) -> Result<()> {
+    let mut inputs = crate::lifecycle::verify::Inputs::default();
+    let mut args = options.iter();
+    while let Some(flag) = args.next() {
+        let path = Path::new(args.next().ok_or("missing option value")?);
+        match flag.as_str() {
+            "--dependency" => inputs.dependencies.push(path),
+            "--artifact" if inputs.artifact.is_none() => inputs.artifact = Some(path),
+            "--cases" if inputs.cases.is_none() => inputs.cases = Some(path),
+            _ => return Err(format!("unknown or duplicate option {flag}").into()),
+        }
+    }
+    let report = crate::lifecycle::verify::run(dir, inputs);
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if report["ok"] != true {
+        return Err("plugin verification failed".into());
+    }
     Ok(())
 }

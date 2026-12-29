@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Independent Wire 50 consumer. Use scripts/check_wire.py for a private daemon.
+// Independent Wire 54 consumer. Use scripts/check_wire.py for a private daemon.
 const VERSION = process.env.CLIENT_VERSION ?? "0.0.1";
-const PROTOCOL_VERSION = 50;
+const PROTOCOL_VERSION = 54;
 const BASE = (process.env.DAEMON_URL ?? "http://127.0.0.1:9800").replace(/\/+$/, "");
 const WS_URL = BASE.replace(/^http:/, "ws:").replace(/^https:/, "wss:");
 const TOKEN = process.env.DAEMON_TOKEN ?? "";
@@ -108,7 +108,7 @@ async function main() {
     const socket = await connect({ protocol: PROTOCOL_VERSION, version: VERSION });
     const ack = await nextFrame(socket, (f) => f.type === "ServerHello", "server hello");
     if (ack.protocol !== PROTOCOL_VERSION || !["ready", "reloading"].includes(ack.phase.phase)) {
-      fail(step, "expected a ready Wire 50 peer");
+      fail(step, "expected a ready Wire 54 peer");
     }
     return socket;
   }
@@ -177,7 +177,11 @@ async function main() {
     latest = ack.generation;
     const routed = (f) => f.type === "Response" &&
       f.thread_id === thread_id && f.generation === ack.generation;
-    await nextFrame(session, (f) => routed(f) && f.response?.ThreadSnapshot, "snapshot");
+    const snap = await nextFrame(session, (f) => routed(f) && f.response?.ThreadSnapshot, "snapshot");
+    const harness = snap.response.ThreadSnapshot.harness_state;
+    if (!harness || harness.role !== "developer" || harness.agent_name !== "Developer") {
+      fail(step, `expected harness_state with role=developer and agent_name=Developer, got ${JSON.stringify(harness)}`);
+    }
     await nextFrame(session, (f) => routed(f) &&
       f.response?.ThreadPhase?.phase?.phase === "ready", "ready");
     return ack;
@@ -199,6 +203,50 @@ async function main() {
   }
 
   const first = await subscribe(reply.thread_id, 2);
+  step = "thread capabilities";
+  send({ type: "Request", thread_id: first.thread_id, request: "QueryThreadContext" });
+  const context = await nextFrame(session, (f) => f.type === "Response" &&
+    f.thread_id === first.thread_id && f.generation === first.generation &&
+    f.response?.ThreadContext, step);
+  const { skills, tools, mcp } = context.response.ThreadContext;
+  if (![skills, tools, mcp].every(Array.isArray)) fail(step, "missing inventory");
+  if (process.env.NUO_TEST_SKILL) {
+    const skill = skills.find((item) => item.name === process.env.NUO_TEST_SKILL);
+    const connector = mcp.find((item) => item.name === "fixture");
+    if (!skill?.enabled || skill.session_disabled !== false ||
+        skill.allow_implicit_invocation !== true || "body" in skill ||
+        JSON.stringify(context).includes("Private fixture body")) {
+      fail(step, "missing skill policy or private instructions exposed");
+    }
+    if (connector?.state !== "disabled" || connector.tool_names.length ||
+        "failure" in connector || "connected" in connector) {
+      fail(step, "incorrect MCP state");
+    }
+  }
+  send({ type: "Request", thread_id: first.thread_id,
+    request: { ToggleSkill: { name: "sample", enabled: false } } });
+  const skillDenied = await nextFrame(session, (f) => f.type === "Error", step);
+  if (skillDenied.code !== "owner_ipc_required") fail(step, "skill toggle reached the driver");
+  send({ type: "Control", request_id: 53,
+    request: { verb: "preview_skill", thread_id: first.thread_id, name: "sample" } });
+  const preview = await nextFrame(session, (f) => f.type === "ControlReply" && f.request_id === 53, step);
+  if (preview.ok || preview.code !== "owner_ipc_required" || preview.payload != null) {
+    fail(step, "expected a private preview refusal");
+  }
+  send({ type: "Control", request_id: 54, request: {
+    verb: "manage_skill_package", request: { action: "list", target: { scope: "user" } },
+  } });
+  const packages = await nextFrame(session, (f) => f.type === "ControlReply" && f.request_id === 54, step);
+  if (packages.ok || packages.code !== "owner_ipc_required" || packages.payload != null) {
+    fail(step, "expected a private skill inventory refusal");
+  }
+  send({ type: "Control", request_id: 55,
+    request: { verb: "manage_bundle", request: { action: "list" } } });
+  const bundles = await nextFrame(session, (f) => f.type === "ControlReply" && f.request_id === 55, step);
+  if (bundles.ok || bundles.code !== "owner_ipc_required" || bundles.payload != null) {
+    fail(step, "expected a bundle inventory refusal");
+  }
+  ok("thread inventory readable, bundle and skill management refused on WebSocket");
   send({ type: "Request", request: "EndThread" });
   const invalid = await nextFrame(session, (f) => f.type === "Error", "missing address");
   if (invalid.code !== "invalid_frame") fail(step, "accepted an unaddressed request");
@@ -211,6 +259,9 @@ async function main() {
   if (obsolete.code !== "invalid_frame") fail(step, "accepted a legacy request");
   ok("obsolete completion request refused");
   step = "client preferences";
+  // A new, unconfigured thread can publish its initial picker error after
+  // Ready. Leave that unrelated frame buffered and check every other error.
+  const pickerError = "Model '' on '' is unavailable or unconfigured.";
   for (const request of [
     { UpdateTuiLayout: "local-layout" },
     { UpdateTuiColorScheme: { name: "local-theme", custom: { accent: "local-color" } } },
@@ -218,7 +269,8 @@ async function main() {
     send({ type: "Request", thread_id: first.thread_id, request });
     const result = await nextFrame(session, (f) =>
       f.type === "Response" && f.thread_id === first.thread_id && f.generation === first.generation &&
-      (f.response?.Error || f.response?.TuiLayoutUpdated || f.response?.TuiColorSchemeUpdated), step);
+      ((f.response?.Error && f.response.Error !== pickerError) ||
+        f.response?.TuiLayoutUpdated || f.response?.TuiColorSchemeUpdated), step);
     if (result.response.Error !== "Terminal preferences are local to the client") {
       fail(step, "expected a refusal without echoing client preferences");
     }

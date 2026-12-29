@@ -8,12 +8,24 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)]
 
+mod coding;
+mod collaboration;
+mod computer;
+mod conversation;
+mod data_plugins;
 mod db_migration;
 mod headless_roundtrip;
+mod knowledge;
+mod marketplace;
+mod mcp;
+mod media;
+mod memory_lifecycle;
 mod plugin;
+mod schedules;
 mod server_spawn;
 mod smoke;
 mod support;
+mod voice;
 
 use crate::support::{ChildGuard, Sandbox};
 use std::time::{Duration, Instant};

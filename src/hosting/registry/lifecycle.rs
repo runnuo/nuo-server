@@ -40,30 +40,7 @@ impl ThreadRegistry {
                 AssembleErr::NoHost => "this host cannot create sessions".to_string(),
                 AssembleErr::AssembleFailed(e) => format!("could not start a new session: {e}"),
             })?;
-        let id = handle.session_id().await;
-        match &handle {
-            AttachHandle::Hosted(_) => Ok(id),
-            AttachHandle::Building(pending) => {
-                let mut rx = pending.phase.subscribe();
-                tokio::time::timeout(BUILD_BUDGET, async {
-                    loop {
-                        let phase = rx.borrow().clone();
-                        match phase {
-                            nuo_protocol::ThreadPhase::Ready => return Ok(id.clone()),
-                            nuo_protocol::ThreadPhase::Failed { message, .. } => {
-                                return Err(message);
-                            }
-                            _ => {}
-                        }
-                        if rx.changed().await.is_err() {
-                            return Err("session assembly task ended".to_string());
-                        }
-                    }
-                })
-                .await
-                .unwrap_or_else(|_| Err("timed out waiting for session assembly".to_string()))
-            }
-        }
+        Ok(handle.wait_until_ready().await?.session.id().await)
     }
 
     pub(super) async fn create_session_outcome(
@@ -217,8 +194,7 @@ impl ThreadRegistry {
     /// receivers) and SessionEnd hooks do **not** fire: the session is not
     /// over, merely parked. Its transcript is durable, so the next attach
     /// resolves through the standard lazy-resume path and rebuilds
-    /// everything. Scheduled jobs live in the session store, so they resume
-    /// with it.
+    /// everything. The daemon can also resume it for scheduled work.
     ///
     /// Returns `Ok(())` when the session was suspended, `Err` when it was
     /// already gone (a racing kill/suspend) or is not suspendable.
@@ -493,7 +469,7 @@ impl ThreadRegistry {
         let config = tokio::task::spawn_blocking(nuo_persistence::config::Config::load)
             .await
             .map_err(|error| format!("reload config task failed: {error}"))?;
-        *self.shared_config.write().await = config;
+        self.install_config(config).await;
         let sessions: Vec<Arc<HostedThread>> = {
             let guard = self.sessions.lock().await;
             guard.values().cloned().collect()
@@ -642,8 +618,13 @@ impl ThreadRegistry {
             .remove(id)
             .ok_or_else(|| format!("thread '{id}' is not hosted"))?;
         let done = entry.driver_done.clone();
-        self.finish_kill(id, entry, DEFAULT_SESSION_END_HOOK_BUDGET)
+        self.finish_kill(id, entry.clone(), DEFAULT_SESSION_END_HOOK_BUDGET)
             .await?;
+        if let Some(spawn) = &entry.spawn {
+            let _drained = tokio::time::timeout(DRIVER_SHUTDOWN_BUDGET, spawn.write())
+                .await
+                .map_err(|_| format!("thread '{id}' scheduled work did not settle"))?;
+        }
         let _permit = tokio::time::timeout(DRIVER_SHUTDOWN_BUDGET, done.acquire())
             .await
             .map_err(|_| {

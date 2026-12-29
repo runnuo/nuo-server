@@ -37,12 +37,18 @@ impl DbReader {
             .map(|value| value.map(|seq| seq.max(0) as u64))
     }
 
+    /// Workspace effects may precede a thread row. Until the first dialogue
+    /// commit, only the content shard has a projection to verify.
+    pub(crate) fn content_projection_watermark(&self, session_id: &str) -> Result<Option<u64>> {
+        self.shards.projection_watermark(session_id)
+    }
+
     /// The minimum durable journal seq absorbed by **both** the catalog plane
     /// and the owning content shard. If either plane is missing or
     /// behind, catch-up rebuilds it from the journal.
     pub fn projection_watermark(&self, session_id: &str) -> Result<Option<u64>> {
         let catalog_wm = self.catalog_projection_watermark(session_id)?;
-        let shard_wm = self.shards.projection_watermark(session_id)?;
+        let shard_wm = self.content_projection_watermark(session_id)?;
         match (catalog_wm, shard_wm) {
             (Some(c), Some(s)) => Ok(Some(c.min(s))),
             _ => Ok(None),
@@ -282,7 +288,7 @@ impl DbReader {
     pub fn lookup_session_manifest(
         &self,
         session_id: &str,
-    ) -> Result<Option<nuo_protocol::ThreadRoleManifest>> {
+    ) -> Result<Option<nuo_protocol::ThreadAgentSnapshot>> {
         crate::db::thread_session::lookup_session_manifest(self.conn(), session_id)
     }
 
@@ -410,7 +416,17 @@ impl DbReader {
         crate::db::kv_store::get_json(self.conn(), key)
     }
 
-    /// Every key with the given prefix.
+    /// All raw entries in a literal, case-sensitive namespace in ascending key order.
+    pub fn kv_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        crate::db::kv_store::kv_with_prefix(self.conn(), prefix)
+    }
+
+    /// All keys in a literal, case-sensitive namespace in ascending binary order.
+    pub fn kv_keys_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        crate::db::kv_store::kv_keys_with_prefix(self.conn(), prefix)
+    }
+
+    /// Every key with a literal, case-sensitive prefix in descending binary order.
     pub fn list_kv_keys_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
         crate::db::kv_store::list_kv_keys_with_prefix(self.conn(), prefix)
     }

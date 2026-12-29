@@ -13,9 +13,12 @@ pub(crate) fn unix_epoch_ms() -> u64 {
 #[derive(Clone)]
 pub struct HostParams {
     pub identity: AgentIdentity,
-    pub preset: AgentRoleProfile,
+    pub preset: AgentDefinition,
 }
 pub struct HostedThread {
+    /// Readers hold this gate for a scheduled run. Purge waits for all
+    /// readers after cancellation before deleting the durable thread.
+    pub spawn: Option<Arc<SpawnGate>>,
     /// The workspace root, when one is bound (a workspace-free
     /// persona has none).
     pub workspace_root: Option<PathBuf>,
@@ -70,6 +73,8 @@ pub struct HostedThread {
     pub agent_for_session_end: Option<Arc<Agent>>,
 }
 
+pub type SpawnGate = tokio::sync::RwLock<crate::composition::role_plugins::SessionSpawn>;
+
 /// A claimed session whose local harness is still being assembled.
 ///
 /// `[INV-ATTACH-03]`: this exists so `Wire::Welcome` can be sent
@@ -78,6 +83,8 @@ pub struct HostedThread {
 /// task fills them in.
 pub struct PendingSession {
     pub id: String,
+    /// Keep the runtime visible to grant reload from registration through promotion.
+    pub(super) spawn: std::sync::OnceLock<std::sync::Weak<SpawnGate>>,
     pub workspace_root: Option<PathBuf>,
     /// Canonical staffing role this session was claimed under. The monitor
     /// row carries it so every role-scoped listing can filter without opening
@@ -101,9 +108,22 @@ pub struct PendingSession {
     pub started_at: std::time::Instant,
 }
 
+pub(super) struct SessionParticipant<'a> {
+    pub agent: &'a Arc<Agent>,
+    pub workspace: Option<&'a std::path::Path>,
+    pub provider: Arc<std::sync::RwLock<Arc<dyn nuo_protocol::Provider>>>,
+}
+
 pub(super) struct SessionMailbox {
     pub owner: broadcast::Sender<AgentResponse>,
-    pub _mailbox: crate::acp::Mailbox,
+    pub inbox: SessionInbox,
+}
+
+/// A control-only registration keeps its mailbox parked. A bound session can
+/// additionally serve peer requests when the operator grants it a link.
+pub(super) enum SessionInbox {
+    Control { _mailbox: crate::acp::Mailbox },
+    Participant(super::peer::HostedPeer),
 }
 
 impl PendingSession {
@@ -129,6 +149,34 @@ pub enum AttachHandle {
 }
 
 impl AttachHandle {
+    /// Control and scheduled callers have no wire phase stream. Join the same
+    /// claim through promotion, without picking up a replacement driver.
+    pub(super) async fn wait_until_ready(self) -> Result<Arc<HostedThread>, String> {
+        use nuo_protocol::ThreadPhase;
+        let pending = match self {
+            Self::Hosted(entry) => return Ok(entry),
+            Self::Building(pending) => pending,
+        };
+        let mut phase = pending.phase.subscribe();
+        let outcome = tokio::select! {
+            biased;
+            _ = pending.cancel.cancelled() => return Err("session assembly cancelled".into()),
+            outcome = tokio::time::timeout(BUILD_BUDGET,
+                phase.wait_for(|state| !matches!(state, ThreadPhase::Preparing{..}))) => {
+                    outcome.map_err(|_| "timed out waiting for session assembly")?
+                        .map_err(|_| "session assembly task ended")?.clone()
+                }
+        };
+        if let ThreadPhase::Failed { message, .. } = outcome {
+            return Err(message);
+        }
+        pending
+            .promoted
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| "session no longer hosted after assembly".to_string())
+    }
+
     pub async fn session_id(&self) -> String {
         match self {
             Self::Building(p) => {
@@ -201,6 +249,33 @@ impl AttachHandle {
         (phase, rx)
     }
 
+    /// Resolve this attachment only, even if another session reused the same id.
+    fn live(&self) -> Option<Arc<HostedThread>> {
+        match self {
+            Self::Building(p) => p.promoted.get()?.upgrade(),
+            Self::Hosted(h) => Some(h.clone()),
+        }
+    }
+
+    pub(crate) async fn preview_skill(
+        &self,
+        name: &str,
+    ) -> Result<nuo_protocol::SkillPreview, String> {
+        let hosted = self
+            .live()
+            .filter(|h| !h.cancel.is_cancelled())
+            .ok_or("Thread is not ready")?;
+        let agent = hosted
+            .agent_for_session_end
+            .as_ref()
+            .ok_or("Thread has no agent")?;
+        tokio::select! {
+            biased;
+            _ = hosted.cancel.cancelled() => Err("Thread closed".into()),
+            result = agent.preview_skill(name) => result,
+        }
+    }
+
     /// The authoritative hydration frame, when it exists yet.
     ///
     /// A hosted session (or a `Building` handle that has already promoted to a
@@ -209,13 +284,7 @@ impl AttachHandle {
     /// attach-time snapshot. A `Building` handle whose promoted `HostedThread`
     /// was already evicted returns `None` rather than a frozen historical copy.
     pub async fn snapshot(&self) -> Option<nuo_protocol::ThreadSnapshot> {
-        match self {
-            Self::Building(p) => {
-                let hosted = p.promoted.get()?.upgrade()?;
-                Some(crate::hosting::snapshot::build_full_session_snapshot(&hosted).await)
-            }
-            Self::Hosted(h) => Some(crate::hosting::snapshot::build_full_session_snapshot(h).await),
-        }
+        Some(crate::hosting::snapshot::build_full_session_snapshot(self.live()?.as_ref()).await)
     }
 }
 
@@ -299,6 +368,7 @@ pub struct MonitorMeta {
 
 #[derive(Clone)]
 pub struct ThreadRegistry {
+    pub(crate) media: crate::media::Service,
     pub(crate) storage: crate::storage::ServerStorage,
     pub(super) params: Option<HostParams>,
     pub(super) sessions: Arc<Mutex<HashMap<String, Arc<HostedThread>>>>,
@@ -431,17 +501,19 @@ impl ThreadRegistry {
         let storage = database
             .map(crate::storage::ServerStorage::ready)
             .unwrap_or_default();
-        let fabric = crate::acp::Fabric::new("nuo-local");
-        let archivist = Arc::new(crate::memory::service::ArchivistService::with_fabric(
-            fabric.clone(),
-            storage.clone(),
-        ));
         let initial_config = if storage.database().is_ok() {
             nuo_persistence::config::Config::load()
         } else {
             Default::default()
         };
+        let policy = super::peer::policy(&initial_config.collaboration);
+        let fabric = crate::acp::Fabric::with_policy("nuo-local", Arc::new(policy));
+        let archivist = Arc::new(crate::memory::service::ArchivistService::with_fabric(
+            fabric.clone(),
+            storage.clone(),
+        ));
         Self {
+            media: crate::media::Service::default(),
             params,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             building: Arc::new(Mutex::new(HashMap::new())),
@@ -525,8 +597,40 @@ impl ThreadRegistry {
         self.meta.lock().await.started_at
     }
 
+    pub(crate) fn schedule_config(&self) -> crate::SharedConfig {
+        self.shared_config.clone()
+    }
+
     pub(crate) async fn install_config(&self, config: nuo_persistence::config::Config) {
-        *self.shared_config.write().await = config;
+        let (spawn_changed, workflows_changed) = {
+            let mut current = self.shared_config.write().await;
+            let spawn_changed = (config.collaboration.spawn != current.collaboration.spawn
+                || config.collaboration.delegated_tools != current.collaboration.delegated_tools)
+                .then(|| config.collaboration.spawn.clone());
+            let workflows_changed = (config.collaboration.workflows
+                != current.collaboration.workflows)
+                .then(|| config.collaboration.workflows.clone());
+            if config.collaboration != current.collaboration {
+                // Keep registration and policy reload in the same lock order.
+                let mut mailboxes = self.session_mailboxes.lock().await;
+                let policy = Arc::new(super::peer::policy(&config.collaboration));
+                let activated_at = jiff::Timestamp::now();
+                self.fabric.set_routing_policy(policy.clone()).await;
+                for entry in mailboxes.values_mut() {
+                    if let SessionInbox::Participant(peer) = &mut entry.inbox {
+                        peer.apply(&policy, &self.fabric, activated_at);
+                    }
+                }
+            }
+            *current = config;
+            (spawn_changed, workflows_changed)
+        };
+        if let Some(grants) = spawn_changed {
+            self.sync_live_spawn_grants(grants).await;
+        }
+        if let Some(workflows) = workflows_changed {
+            self.sync_live_workflow_grants(workflows).await;
+        }
     }
 }
 

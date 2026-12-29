@@ -118,7 +118,7 @@ impl ModelProtocolList {
 /// Static or plugin-loaded specification of a model provider surface.
 #[derive(Clone)]
 pub struct ModelProviderSpec {
-    /// Stable identifier of this service surface (e.g. `"openai"`, `"anthropic"`, `"deepseek"`).
+    /// Stable identifier of this service surface (e.g. `"openai"`, `"anthropic"`, `"deepseek-api"`).
     pub id: Cow<'static, str>,
     /// Human-readable surface name, from the package's `name`.
     pub label: Cow<'static, str>,
@@ -341,8 +341,14 @@ static PLUGIN_SPECS: RwLock<std::collections::BTreeMap<String, Arc<ModelProvider
     RwLock::new(std::collections::BTreeMap::new());
 
 /// User-declared provider specs from `model_providers.toml`.
-static USER_SPECS: RwLock<std::collections::BTreeMap<String, Arc<ModelProviderSpec>>> =
+static USER_SPECS: RwLock<std::collections::BTreeMap<String, UserProviderEntry>> =
     RwLock::new(std::collections::BTreeMap::new());
+
+struct UserProviderEntry {
+    // Direct registrations have no source declaration to compare on reload.
+    declaration: Option<UserDeclaredProvider>,
+    spec: Arc<ModelProviderSpec>,
+}
 
 /// Convert a validated [`ProviderPluginManifest`] into a canonical [`ModelProviderSpec`].
 pub fn model_provider_spec_from_manifest(
@@ -463,12 +469,23 @@ pub fn sync_provider_plugin_specs(plugins: &[ProviderPluginManifest]) -> Result<
 
     // Rate cards ride the same sync and are replaced wholesale for the same
     // reason: an uninstalled package must stop pricing routes it no longer serves.
-    let pricing: std::collections::BTreeMap<String, Vec<nuo_protocol::ProviderPluginPricing>> =
+    let mut pricing: std::collections::BTreeMap<String, Vec<nuo_protocol::ProviderPluginPricing>> =
         plugins
             .iter()
             .filter(|plugin| !plugin.pricing.is_empty())
             .map(|plugin| (plugin.id.clone(), plugin.pricing.clone()))
             .collect();
+    // Relays keep the upstream namespace when a direct API has an "-api"
+    // suffix. Only publish a matching, explicitly declared namespace, and
+    // never shadow an installed surface that owns that ID.
+    for plugin in plugins.iter().filter(|plugin| !plugin.pricing.is_empty()) {
+        if let Some(namespace) = plugin.model_namespace.as_deref()
+            && plugin.id.strip_suffix("-api") == Some(namespace)
+            && !next.contains_key(namespace)
+        {
+            pricing.insert(namespace.to_owned(), plugin.pricing.clone());
+        }
+    }
     nuo_protocol::pricing::set_declared_pricing(pricing);
 
     *PLUGIN_SPECS.write().unwrap_or_else(|e| e.into_inner()) = next;
@@ -519,7 +536,7 @@ pub fn user_declared_provider_spec(id: &str) -> Option<Arc<ModelProviderSpec>> {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(id)
-        .cloned()
+        .map(|entry| entry.spec.clone())
 }
 
 /// Register a single user-declared provider spec, rejecting an id already owned
@@ -542,7 +559,13 @@ pub fn register_user_declared_provider(
     USER_SPECS
         .write()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(spec.id.to_string(), spec.clone());
+        .insert(
+            spec.id.to_string(),
+            UserProviderEntry {
+                declaration: None,
+                spec: spec.clone(),
+            },
+        );
     Ok(spec)
 }
 
@@ -618,8 +641,24 @@ pub fn sync_user_declared_providers(
             transport: nuo_protocol::ProviderTransportSpec::STANDARD,
         };
         spec.validate()?;
-        next.insert(id.clone(), Arc::new(spec));
+        next.insert(
+            id.clone(),
+            UserProviderEntry {
+                declaration: Some(provider.clone()),
+                spec: Arc::new(spec),
+            },
+        );
     }
-    *USER_SPECS.write().unwrap_or_else(|e| e.into_inner()) = next;
+    // derive_channel checks Arc identity across credential binding. Reuse only
+    // the current, identical declaration so a remove/re-add still invalidates it.
+    let mut current = USER_SPECS.write().unwrap_or_else(|e| e.into_inner());
+    for (id, entry) in &mut next {
+        if let Some(previous) = current.get(id)
+            && previous.declaration == entry.declaration
+        {
+            entry.spec = previous.spec.clone();
+        }
+    }
+    *current = next;
     Ok(())
 }

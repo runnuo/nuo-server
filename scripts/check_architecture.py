@@ -9,12 +9,13 @@ ALLOWED = {
     "nuo-trust": [],
     "nuo-model-routing": ["nuo-host", "nuo-model-wire", "nuo-persistence", "nuo-protocol"],
     "nuo-persistence": ["nuo-authorization", "nuo-host", "nuo-protocol", "nuo-trust"],
-    "nuo-server": ["nuo-agent", "nuo-agent-tools", "nuo-authorization", "nuo-context", "nuo-host", "nuo-model-routing", "nuo-model-wire", "nuo-persistence", "nuo-plugin-host", "nuo-protocol", "nuo-sessions", "nuo-skills", "nuo-tool-execution", "nuo-tool-sdk", "nuo-wire-server", "nuo-workspace", "nuo-trust"],
+    "nuo-server": ["nuo-app-sdk", "nuo-agent", "nuo-agent-tools", "nuo-authorization", "nuo-context", "nuo-host", "nuo-model-routing", "nuo-model-wire", "nuo-persistence", "nuo-plugin-host", "nuo-protocol", "nuo-sessions", "nuo-skills", "nuo-tool-execution", "nuo-tool-sdk", "nuo-wire-server", "nuo-workspace", "nuo-trust"],
     "nuo-sessions": ["nuo-protocol"],
     "nuo-wire-server": ["nuo-host", "nuo-protocol"],
-    "nuo-plugin-host": ["nuo-host", "nuo-model-routing", "nuo-model-wire", "nuo-persistence", "nuo-protocol", "nuo-tool-sdk", "nuo-trust"],
+    "nuo-plugin-host": ["nuo-app-sdk", "nuo-host", "nuo-model-routing", "nuo-model-wire", "nuo-persistence", "nuo-protocol", "nuo-tool-sdk", "nuo-trust"],
 }
 SIBLINGS = {
+    "nuo-app-sdk": "nuo-lib",
     "nuo-agent": "nuo-agent",
     "nuo-agent-tools": "nuo-agent",
     "nuo-authorization": "nuo-agent",
@@ -76,7 +77,7 @@ for line in tree.splitlines():
 
 # Cargo enforces package edges. Check direct Rust paths for capability
 # modules that share the application package and must stay reusable within it.
-CAPABILITIES = {"jobs", "memory", "providers", "security", "workspace", "integrations"}
+CAPABILITIES = {"acp", "workflows", "schedules", "jobs", "media", "voice", "computer", "memory", "providers", "security", "workspace", "integrations"}
 OUTER = r"(?:daemon|transport|composition|hosting|handlers)"
 REVERSE_EDGE = re.compile(r"\bcrate\s*::\s*(?:\{[^}]*?\b)?" + OUTER + r"\b")
 OPEN_INSTANCE = re.compile(r"\bPersistenceHandle\s*::\s*(?:open|for_instance)\b")
@@ -92,7 +93,7 @@ def check_source(path, source):
     # Check code, excluding standalone line comments and rustdoc links.
     code = re.sub(r"(?m)^\s*//[^\n]*", "", source)
     relative = path.relative_to(ROOT)
-    if relative.parts[0] == "src" and relative.parts[1] in CAPABILITIES:
+    if relative.parts[0] == "src" and Path(relative.parts[1]).stem in CAPABILITIES:
         if match := REVERSE_EDGE.search(code):
             raise SystemExit(f"{relative}: reverse application dependency {match.group()}")
     if relative.as_posix() not in ENTRY_POINTS and OPEN_INSTANCE.search(code):

@@ -277,26 +277,6 @@ fn format_tool_activity(
             let (status, lines) = format_generic_result(result_output);
             (header, status, lines)
         }
-        "code_query" => {
-            let mode = json_args
-                .as_ref()
-                .and_then(|v| v.get("mode").and_then(|m| m.as_str()))
-                .unwrap_or("query");
-            let path = json_args
-                .as_ref()
-                .and_then(|v| v.get("path").and_then(|p| p.as_str()))
-                .unwrap_or("");
-            let sym = json_args
-                .as_ref()
-                .and_then(|v| v.get("symbol").and_then(|s| s.as_str()));
-            let pat = json_args
-                .as_ref()
-                .and_then(|v| v.get("pattern").and_then(|p| p.as_str()));
-            let target = sym.or(pat).unwrap_or(path);
-            let header = format!("code query: {mode} {target}");
-            let (status, lines) = format_generic_result(result_output);
-            (header, status, lines)
-        }
         "spawn_agent" => {
             let desc = json_args
                 .as_ref()

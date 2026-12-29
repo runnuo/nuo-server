@@ -4,26 +4,27 @@
 //! [`assemble`] performs the full session startup that used to live inline in
 //! the `nuo` binary's `main`: channel creation, custom-command discovery,
 //! config load + migrations, persisted model catalogs, store opens,
-//! the repeat scheduler, provider/skills/toolset wiring, `SubagentTool` layering,
+//! provider, skills, toolset and spawn runtime wiring,
 //! agent construction, MCP background connect, pursuit/todo/session-state
 //! restore, and finally [`ThreadDriver`] construction — in the exact order
 //! the original `main` did, with the same background spawns.
 //!
 //! The crate stays application-neutral: the caller supplies the
-//! [`AgentIdentity`], the [`AgentRoleProfile`] as
+//! [`AgentIdentity`], the [`AgentDefinition`] as
 //! parameters. Nothing here names a product.
 //!
 //! `ThreadStart::Version`, `ThreadStart::Doctor`, `ThreadStart::Attach`, and
 //! `ThreadStart::Showcase` are **not** handled here: they are purely local
 //! (or client-side) short-circuits and must be dispatched by the caller
 //! before invoking [`assemble`].
+use super::role_plugins::SessionSpawn;
 use crate::providers::proxy::ProxyProvider;
 use nuo_agent::orchestration::round_response;
-use nuo_agent::{Agent, RoundLifecycle, SubagentTool};
+use nuo_agent::{Agent, RoundLifecycle, SpawnRuntime};
 use nuo_protocol::NoticeKind;
-use nuo_protocol::{AgentIdentity, AgentRoleProfile};
+use nuo_protocol::{AgentDefinition, AgentIdentity};
 use nuo_protocol::{AgentNotice, NoticeSeverity, NoticeSource};
-use nuo_protocol::{AgentRequest, AgentResponse, Provider, RoundEvent, SubAgentProfile};
+use nuo_protocol::{AgentRequest, AgentResponse, Provider, RoundEvent};
 use nuo_tool_sdk::{ToolFactoryContextBuilder, ToolSet, collect_toolset};
 
 use crate::integrations::mcp::{McpCatalog, McpRuntime};
@@ -56,7 +57,7 @@ pub struct BootstrapParams {
     pub identity: AgentIdentity,
     /// The declarative agent preset profile, applied after
     /// construction and before the `[agent]` config overlay.
-    pub preset: AgentRoleProfile,
+    pub preset: AgentDefinition,
     /// The frontend's clipboard/UI bridge (used by `/export`).
     /// How the session begins (only the assembly-relevant
     /// shapes exist here; one-shot CLI modes never reach the harness).
@@ -106,6 +107,10 @@ pub type PhaseSink = Arc<dyn Fn(nuo_protocol::PrepareStage) + Send + Sync>;
 /// ends of the request/response channels, and the values the frontend needs
 /// to start its UI and wind the session down.
 pub struct Bootstrap {
+    /// The scheduler reuses the installed adapter's execution and admission state.
+    pub(crate) spawn: SessionSpawn,
+    /// Grants used during assembly, before the runtime becomes visible to reload.
+    pub(crate) initial_collaboration: nuo_persistence::config::CollaborationConfig,
     /// The session driver, fully wired. The caller moves it into a task
     /// (`tokio::spawn(driver.run())`).
     pub driver: ThreadDriver,
@@ -169,11 +174,8 @@ pub fn ensure_app_roots() {
 
 /// Assemble one live session harness. See the module docs for the contract.
 ///
-/// The ordering and background-spawn behavior are identical to the original
-/// inline `main`: live catalog sync, skill catalog
-/// refresh, MCP connect/refresh, and the schedule scheduler (which holds a
-/// `req_tx` clone) all run in the background so they never delay the first
-/// frame.
+/// Skill refresh and MCP connections run in the background so they do not
+/// delay the first frame. The daemon owns scheduling independently of sessions.
 #[allow(clippy::too_many_lines)]
 pub async fn assemble(params: BootstrapParams) -> Result<Bootstrap, Box<dyn std::error::Error>> {
     // In-process/one-shot entry point: ensure roots and claim the store
@@ -234,7 +236,7 @@ struct StoreWiring {
 struct BuiltHarness {
     agent: Arc<Agent>,
     subagent_registry: Arc<nuo_agent::SubagentRegistry>,
-    subagent_tool_handle: Arc<SubagentTool>,
+    spawn: SessionSpawn,
     skills_registry: Arc<SkillRegistry>,
     workspace_security: Arc<WorkspaceSecurityStore>,
     shared_additional_roots: nuo_protocol::SharedAdditionalRoots,
@@ -257,7 +259,7 @@ struct McpWiring {
 struct Assembler {
     session: Arc<ThreadSession>,
     identity: AgentIdentity,
-    preset: AgentRoleProfile,
+    preset: AgentDefinition,
     startup: ThreadStart,
     workspace_root: Option<PathBuf>,
     role: Option<String>,
@@ -395,20 +397,6 @@ impl Assembler {
             }
         };
 
-        // Background `/schedule` scheduler, bound to THIS session. Every 30s it prunes
-        // expired jobs and fires any that are due, dispatching each prompt as a
-        // normal `AgentRequest::Chat` round. Drives both recurring cron jobs and
-        // one-shot (countdown / absolute-time) jobs. Jobs are session-scoped state
-        // now, so a resumed session's schedule is already loaded above and the
-        // scheduler runs against it from the first tick. Supervised: a panic in
-        // the tick loop restarts with backoff instead of silently killing every
-        // scheduled job in the session.
-        //
-        // Teardown token: the registry passes the hosted session's
-        // cancellation token, so suspension/kill stops the tick with the harness.
-        // Before this the task leaked past teardown and ticked against a dead
-        // channel forever. `None` (a plain process-lifetime scheduler) remains
-        // available for single-session frontends that tear down with the process.
         // C6 / overlay the session's provider/model/tuning pin onto
         // the effective config before building the initial provider. A session
         // that previously ran `/models` or edited its effort reopens on its own
@@ -506,10 +494,8 @@ impl Assembler {
         // then spawn a reactive filesystem watcher so subsequent disk mutations
         // automatically hot-reload in place without requiring manual `/trust`.
         //
-        // Pin the session's project root into the skills config so the
-        // project-local skill directory (`.nuo/skills`) resolves from this
-        // session's project — not the server process's cwd, which under the
-        // unified server belongs to whichever client first spawned it.
+        // Resolve both project directories from the session workspace.
+        // The server's working directory can belong to another client.
         let mut skills_config = self.config.skills.clone();
         skills_config.project_root = self.workspace_root.clone();
         skills_config.role = self.role.clone();
@@ -519,7 +505,7 @@ impl Assembler {
         Self::publish_stage(self.phase_sink.as_ref(), nuo_protocol::PrepareStage::Skills);
         let skills_registry =
             Arc::new(super::skills_host::load_local(&skills_config, security).await);
-        // A content-admitted `.nuo/skills/<name>/SKILL.md` wins over a same-named
+        // An admitted project skill wins over a same-named
         // user or remote skill by priority. Surface every newly observed shadow so
         // that prompt injection cannot hide behind normal precedence. Install the
         // sink before background refresh so startup, `/skills reload`, and
@@ -537,9 +523,9 @@ impl Assembler {
                                 shadow.name, shadow.overridden_scope
                             ))
                             .with_body(format!(
-                                "Loading {} instead. Project-local skills win by priority; \
-                                 if this is unexpected, inspect the project's skill directory \
-                                 (.nuo/skills/) or run `/trust deny skills` to refuse them \
+                                "Loading {} instead. Project-local skills win by priority. \
+                                 If this is unexpected, inspect the project skill directories \
+                                 (.nuo/skills/ and .agents/skills/) or run `/trust deny skills` to refuse them \
                                  until they change.",
                                 shadow.winner_source.display()
                             )),
@@ -768,8 +754,18 @@ impl Assembler {
                 session: self.session.clone(),
                 readers,
             }));
-        for tool in mounted_tools.default_view() {
-            if toolset.variants_of(tool.name()).is_some() {
+        let reserved = toolset
+            .capability_names()
+            .map(str::to_owned)
+            .collect::<std::collections::HashSet<_>>();
+        for tool in mounted_tools.into_implementations() {
+            if reserved.contains(tool.name())
+                || reserved_coordination_name(tool.name())
+                || tool
+                    .aliases()
+                    .iter()
+                    .any(|alias| reserved_coordination_name(alias))
+            {
                 tracing::warn!(
                     tool = %tool.name(),
                     "tool plugin collides with an engine-owned tool; skipped"
@@ -779,53 +775,48 @@ impl Assembler {
             toolset.insert(tool);
         }
         let master = Arc::new(std::sync::OnceLock::<std::sync::Weak<Agent>>::new());
-        // `code_query` and `recall_memory` are self-registered (`register_tool!`)
-        // and already collected above. Direct insertion here would shadow the
-        // factory-built instances with a second implementation of the same
-        // `(name, variant)` — the duplicate-registration defect this audit removes.
+        // `recall_memory` is self-registered (`register_tool!`) and already
+        // collected above. Direct insertion here would shadow the factory-built
+        // instance with a second implementation of the same `(name, variant)` —
+        // the duplicate-registration defect this audit removes.
         // MCP tools are discovered after Agent construction and published through
         // its connector-neutral dynamic-tool sink. The MCP runtime owns protocol
         // and connection state; the agent owns advertisement and dispatch.
-        // SubagentTool gets the static capability set (excluding itself) so spawned
-        // subagents cannot recurse and inherit the live provider. Dynamic connector
-        // sources are master-only unless a future policy explicitly delegates
-        // them. It binds the SubAgentProfile::EXPLORE profile (read-only / non-interactive /
-        // non-recursive).
-        let subagent_tool = Arc::new(
-            SubagentTool::new(
-                self.agent_provider.clone(),
-                toolset.clone(),
-                &SubAgentProfile::EXPLORE,
-            )
-            .with_host_policy(&agent_kernel_host),
+        // Snapshot creation grants independently of the active role. Role
+        // switches still filter access to the adapter and the child's tools.
+        let (catalog, plugin_digests) = super::role_plugins::spawn_catalog(
+            self.config.collaboration.spawn.as_deref(),
+            &self.config.collaboration.delegated_tools,
+            self.session.persistence(),
+            self.workspace_root.is_some(),
+        );
+        let spawn_runtime = Arc::new(
+            SpawnRuntime::new(self.agent_provider.clone(), toolset.clone(), catalog)
+                .with_metered_provider_snapshot({
+                    let provider = self.agent_provider.clone();
+                    move || provider.pinned()
+                })
+                .with_host_policy(&agent_kernel_host),
         );
         // Subagents resolve relative write-grants against the session's project
         // root, not the server process's cwd.
-        subagent_tool.set_workspace_root(self.workspace_root.clone());
-        subagent_tool.bind_background_dispatcher(Arc::new(ServerSubagentBackgroundDispatcher {
+        spawn_runtime.set_workspace_root(self.workspace_root.clone());
+        spawn_runtime.bind_background_dispatcher(Arc::new(ServerSubagentBackgroundDispatcher {
             background_jobs: background_jobs.clone(),
             session: Arc::clone(&self.session),
         }));
         // Subagents inherit the session's connection retry configuration.
-        subagent_tool.bind_retry_policy(
+        spawn_runtime.bind_retry_policy(
             self.config.connection_retry_max_attempts,
             self.config.connection_retry_base_ms,
             self.config.connection_retry_max_ms,
         );
-        // Full-duplex: capture the subagent tool's subagent registry so the
-        // request loop can route a user's permission / ask_user reply down into the
-        // specific live child that surfaced the request (looked up by the parent
-        // tool-call id the frontend tags onto the reply). Captured before
-        // `subagent_tool` is layered into the capability set.
-        let subagent_registry = subagent_tool.registry();
-        // Keep a typed handle so we can bind the parent's variant selection into the
-        // subagent tool once the agent (which owns that selection) exists. The same
-        // underlying `Arc<SubagentTool>` is what gets layered into the toolset.
-        let subagent_tool_handle = subagent_tool.clone();
-        toolset.insert(subagent_tool);
-
-        // (superseded by ): recall_context is abolished. All offstream artifacts (subagents,
-        // visual artifacts, compacted history) are projected via VFS into `read`.
+        let subagent_registry = spawn_runtime.registry();
+        // Mount the canonical adapter unconditionally; `SubagentTool::is_available`
+        // and `SpawnRuntime::permits_scheduled_spawn` both gate on a non-empty live
+        // catalog, so sessions started with `spawn = []` gain/lose delegation
+        // dynamically when `[collaboration].spawn` changes without a restart.
+        toolset.insert(spawn_runtime.adapter());
 
         let mut agent = Agent::builder_from_toolset(
             self.agent_provider.clone(),
@@ -861,21 +852,7 @@ impl Assembler {
         agent.install_tool(Arc::new(nuo_skills::ListSkillsTool {
             registry: Arc::clone(skills_registry),
         }));
-        // Override axis (model): subagents are agents on the same model, so they
-        // inherit the parent's tool-variant selection. The profile still owns the
-        // orthogonal scope axis.
-        subagent_tool_handle.bind_variant_selection(agent.variant_selection_handle());
-        subagent_tool_handle.bind_user_instructions(agent.user_instructions_handle());
-        subagent_tool_handle.bind_response_language(agent.response_language_handle());
-        subagent_tool_handle.bind_project_instructions(agent.project_instructions_handle());
-        subagent_tool_handle.bind_project_rules(agent.project_rules_handle());
-        subagent_tool_handle
-            .bind_instruction_provider_kind(agent.instruction_provider_kind_handle());
-        subagent_tool_handle.bind_workspace_security(agent.workspace_security_handle());
-        // A child assembles the thread's frozen project context, not today's files
-        // ( `[INV-CTXEPOCH-08]`).
-        subagent_tool_handle.bind_context_baseline(agent.context_baseline_handle());
-        subagent_tool_handle.bind_parent_execution(&agent);
+        spawn_runtime.bind_parent_execution(&agent);
         // Every subagent opens its own session beneath this one, so its transcript is
         // durable while it runs and the mid-turn projection gate has a real target.
         // Without this a child ran session-free: no crash recovery, and no way for
@@ -884,7 +861,7 @@ impl Assembler {
         // The relief closure is supplied here because the gate lives in
         // `orchestration`, above `cognition` (`[INV-HARNESS-04]`); the dispatch layer
         // only knows *that* a child needs relief, not what it is made of.
-        subagent_tool_handle.bind_session(
+        spawn_runtime.bind_session(
             crate::hosting::agent_adapters::ThreadSessionAdapter::into_port(Arc::clone(
                 &self.session,
             )),
@@ -911,7 +888,7 @@ impl Assembler {
         );
         // Subagents inherit the session's live human channel.
         if let Some(channel) = self.human_channel.as_ref() {
-            subagent_tool_handle.bind_human_channel(Arc::clone(channel));
+            spawn_runtime.bind_human_channel(Arc::clone(channel));
         }
         // Wire SQLite-backed `role + optional workspace` permission rules
         // (`nuo.db`) so prior `Always` approvals survive across sessions for
@@ -1021,10 +998,40 @@ impl Assembler {
             ));
         }
 
+        let spawn = SessionSpawn::new(
+            spawn_runtime,
+            plugin_digests,
+            self.workspace_root.is_some(),
+            self.session.persistence(),
+        );
+        if !self.config.collaboration.workflows.is_empty() {
+            let grants = self.config.collaboration.workflows.clone();
+            if let Ok(authorized) = tokio::task::spawn_blocking(move || {
+                crate::workflows::resolve_workflow_grants(&grants)
+            })
+            .await
+            {
+                let session_id = self.session.id().await;
+                let tx = self.resp_tx.clone();
+                let emit = Arc::new(move |event| {
+                    let _ = tx.send(round_response(&session_id, event));
+                });
+                super::workflow_tool::sync_session_workflow_tool(
+                    &agent,
+                    &self.shared_config,
+                    emit,
+                    &spawn,
+                    self.session.persistence().clone(),
+                    &self.teardown_token,
+                    &authorized,
+                );
+            }
+        }
+
         BuiltHarness {
             agent,
             subagent_registry,
-            subagent_tool_handle,
+            spawn,
             skills_registry: Arc::clone(skills_registry),
             workspace_security,
             shared_additional_roots,
@@ -1227,9 +1234,10 @@ impl Assembler {
             }
 
             // Restore the remaining session-scoped runtime state ( Phase 2):
-            // the orthogonal tool mask and round counter.
+            // the orthogonal tool mask, round counter, and multi-agent room roster.
             agent.restore_disabled_tools(self.session.disabled_tools().await);
             agent.restore_round_count(self.session.round_counter().await);
+            agent.set_room_config(self.session.room_config());
 
             // Restore the thread's frozen project context. This must
             // happen before any request is assembled, or the thread's first turn
@@ -1309,7 +1317,7 @@ impl Assembler {
         let BuiltHarness {
             agent,
             subagent_registry,
-            subagent_tool_handle,
+            spawn,
             skills_registry,
             workspace_security,
             shared_additional_roots,
@@ -1356,7 +1364,7 @@ impl Assembler {
         if let Some(root) = &self.workspace_root {
             token_ledger.set_usage_project(nuo_host::paths::project_bucket_name(root));
         }
-        subagent_tool_handle.bind_accounting(
+        spawn.runtime.bind_accounting(
             token_ledger.clone(),
             agent.thread_id_handle(),
             agent.round_counter_handle(),
@@ -1390,6 +1398,8 @@ impl Assembler {
         });
 
         Bootstrap {
+            spawn,
+            initial_collaboration: self.config.collaboration,
             driver,
             req_tx: self.req_tx,
             resp_rx: self.resp_rx,
@@ -1626,3 +1636,21 @@ impl nuo_agent::SubagentBackgroundDispatcher for ServerSubagentBackgroundDispatc
 mod tests;
 
 use crate::security::workspace::WorkspaceSecurityStore;
+
+use nuo_protocol::spawn::is_coordination_tool_name as reserved_coordination_name;
+
+#[test]
+fn coordination_names_survive_unmount() {
+    for name in [
+        "spawn_agent",
+        "subagent",
+        "task",
+        "delegate",
+        "run_workflow",
+        "list_peers",
+        "update_channel_task",
+    ] {
+        assert!(reserved_coordination_name(name));
+    }
+    assert!(!reserved_coordination_name("read_url"));
+}

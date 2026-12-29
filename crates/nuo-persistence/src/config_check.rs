@@ -33,8 +33,17 @@ pub fn check_config_file(_path: Option<PathBuf>) -> Vec<ConfigFinding> {
         ("client.toml", Config::client_config_file_path()),
         ("agent.toml", Config::agent_config_file_path()),
     ] {
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                findings.push(ConfigFinding {
+                    key: label.to_string(),
+                    message: error.to_string(),
+                    is_legacy: false,
+                });
+                continue;
+            }
         };
         if let Err(message) = Config::validate_domain_source(label, &content) {
             findings.push(ConfigFinding {

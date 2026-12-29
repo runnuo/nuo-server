@@ -189,7 +189,7 @@ macro_rules! define_builtin_commands {
 ///   [`nuo_protocol::CommandEffect::Mutation`]. Extension code may have mutated anything, and a
 ///   missing record is unrecoverable while a spurious one is only noisy.
 ///
-/// `/role` is why `effect: { bare, verb }` has no default: the bare invocation
+/// `/agent` is why `effect: { bare, verb }` has no default: the bare invocation
 /// lists roles (a reading), while a role id switches identity and capability
 /// in place (an act; pass `--new` to start a fresh thread) — and user role ids
 /// are dynamic, so no verb table can enumerate them.
@@ -335,18 +335,18 @@ define_builtin_commands! {
             ("reload", "re-scan $XDG_CONFIG_HOME/nuo-server/providers/ and sync plugin specs", Mutation),
         ],
     },
-    Role = "/role" : {
-        summary: "Switch agent role in place (identity and capability)",
+    Agent = "/agent" : {
+        summary: "Switch agent definition in place (identity and capability)",
         usage: [
-            "/role",
-            "/role <id>",
-            "/role <id> --new",
-            "/role approve <id>",
-            "/role revoke <id>",
+            "/agent",
+            "/agent <id>",
+            "/agent <id> --new",
+            "/agent approve <id>",
+            "/agent revoke <id>",
         ],
         examples: [
-            ("/role developer", "Switch to the built-in developer role in place"),
-            ("/role <plugin-id> --new", "Start a fresh thread with an installed role plugin"),
+            ("/agent developer", "Switch to the built-in developer agent in place"),
+            ("/agent <plugin-id> --new", "Start a fresh thread with an installed agent"),
         ],
         intent_keywords: [
             "role", "preset", "mode", "identity", "developer", "plugin",
@@ -355,15 +355,47 @@ define_builtin_commands! {
         effect: { bare: Reading, verb: Mutation },
         category: Agent,
         subcommands: [
-            ("developer", "the default developer role (full native engineering capabilities)", Mutation),
-            ("approve", "approve an installed role plugin's content digest", Mutation),
-            ("revoke", "revoke admission for an installed role plugin", Mutation),
+            ("developer", "the default developer agent (full native engineering capabilities)", Mutation),
+            ("approve", "approve an installed agent's content digest", Mutation),
+            ("revoke", "revoke admission for an installed agent", Mutation),
+        ],
+    },
+    Room = "/room" : {
+        summary: "Manage a multi-agent group chat room on this thread",
+        usage: [
+            "/room",
+            "/room create <agent1> <agent2> [...agentN] [--name <title>] [--mode round-robin|mention-only] [--max-turns <1..8>]",
+            "/room add <agent>",
+            "/room remove <agent>",
+            "/room mode <round-robin|mention-only>",
+            "/room max-turns <1..8>",
+            "/room name <title|--clear>",
+            "/room close",
+        ],
+        examples: [
+            ("/room create developer auditor --name \"Release Review\"", "Start a 2-agent room on this thread"),
+            ("/room mode mention-only", "Only @mentioned room members speak"),
+        ],
+        intent_keywords: [
+            "room", "group", "chat", "multi-agent", "panel", "council", "roster", "群聊", "多agent",
+        ],
+        effect: { bare: Reading, verb: Mutation },
+        category: Agent,
+        subcommands: [
+            ("status", "show current room members and floor-control settings", Reading),
+            ("create", "start a multi-agent room on this thread (2..=8 agents)", Mutation),
+            ("add", "add an agent to the active room roster", Mutation),
+            ("remove", "remove an agent from the active room roster", Mutation),
+            ("mode", "set floor mode: round-robin or mention-only", Mutation),
+            ("max-turns", "set max speaker turns per prompt (1..=8)", Mutation),
+            ("name", "set or clear the room display title", Mutation),
+            ("close", "exit room mode and return to a single-agent thread", Mutation),
         ],
     },
     Memory = "/memory" : {
-        summary: "Inspect or update the active role's personal memory",
+        summary: "Inspect or update the active agent's personal memory",
         usage: ["/memory", "/memory pin|set <key> <value>", "/memory forget <key>", "/memory clear confirm"],
-        examples: [("/memory pin language 默认用中文", "Save a response preference")],
+        examples: [("/memory pin language English", "Save a response preference")],
         intent_keywords: ["memory","preferences","profile"],
         effect: { bare: Reading, verb: Mutation },
         category: Agent,
@@ -528,6 +560,7 @@ impl BuiltinCmd {
     /// The discovery catalog reads this table so an alias cannot be visible in
     /// one surface and missing in another. Aliases are never canonical rows.
     pub const ALIASES: &'static [(&'static str, BuiltinCmd)] = &[
+        ("/role", BuiltinCmd::Agent),
         // `/resume`, `/session`, and `/sessions` used to alias `/threads`. They are absent
         // because the client refuses them with the chord that opens the picker (
         // `[INV-CMD-14]`): an alias the dispatcher still admits would make the refusal a
@@ -710,10 +743,10 @@ pub fn command_catalog(custom: &[(String, String)]) -> nuo_protocol::CommandCata
                         },
                     )
                     .collect();
-                if spec.name == "/role" {
+                if spec.name == "/agent" {
                     // A user role plugin id is an act, exactly like a built-in role id:
                     // it switches identity, capability, and permissions.
-                    let registry = nuo_plugin_host::roles::RolePluginRegistry::load();
+                    let registry = nuo_plugin_host::roles::AgentDefinitionRegistry::load();
                     for (id, plugin) in registry.plugins {
                         if !subs.iter().any(|s| s.name == id) {
                             let desc = plugin
@@ -724,22 +757,22 @@ pub fn command_catalog(custom: &[(String, String)]) -> nuo_protocol::CommandCata
                             subs.push(nuo_protocol::CommandSubcommandSpec {
                                 name: id,
                                 summary: desc.to_string(),
-                                effect: BuiltinCmd::Role.effect_for(Some("")),
+                                effect: BuiltinCmd::Agent.effect_for(Some("")),
                             });
                         }
                     }
                     for (verb, summary) in [
                         (
                             "approve",
-                            "Approve a role plugin's current digest for unconfined admission",
+                            "Approve an agent's current digest for unconfined admission",
                         ),
-                        ("revoke", "Revoke a role plugin's admission grant"),
+                        ("revoke", "Revoke an agent's admission grant"),
                     ] {
                         if !subs.iter().any(|s| s.name == verb) {
                             subs.push(nuo_protocol::CommandSubcommandSpec {
                                 name: verb.to_string(),
                                 summary: summary.to_string(),
-                                effect: BuiltinCmd::Role.effect_for(Some("")),
+                                effect: BuiltinCmd::Agent.effect_for(Some("")),
                             });
                         }
                     }

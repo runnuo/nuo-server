@@ -715,8 +715,9 @@ fn row_checksum_and_delta_ignore_retained_attempts() {
         ));
     let baseline = compute_checksum(&data).unwrap();
 
+    let mut records = Vec::new();
     for attempt in 1..=1_000 {
-        data.request_usage_records.push(RequestUsageRecord {
+        records.push(RequestUsageRecord {
             key: RequestUsageKey {
                 session_id: data.id.clone(),
                 actor_id: "root".to_string(),
@@ -729,6 +730,7 @@ fn row_checksum_and_delta_ignore_retained_attempts() {
         });
     }
 
+    data.request_usage_records = records.into();
     assert_eq!(
         compute_checksum(&data).unwrap(),
         baseline,
@@ -737,6 +739,7 @@ fn row_checksum_and_delta_ignore_retained_attempts() {
     assert!(
         data.clone_metadata_without_history()
             .request_usage_records
+            .records()
             .is_empty(),
         "a delta must not clone the per-session usage mirror"
     );
@@ -816,7 +819,7 @@ async fn ensuring_a_baseline_twice_keeps_the_first_epoch() {
     let dir = temp_dir("baseline-idempotent");
     let store = ThreadSession::for_path(dir.join("session.json"));
     store
-        .reset_with(None, nuo_protocol::ThreadRoleManifest::developer())
+        .reset_with(None, nuo_protocol::ThreadAgentSnapshot::developer())
         .await
         .unwrap();
     let first = frozen_baseline("rules at birth");
@@ -838,7 +841,7 @@ async fn a_rebase_appends_an_epoch_and_reports_the_previous_one() {
     let dir = temp_dir("baseline-rebase");
     let store = ThreadSession::for_path(dir.join("session.json"));
     store
-        .reset_with(None, nuo_protocol::ThreadRoleManifest::developer())
+        .reset_with(None, nuo_protocol::ThreadAgentSnapshot::developer())
         .await
         .unwrap();
     let birth = frozen_baseline("rules at birth");
@@ -875,7 +878,7 @@ async fn only_an_unmeasured_epoch_of_the_same_number_is_completed() {
     let dir = temp_dir("baseline-complete");
     let store = ThreadSession::for_path(dir.join("session.json"));
     store
-        .reset_with(None, nuo_protocol::ThreadRoleManifest::developer())
+        .reset_with(None, nuo_protocol::ThreadAgentSnapshot::developer())
         .await
         .unwrap();
     let birth = frozen_baseline("rules");
@@ -2784,14 +2787,438 @@ async fn forked_branch_delta_commits_preserve_full_lineage_in_content_shard() {
 async fn reset_and_subagent_preserve_the_exact_role_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let session = ThreadSession::for_path(dir.path().join("root.json"));
-    let mut manifest = nuo_protocol::ThreadRoleManifest::developer();
-    manifest.role_id = "offline-reviewer".into();
+    let mut manifest = nuo_protocol::ThreadAgentSnapshot::developer();
+    manifest.role_id = "nx-scout-7b80d0fa0688679ddd8281f8b45c21bd".into();
+    manifest.name = "Article scout".into();
     manifest.instructions = Some("pinned instructions".into());
     manifest.tools = vec!["read".into()];
     session.set_role(manifest.clone()).await.unwrap();
+    assert_eq!(session.agent_name().as_deref(), Some("Article scout"));
     session.reset().await.unwrap();
-    assert_eq!(session.role().as_deref(), Some("offline-reviewer"));
+    assert_eq!(
+        session.role().as_deref(),
+        Some("nx-scout-7b80d0fa0688679ddd8281f8b45c21bd")
+    );
+    assert_eq!(session.agent_name().as_deref(), Some("Article scout"));
     assert_eq!(session.role_manifest().await.as_ref(), Some(&manifest));
     let (child, _) = ThreadSession::for_subagent(&session, "child").unwrap();
+    assert_eq!(child.agent_name().as_deref(), Some("Article scout"));
     assert_eq!(child.role_manifest().await, Some(manifest));
+}
+
+#[tokio::test]
+async fn room_config_and_speaker_attribution_roundtrip_across_sqlite_and_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("room-thread.json");
+    let session = ThreadSession::for_path(path.clone());
+
+    let mut room = nuo_protocol::RoomConfig::new(vec![
+        nuo_protocol::RoomMember::new("developer", "Developer"),
+        nuo_protocol::RoomMember::new("philosophist", "Philosophist"),
+    ])
+    .unwrap();
+    room.name = Some("Arch Council".into());
+    room.mode = nuo_protocol::FloorMode::MentionOnly;
+
+    session.set_room_config(Some(room.clone())).await.unwrap();
+    assert_eq!(session.room_config().as_ref(), Some(&room));
+
+    let msg = Message::new(Role::Assistant, "Check invariants first.")
+        .with_speaker("philosophist", "Philosophist");
+    session
+        .commit_turn(nuo_protocol::CommitTurn {
+            appended: &[Message::new(Role::User, "Review cache"), msg],
+            round_counter: Some(1),
+            usage_records: &[],
+            retry_point: None,
+            round_interrupt: None,
+            round_summary: None,
+            operation_id: None,
+            expected_revision: None,
+        })
+        .await
+        .unwrap();
+    session.flush_projection().await.unwrap();
+    let id = session.id().await;
+
+    // Reload from SQLite directly.
+    let reader = session.writer.reader().unwrap();
+    let loaded = reader.load_session_full(&id).unwrap().unwrap();
+    assert_eq!(loaded.room_config.as_ref(), Some(&room));
+    let messages = loaded.transcript.conversation_messages();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].speaker_id.as_deref(), Some("philosophist"));
+    assert_eq!(messages[1].speaker_name.as_deref(), Some("Philosophist"));
+
+    // Reload via fresh ThreadSession instance (journal + SQLite).
+    drop(session);
+    let reopened = ThreadSession::for_path(path);
+    assert_eq!(reopened.room_config().as_ref(), Some(&room));
+    let reopened_msgs = reopened.full_transcript().await;
+    assert_eq!(reopened_msgs.len(), 2);
+    assert_eq!(reopened_msgs[1].speaker_id.as_deref(), Some("philosophist"));
+    assert_eq!(
+        reopened_msgs[1].speaker_name.as_deref(),
+        Some("Philosophist")
+    );
+
+    // Clearing room config persists NULL to SQLite.
+    reopened.set_room_config(None).await.unwrap();
+    assert_eq!(reopened.room_config(), None);
+    let after_clear = reopened
+        .writer
+        .reader()
+        .unwrap()
+        .load_session_full(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_clear.room_config, None);
+}
+
+fn segment_bytes(store: &ThreadSession, id: &str) -> u64 {
+    fs::read_dir(journal_root(store.writer.db_path()).join(id))
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|file| file.file_name().to_string_lossy().starts_with("seg-"))
+        .map(|file| file.metadata().unwrap().len())
+        .sum()
+}
+
+fn usage_attempt(session_id: &str, turn: u32) -> nuo_protocol::RequestUsageRecord {
+    nuo_protocol::RequestUsageRecord {
+        key: nuo_protocol::RequestUsageKey {
+            session_id: session_id.to_owned(),
+            actor_id: "root".into(),
+            round: 1,
+            turn,
+            attempt: 1,
+        },
+        status: nuo_protocol::RequestUsageStatus::InFlight,
+        source: nuo_protocol::RequestUsageSource::Unknown,
+        projected_prompt_tokens: 321,
+        ..Default::default()
+    }
+}
+
+fn reported(mut record: nuo_protocol::RequestUsageRecord) -> nuo_protocol::RequestUsageRecord {
+    record.status = nuo_protocol::RequestUsageStatus::Completed;
+    record.source = nuo_protocol::RequestUsageSource::Reported;
+    record.prompt_tokens = 300;
+    record.completion_tokens = 20;
+    record.total_tokens = 320;
+    record
+}
+
+#[tokio::test]
+async fn usage_checkpoint_bytes_depend_only_on_dirty_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let store = ThreadSession::for_path(path.clone());
+    let id = store.id().await;
+    let journal = open_journal(store.writer.db_path(), &id);
+    let retained: Vec<_> = (1..=64)
+        .map(|turn| reported(usage_attempt(&id, turn)))
+        .collect();
+    let messages = vec![user(&"x".repeat(4096)); 32];
+    store
+        .commit_turn(CommitTurn {
+            usage_records: &retained,
+            ..CommitTurn::new(&messages)
+        })
+        .await
+        .unwrap();
+
+    let before = segment_bytes(&store, &id);
+    let started = usage_attempt(&id, 65);
+    store
+        .set_request_usage_records(vec![retained[0].clone(), started.clone(), started.clone()])
+        .await
+        .unwrap();
+    let encoded = serde_json::to_vec(std::slice::from_ref(&started)).unwrap();
+    assert_eq!(
+        segment_bytes(&store, &id) - before,
+        24 + encoded.len() as u64
+    );
+
+    let complete = reported(started.clone());
+    store
+        .commit_turn(CommitTurn {
+            usage_records: std::slice::from_ref(&complete),
+            ..CommitTurn::new(&[assistant("done")])
+        })
+        .await
+        .unwrap();
+    let seq = journal.durable_seq();
+    for batch in [vec![], vec![started], vec![complete.clone()]] {
+        store.set_request_usage_records(batch).await.unwrap();
+    }
+    assert_eq!(
+        journal.durable_seq(),
+        seq,
+        "empty, stale and identical batches are no-ops"
+    );
+    store.set_round_counter(2).await.unwrap();
+
+    let mut expected = retained;
+    expected.push(complete);
+    assert_eq!(store.request_usage_records().await, expected);
+    assert_eq!(
+        journal
+            .load()
+            .unwrap()
+            .unwrap()
+            .request_usage_records
+            .records(),
+        expected
+    );
+    store.flush_projection().await.unwrap();
+    let db = store
+        .writer
+        .reader()
+        .unwrap()
+        .load_session_full(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(db.request_usage_records.records(), expected);
+    assert!(journal.compact_pending().unwrap());
+    let reopened = ThreadSession::for_path(path);
+    assert_eq!(reopened.request_usage_records().await, expected);
+    assert_eq!(reopened.full_transcript().await.len(), 33);
+}
+
+#[tokio::test]
+async fn usage_before_first_message_recovers_and_rejects_invalid_batches_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let store = ThreadSession::for_path(path.clone());
+    let id = store.id().await;
+    // An effect-only journal has a nonzero sequence but no thread identity.
+    let journal = open_journal(store.writer.db_path(), &id);
+    journal
+        .append_workspace_effect_started(&crate::workspace_effects::NewOwnedEffect {
+            thread_id: id.clone(),
+            round_id: "r1".into(),
+            turn_id: "t1".into(),
+            call_id: "first".into(),
+            seq: 1,
+            tool_name: "edit".into(),
+            path: Some("file".into()),
+            op: crate::workspace_effects::JournalOp::Edit,
+            effect_class: "file_bytes".into(),
+            before_hash: Some("before".into()),
+            after_hash: None,
+            irreversible_reason: None,
+            created_at_ms: 10,
+        })
+        .await
+        .unwrap();
+    assert!(!journal.has_thread());
+    let first = usage_attempt(&id, 1);
+    store
+        .set_request_usage_records(vec![first.clone()])
+        .await
+        .unwrap();
+    assert!(journal.has_thread());
+    assert!(journal.load().unwrap().is_some());
+    store.flush_projection().await.unwrap();
+    let reopened = ThreadSession::for_path(path.clone());
+    assert!(!reopened.is_empty_unpersisted().await);
+    assert_eq!(reopened.request_usage_records().await, vec![first.clone()]);
+    drop(reopened);
+
+    let completed = reported(first.clone());
+    let next = usage_attempt(&id, 2);
+    store.fail_next_journal_append().await;
+    assert!(
+        store
+            .set_request_usage_records(vec![completed.clone(), next.clone()])
+            .await
+            .is_err()
+    );
+    assert_eq!(store.request_usage_records().await, vec![first]);
+    store
+        .set_request_usage_records(vec![completed.clone()])
+        .await
+        .unwrap();
+
+    let mut conflicting = completed.clone();
+    conflicting.total_tokens += 1;
+    for invalid in [conflicting, usage_attempt("wrong-session", 1)] {
+        assert!(
+            store
+                .commit_turn(CommitTurn {
+                    usage_records: &[next.clone(), invalid],
+                    ..CommitTurn::new(&[user("must be rejected")])
+                })
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(store.request_usage_records().await, vec![completed.clone()]);
+    assert!(store.full_transcript().await.is_empty());
+    store.flush_projection().await.unwrap();
+    let reloaded = ThreadSession::for_path(path);
+    assert_eq!(reloaded.request_usage_records().await, vec![completed]);
+}
+
+#[tokio::test]
+async fn legacy_full_usage_subsets_keep_earlier_attempts_across_replay_and_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open_journal(&dir.path().join("catalog.db"), "test");
+    let old = reported(usage_attempt("test", 1));
+    let new = usage_attempt("test", 2);
+    for (index, record) in [old.clone(), new.clone(), usage_attempt("test", 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let data = ThreadData {
+            id: "test".into(),
+            request_usage_records: vec![record].into(),
+            ..Default::default()
+        };
+        journal
+            .append(
+                &format!("legacy-{index}"),
+                crate::db::SaveMode::FullRewrite,
+                &data,
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+    let expected = vec![old, new];
+    assert_eq!(
+        journal
+            .load()
+            .unwrap()
+            .unwrap()
+            .request_usage_records
+            .records(),
+        expected
+    );
+    assert!(journal.compact_pending().unwrap());
+    assert_eq!(
+        journal
+            .load()
+            .unwrap()
+            .unwrap()
+            .request_usage_records
+            .records(),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn usage_checkpoint_and_terminal_turn_converge_in_either_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ThreadSession::for_path(dir.path().join("session.json"));
+    let id = store.id().await;
+    store
+        .commit_turn(CommitTurn::new(&[user("hi")]))
+        .await
+        .unwrap();
+    let mut expected = Vec::new();
+    for turn in 1..=2 {
+        let started = usage_attempt(&id, turn);
+        let completed = reported(started.clone());
+        let reply = [assistant("reply")];
+        let checkpoint = store.set_request_usage_records(vec![started]);
+        let commit = store.commit_turn(CommitTurn {
+            usage_records: std::slice::from_ref(&completed),
+            ..CommitTurn::new(&reply)
+        });
+        if turn == 1 {
+            let (a, b) = tokio::join!(biased; checkpoint, commit);
+            a.unwrap();
+            b.unwrap();
+        } else {
+            let (a, b) = tokio::join!(biased; commit, checkpoint);
+            a.unwrap();
+            b.unwrap();
+        }
+        expected.push(completed);
+    }
+    store.flush_projection().await.unwrap();
+    assert_eq!(store.request_usage_records().await, expected);
+    let journal = open_journal(store.writer.db_path(), &id);
+    let loaded = journal.load().unwrap().unwrap();
+    assert_eq!(loaded.request_usage_records.records(), expected);
+    assert_eq!(loaded.transcript.message_count(), 3);
+}
+
+#[tokio::test]
+async fn round_summary_deltas_are_bounded_and_failed_writes_restore_the_prior_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let store = ThreadSession::for_path(path.clone());
+    let id = store.id().await;
+    let mut expected: Vec<_> = (1..=1_000)
+        .map(|round| nuo_protocol::RoundSummary {
+            round,
+            ..Default::default()
+        })
+        .collect();
+    // Establish an existing long-running session in a single full frame.
+    store
+        .state
+        .lock()
+        .await
+        .data
+        .round_summaries
+        .clone_from(&expected);
+    store.replace_messages(vec![user("hello")]).await.unwrap();
+    let before = segment_bytes(&store, &id);
+    let completed = nuo_protocol::RoundSummary {
+        round: 1_001,
+        output_tokens: 123,
+        ..Default::default()
+    };
+    let retried = nuo_protocol::RoundSummary {
+        round: 500,
+        output_tokens: 456,
+        ..Default::default()
+    };
+
+    for summary in [completed, retried] {
+        store.fail_next_journal_append().await;
+        assert!(
+            store
+                .commit_turn(CommitTurn {
+                    round_summary: Some(summary),
+                    ..CommitTurn::new(&[])
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(store.round_summaries().await, expected);
+    }
+    store
+        .commit_turn(CommitTurn {
+            round_summary: Some(completed),
+            ..CommitTurn::new(&[assistant("done")])
+        })
+        .await
+        .unwrap();
+    store
+        .commit_turn(CommitTurn {
+            round_summary: Some(retried),
+            ..CommitTurn::new(&[])
+        })
+        .await
+        .unwrap();
+    store.set_round_counter(1_001).await.unwrap();
+    let appended = segment_bytes(&store, &id) - before;
+    assert!(
+        appended < 8 * 1024,
+        "three incremental commits wrote {appended} bytes"
+    );
+    expected.push(completed);
+    expected[499] = retried;
+    let journal = open_journal(store.writer.db_path(), &id);
+    assert_eq!(journal.load().unwrap().unwrap().round_summaries, expected);
+    assert!(journal.compact_pending().unwrap());
+    assert_eq!(
+        ThreadSession::for_path(path).round_summaries().await,
+        expected
+    );
 }

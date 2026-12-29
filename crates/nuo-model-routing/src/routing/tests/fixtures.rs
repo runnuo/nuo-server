@@ -111,7 +111,7 @@ pub(crate) fn instance(name: &str, provider: Option<&str>) -> Connection {
     ensure_test_init();
     Connection {
         name: name.to_string(),
-        provider: provider.unwrap_or("deepseek").to_string(),
+        provider: provider.unwrap_or("deepseek-api").to_string(),
         ..Default::default()
     }
 }
@@ -120,6 +120,16 @@ use crate::sync_user_declared_providers;
 include!("../../../../../tests/fixtures/providers.rs");
 
 struct TestEndpoints;
+
+thread_local! {
+    // Reproduce a concurrent Stores::load at the exact point where a route
+    // has selected its destination but has not finished binding credentials.
+    static RELOAD_AT_BIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn reload_on_next_credential_bind() {
+    RELOAD_AT_BIND.set(true);
+}
 
 #[async_trait::async_trait]
 impl crate::CatalogDiscovery for TestEndpoints {
@@ -152,6 +162,9 @@ impl crate::ProviderFactory for TestEndpoints {
         api_key: nuo_protocol::SecretString,
         _: nuo_protocol::ProviderDialect,
     ) -> std::sync::Arc<dyn nuo_protocol::CredentialSource> {
+        if RELOAD_AT_BIND.replace(false) {
+            Stores::load();
+        }
         if auth.is_negotiated() {
             std::sync::Arc::new(crate::auth::OAuthCredentialSource::new(
                 host,

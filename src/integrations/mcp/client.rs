@@ -14,7 +14,7 @@
 //! a deterministic, server-side result that re-sending the same call would
 //! reproduce identically — and for a *non-idempotent* MCP tool re-sending it
 //! would repeat a side effect.
-use super::McpConnectionStatus;
+use super::{McpConnectionFailure, McpServerState};
 use async_trait::async_trait;
 use nuo_persistence::config::McpServerConfig;
 use nuo_tool_sdk::Tool;
@@ -206,12 +206,20 @@ struct PendingRequest {
     progress: Option<mpsc::UnboundedSender<nuo_tool_sdk::ToolProgress>>,
 }
 
+#[derive(Default)]
+struct NotificationState {
+    sink: Option<McpNotificationSink>,
+    // Initial discovery can race an immediate catalog change. Each family
+    // needs at most one replay. Never buffer arbitrary server messages.
+    changes: Vec<McpNotification>,
+}
+
 /// Shared state between the client and its stdio reader task.
 #[derive(Default)]
 struct Inflight {
     pending: std::sync::Mutex<HashMap<u64, PendingRequest>>,
     alive: AtomicBool,
-    notification_sink: std::sync::Mutex<Option<McpNotificationSink>>,
+    notifications: std::sync::Mutex<NotificationState>,
 }
 
 impl Inflight {
@@ -219,7 +227,7 @@ impl Inflight {
         Self {
             pending: std::sync::Mutex::new(HashMap::new()),
             alive: AtomicBool::new(true),
-            notification_sink: std::sync::Mutex::new(None),
+            notifications: std::sync::Mutex::default(),
         }
     }
 
@@ -270,20 +278,32 @@ impl Inflight {
     }
 
     fn set_notification_sink(&self, sink: McpNotificationSink) {
-        *self
-            .notification_sink
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(sink);
+        let changes = {
+            let mut state = self.notifications.lock().unwrap_or_else(|e| e.into_inner());
+            state.sink = Some(Arc::clone(&sink));
+            std::mem::take(&mut state.changes)
+        };
+        for change in changes {
+            sink(change);
+        }
     }
 
     fn notify(&self, notification: McpNotification) {
-        let sink = self
-            .notification_sink
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        if let Some(sink) = sink {
+        let mut state = self.notifications.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sink) = state.sink.clone() {
+            drop(state);
             sink(notification);
+        } else if matches!(
+            notification,
+            McpNotification::ToolsListChanged
+                | McpNotification::ResourcesListChanged
+                | McpNotification::PromptsListChanged
+        ) && !state
+            .changes
+            .iter()
+            .any(|event| std::mem::discriminant(event) == std::mem::discriminant(&notification))
+        {
+            state.changes.push(notification);
         }
     }
 
@@ -475,6 +495,8 @@ struct McpClient {
     transport: Mutex<McpConnection>,
     inflight: Arc<Inflight>,
     next_id: AtomicU64,
+    /// Only endpoint families from the current handshake, never arbitrary server metadata.
+    capabilities: std::sync::RwLock<Option<HashSet<&'static str>>>,
     /// The negotiated wire dialect, swappable on connect. `Legacy` keeps the
     /// initialize/initialized handshake shape; `Stateless` is the 2026-07-28
     /// revision, which has no handshake — every request carries
@@ -493,6 +515,24 @@ enum McpDialect {
 }
 
 impl McpClient {
+    fn record_capabilities(&self, response: &Value) {
+        let declared: HashSet<_> = ["tools", "resources", "prompts"]
+            .into_iter()
+            .filter(|name| response["capabilities"][*name].is_object())
+            .collect();
+        *self.capabilities.write().unwrap_or_else(|e| e.into_inner()) =
+            (!declared.is_empty()).then_some(declared);
+    }
+
+    /// No handshake or no declared families means legacy discovery must probe.
+    fn supports(&self, family: &str) -> Option<bool> {
+        self.capabilities
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|declared| declared.contains(family))
+    }
+
     /// Snapshot the HTTP transport, if this client uses Streamable HTTP.
     ///
     /// The transport lock is held only for the clone; requests run against the
@@ -611,6 +651,7 @@ impl McpClient {
             transport: Mutex::new(connection),
             inflight,
             next_id: AtomicU64::new(1),
+            capabilities: std::sync::RwLock::new(None),
             dialect: tokio::sync::RwLock::new(McpDialect::Legacy),
         });
 
@@ -660,6 +701,7 @@ impl McpClient {
                 MCP_PROTOCOL_VERSIONS.join(", ")
             ));
         }
+        client.record_capabilities(&response);
         client
             .notify("notifications/initialized", json!({}))
             .await?;
@@ -668,23 +710,12 @@ impl McpClient {
 
     /// Adopt the 2026-07-28 stateless dialect on an already-open transport.
     ///
-    /// There is no handshake to perform — capabilities are learned lazily via
-    /// `tools/list` — so "connecting" is just flipping the dialect marker:
-    /// every subsequent [`Self::request`] stamps `params._meta` with the
-    /// protocol version and client identity (SEP-2575). A cheap liveness
-    /// probe (`tools/list`) validates the server actually serves the dialect
-    /// before we report the connection as usable.
+    /// There is no handshake. Probe configured endpoint families during
+    /// discovery so a resource-only server need not implement `tools/list`.
+    /// Every subsequent [`Self::request`] stamps `params._meta` with the
+    /// protocol version and client identity (SEP-2575).
     async fn connect_stateless(client: Arc<Self>) -> Result<Arc<Self>, String> {
-        {
-            let mut dialect = client.dialect.write().await;
-            *dialect = McpDialect::Stateless;
-        }
-        // Liveness + dialect probe: a server that also rejects a stateless
-        // tools/list is not speakable at all, and the error surfaces verbatim.
-        client
-            .request("tools/list", json!({}))
-            .await
-            .map_err(|error| error.to_string())?;
+        *client.dialect.write().await = McpDialect::Stateless;
         Ok(client)
     }
 }
@@ -775,6 +806,7 @@ pub struct McpServer {
     config: McpServerConfig,
     server_name: String,
     security: Arc<WorkspaceSecurityStore>,
+    retired: CancellationToken,
     client: tokio::sync::Mutex<Option<Arc<McpClient>>>,
     /// Installed before or after the first connect; re-applied whenever a new
     /// client replaces a dead one.
@@ -791,6 +823,7 @@ impl McpServer {
             config,
             server_name,
             security,
+            retired: CancellationToken::new(),
             client: tokio::sync::Mutex::new(None),
             notification_sink: std::sync::Mutex::new(None),
         }
@@ -809,27 +842,46 @@ impl McpServer {
         }
     }
 
+    /// Removing a source must also invalidate adapters in older tool snapshots.
+    pub(super) fn retire(&self) {
+        self.retired.cancel();
+        // Close idle transports even if another snapshot holds the adapter.
+        if let Ok(mut current) = self.client.try_lock() {
+            *current = None;
+        }
+    }
+
+    pub(super) fn is_retired(&self) -> bool {
+        self.retired.is_cancelled()
+    }
+
     /// Connect (or reconnect) and return the live client. If a client is
     /// already held, it is reused; otherwise a fresh connection is established.
-    async fn ensure_connected(&self) -> Result<Arc<McpClient>, String> {
+    async fn ensure_connected(&self) -> Result<Arc<McpClient>, McpConnectionFailure> {
         let mut guard = self.client.lock().await;
+        if self.is_retired() {
+            *guard = None;
+            return Err(McpConnectionFailure::Unavailable);
+        }
         let security = Arc::clone(&self.security);
         let name = self.server_name.clone();
         let config = self.config.clone();
         let admitted = tokio::task::spawn_blocking(move || security.admits_mcp(&name, &config))
             .await
             .unwrap_or(false);
-        if !admitted {
+        if !admitted || self.is_retired() {
             *guard = None;
-            return Err(format!(
-                "MCP server '{}' is quarantined or changed. Review its trust settings.",
-                self.server_name
-            ));
+            return Err(McpConnectionFailure::TrustRequired);
         }
         if let Some(c) = guard.as_ref() {
             return Ok(c.clone());
         }
-        let client = McpClient::connect(&self.config).await?;
+        let client = McpClient::connect(&self.config)
+            .await
+            .map_err(|_| McpConnectionFailure::Unavailable)?;
+        if self.is_retired() {
+            return Err(McpConnectionFailure::Unavailable);
+        }
         if let Some(sink) = self
             .notification_sink
             .lock()
@@ -864,101 +916,87 @@ impl McpServer {
     /// Whether a server-advertised tool (original name) passes this server's
     /// `allow_tools`/`deny_tools` configuration. Denials take precedence.
     pub fn admits_tool(&self, original_name: &str) -> bool {
-        if self.config.deny_tools.iter().any(|d| d == original_name) {
-            return false;
-        }
-        self.config.allow_tools.is_empty()
-            || self.config.allow_tools.iter().any(|a| a == original_name)
+        !resources::reserved(original_name) && self.config.admits_tool(original_name)
     }
 
-    /// Send a best-effort `notifications/cancelled` for `request_id`.
-    async fn cancel_request(&self, request_id: u64) {
-        let client = self.client.lock().await.clone();
-        if let Some(client) = client {
-            let _ = client
-                .notify(
-                    "notifications/cancelled",
-                    json!({"requestId": request_id, "reason": "cancelled"}),
-                )
-                .await;
-        }
-    }
-
-    /// Execute one read-only endpoint (`resources/list` / `resources/read`)
-    /// with cancellation and progress.
+    /// Only read-only protocol endpoints qualify for an automatic retry.
     async fn request_endpoint(
         &self,
         method: &str,
         params: Value,
         cancel: &CancellationToken,
         on_progress: &mut (dyn FnMut(nuo_tool_sdk::ToolProgress) + Send),
-        request_id: Option<&Arc<AtomicU64>>,
     ) -> Result<Value, McpError> {
-        let client = self.ensure_connected().await.map_err(McpError::Transport)?;
-        let result = client
-            .request_with(
-                method,
-                params,
-                Some(cancel),
-                Some(&mut *on_progress),
-                request_id,
-            )
-            .await;
-        if matches!(result, Err(McpError::Transport(_))) {
-            self.reset().await;
+        if !matches!(
+            method,
+            "resources/list"
+                | "resources/templates/list"
+                | "resources/read"
+                | "prompts/list"
+                | "prompts/get"
+        ) {
+            return Err(McpError::Protocol("not a read-only MCP endpoint".into()));
         }
-        result
+        self.request_operation(method, params, cancel, on_progress, true)
+            .await
     }
 
-    /// Execute `tools/call` with cancellation and progress.
     async fn call_tool(
         &self,
         name: &str,
         arguments: Value,
         cancel: &CancellationToken,
         on_progress: &mut (dyn FnMut(nuo_tool_sdk::ToolProgress) + Send),
-        request_id: Option<&Arc<AtomicU64>>,
         retry_safe: bool,
     ) -> Result<Value, McpError> {
         let payload = json!({"name": name, "arguments": arguments});
-        let client = self.ensure_connected().await.map_err(McpError::Transport)?;
-        match client
-            .request_with(
-                "tools/call",
-                payload.clone(),
-                Some(cancel),
-                Some(&mut *on_progress),
-                request_id,
-            )
+        self.request_operation("tools/call", payload, cancel, on_progress, retry_safe)
             .await
-        {
-            Ok(result) => Ok(result),
-            Err(McpError::Cancelled) => Err(McpError::Cancelled),
-            Err(McpError::Timeout(message)) => Err(McpError::Timeout(message)),
-            Err(error) if error.is_transport() => {
-                tracing::warn!(
-                    server = %self.server_name,
-                    tool = %name,
-                    %error,
-                    "MCP transport error, reconnecting{}",
-                    if retry_safe { " and retrying once" } else { "" }
-                );
-                self.reset().await;
-                if !retry_safe {
-                    return Err(error);
-                }
-                let client = self.ensure_connected().await.map_err(McpError::Transport)?;
-                client
-                    .request_with(
-                        "tools/call",
-                        payload,
-                        Some(cancel),
-                        Some(&mut *on_progress),
-                        request_id,
-                    )
-                    .await
+    }
+
+    async fn request_operation(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: &CancellationToken,
+        on_progress: &mut (dyn FnMut(nuo_tool_sdk::ToolProgress) + Send),
+        mut retry_safe: bool,
+    ) -> Result<Value, McpError> {
+        loop {
+            let client = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(McpError::Cancelled),
+                result = self.ensure_connected() => result.map_err(|error| McpError::Transport(error.to_string()))?,
+            };
+            if let Some((family, _)) = method.split_once('/')
+                && client.supports(family) == Some(false)
+            {
+                return Err(McpError::Protocol(format!("MCP {family} unavailable")));
             }
-            Err(error) => Err(error),
+            let result = client
+                .request_with(
+                    method,
+                    params.clone(),
+                    Some(cancel),
+                    Some(&mut *on_progress),
+                )
+                .await;
+            if self.is_retired() {
+                return Err(McpError::Protocol("MCP server was retired".into()));
+            }
+            if !result.as_ref().is_err_and(|error| error.is_transport()) {
+                return result;
+            }
+            // A sibling may already have replaced the broken connection.
+            let mut current = self.client.lock().await;
+            if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
+                *current = None;
+            }
+            if !retry_safe {
+                return result;
+            }
+            tracing::warn!(server = %self.server_name, method, "MCP transport failed, retrying once");
+            retry_safe = false;
         }
     }
 }
@@ -1006,25 +1044,6 @@ impl Tool for McpTool {
         ctx: &nuo_tool_sdk::ToolContext,
         arguments: Value,
     ) -> Result<nuo_tool_sdk::ToolOutput, nuo_tool_sdk::ToolError> {
-        let request_id = Arc::new(AtomicU64::new(0));
-        let done = CancellationToken::new();
-        let watcher_done = done.clone();
-        let watcher_server = Arc::clone(&self.server);
-        let watcher_id = Arc::clone(&request_id);
-        let watcher_cancel = ctx.cancel_token.clone();
-        let watcher = tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = watcher_cancel.cancelled() => {
-                    let id = watcher_id.load(Ordering::Relaxed);
-                    if id != 0 {
-                        watcher_server.cancel_request(id).await;
-                    }
-                }
-                _ = watcher_done.cancelled() => {}
-            }
-        });
-
         let mut progress = |progress: nuo_tool_sdk::ToolProgress| ctx.emit_progress(progress);
         let result = self
             .server
@@ -1033,12 +1052,9 @@ impl Tool for McpTool {
                 arguments,
                 &ctx.cancel_token,
                 &mut progress,
-                Some(&request_id),
                 self.retry_safe,
             )
             .await;
-        done.cancel();
-        watcher.abort();
 
         match result {
             Ok(result) => Ok(render_tool_result(
@@ -1064,21 +1080,26 @@ impl Tool for McpTool {
     }
 }
 
-/// Connect a single server from its config and discover its tools. Returns the
-/// reconnect-capable handle alongside its tool adapters, or a failure string.
+/// Connect a single server from its config and discover its tools.
 pub(super) async fn connect_server(
     name: &str,
     security: Arc<WorkspaceSecurityStore>,
     config: &McpServerConfig,
-) -> Result<(Arc<McpServer>, Vec<Arc<dyn Tool>>), String> {
-    timeout(MCP_CONNECT_TIMEOUT, async {
-        let server = Arc::new(McpServer::new(config.clone(), name.to_string(), security));
-        let mut taken = HashSet::new();
-        let tools = build_tools_from_server(&server, &mut taken).await?;
-        Ok::<_, String>((server, tools))
-    })
+) -> Result<(Arc<McpServer>, Vec<Arc<dyn Tool>>), McpConnectionFailure> {
+    let server = Arc::new(McpServer::new(config.clone(), name.to_string(), security));
+    let tools = discover_tools(&server).await?;
+    Ok((server, tools))
+}
+
+async fn discover_tools(
+    server: &Arc<McpServer>,
+) -> Result<Vec<Arc<dyn Tool>>, McpConnectionFailure> {
+    timeout(
+        MCP_CONNECT_TIMEOUT,
+        build_tools_from_server(server, &mut HashSet::new()),
+    )
     .await
-    .map_err(|_| "connection timed out".to_string())?
+    .map_err(|_| McpConnectionFailure::Timeout)?
 }
 
 /// Re-run `tools/list` over the existing connection without dropping it.
@@ -1086,50 +1107,17 @@ pub(super) async fn connect_server(
 /// This is the list_changed path: a catalog edit should not fail an unrelated
 /// in-flight tool call. If the live request fails, the caller can fall back to
 /// [`reconnect_server`], which resets the transport.
-pub async fn refresh_server_tools(
-    server: &Arc<McpServer>,
-) -> (Vec<Arc<dyn Tool>>, McpConnectionStatus) {
-    let mut taken = HashSet::new();
-    match timeout(
-        MCP_CONNECT_TIMEOUT,
-        build_tools_from_server(server, &mut taken),
-    )
-    .await
-    {
-        Ok(Ok(tools)) => {
-            let count = tools.len();
-            (tools, McpConnectionStatus::Connected { tools: count })
-        }
-        Ok(Err(error)) => (Vec::new(), McpConnectionStatus::Failed(error)),
-        Err(_) => (
-            Vec::new(),
-            McpConnectionStatus::Failed("connection timed out".to_string()),
-        ),
+pub async fn refresh_server_tools(server: &Arc<McpServer>) -> (Vec<Arc<dyn Tool>>, McpServerState) {
+    match discover_tools(server).await {
+        Ok(tools) => (tools, McpServerState::Connected),
+        Err(error) => (Vec::new(), McpServerState::Failed(error)),
     }
 }
 
 /// Reset and re-establish one server's connection, re-discovering its tools.
-pub async fn reconnect_server(
-    server: &Arc<McpServer>,
-) -> (Vec<Arc<dyn Tool>>, McpConnectionStatus) {
+pub async fn reconnect_server(server: &Arc<McpServer>) -> (Vec<Arc<dyn Tool>>, McpServerState) {
     server.reset().await;
-    let mut taken = HashSet::new();
-    match timeout(
-        MCP_CONNECT_TIMEOUT,
-        build_tools_from_server(server, &mut taken),
-    )
-    .await
-    {
-        Ok(Ok(tools)) => {
-            let count = tools.len();
-            (tools, McpConnectionStatus::Connected { tools: count })
-        }
-        Ok(Err(error)) => (Vec::new(), McpConnectionStatus::Failed(error)),
-        Err(_) => (
-            Vec::new(),
-            McpConnectionStatus::Failed("connection timed out".to_string()),
-        ),
-    }
+    refresh_server_tools(server).await
 }
 
 /// Build [`McpTool`] adapters from a connected server's `tools/list` response.
@@ -1138,38 +1126,35 @@ pub async fn reconnect_server(
 async fn build_tools_from_server(
     server: &Arc<McpServer>,
     taken: &mut HashSet<String>,
-) -> Result<Vec<Arc<dyn Tool>>, String> {
+) -> Result<Vec<Arc<dyn Tool>>, McpConnectionFailure> {
     let client = server.ensure_connected().await?;
-    let result = client.request("tools/list", json!({})).await?;
+    // Reserve host endpoint names even when disabled. An ordinary server
+    // tool (including a spelling that sanitizes to the same name) must not
+    // inherit a role's permission for one of the read-only adapters.
+    let mut endpoints = resources::discover(server, &client, taken).await;
+    if client.supports("tools") == Some(false) {
+        return Ok(endpoints);
+    }
+    let result = match client.request("tools/list", json!({})).await {
+        Ok(result) => result,
+        Err(McpError::Protocol(_))
+            if client.supports("tools").is_none() && !endpoints.is_empty() =>
+        {
+            return Ok(endpoints);
+        }
+        Err(McpError::Timeout(_)) => return Err(McpConnectionFailure::Timeout),
+        Err(_) => return Err(McpConnectionFailure::Unavailable),
+    };
     let definitions = result
         .get("tools")
         .and_then(Value::as_array)
-        .ok_or_else(|| "MCP tools/list response has no tools array".to_string())?;
-    // Probe the optional resource surface once, with the connect budget, so a
-    // server that does not implement it does not get two permanently-failing
-    // tools in the deferred catalog.
-    let resources_supported = server.config.enable_resources
-        && timeout(
-            MCP_CONNECT_TIMEOUT,
-            client.request("resources/list", json!({})),
-        )
-        .await
-        .is_ok_and(|result| result.is_ok());
+        .ok_or(McpConnectionFailure::Unavailable)?;
 
-    // `sanitize_name` is a lossy, many-to-one mapping (every non-`[A-Za-z0-9_]`
-    // char folds to `_`), so distinct server-side tool names can collapse to the
-    // same public name (e.g. `read-file` and `read.file` both become
-    // `read_file`). Left unchecked, the second adapter would be silently dropped
-    // by the first-wins `ToolSet`, making that tool unreachable. `taken` is
-    // shared across every server in one load/refresh so the names are globally
-    // unique, and the suffix is a stable hash of the raw identity. `original_name`
-    // is untouched, so `tools/call` still targets the correct server-side tool.
+    // Only the public name is sanitized. Both the config filter and the wire
+    // request refer to the original name. Reserve the host operation names
+    // even on a server that also advertises them as ordinary tools.
     let mut tools: Vec<Arc<dyn Tool>> = definitions
         .iter()
-        // Config-time scoping (follow-up): `allow_tools`/`deny_tools`
-        // filter on the *original* server-declared name, before sanitization
-        // can collapse distinct names. Denied tools are never adapted, so the
-        // model never sees them and cannot call them.
         .filter(|definition| {
             definition
                 .get("name")
@@ -1181,12 +1166,12 @@ async fn build_tools_from_server(
             let original_name = definition
                 .get("name")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "MCP tool has no name".to_string())?
+                .ok_or(McpConnectionFailure::Unavailable)?
                 .to_string();
             let public_name = unique_name(
                 format!(
                     "mcp__{}__{}",
-                    sanitize_name(server.name()),
+                    server_namespace(server.name()),
                     sanitize_name(&original_name)
                 ),
                 &format!("{}\0{}", server.name(), original_name),
@@ -1255,37 +1240,15 @@ async fn build_tools_from_server(
                 server: Arc::clone(server),
             }) as Arc<dyn Tool>)
         })
-        .collect::<Result<Vec<Arc<dyn Tool>>, String>>()?;
+        .collect::<Result<Vec<Arc<dyn Tool>>, McpConnectionFailure>>()?;
 
-    if resources_supported {
-        let list_name = unique_name(
-            format!("mcp__{}__list_resources", sanitize_name(server.name())),
-            &format!("{}\0__list_resources", server.name()),
-            taken,
-        );
-        let read_name = unique_name(
-            format!("mcp__{}__read_resource", sanitize_name(server.name())),
-            &format!("{}\0__read_resource", server.name()),
-            taken,
-        );
-        tools.push(Arc::new(McpResourceTool {
-            public_name: list_name,
-            operation: ResourceOp::List,
-            server: Arc::clone(server),
-        }));
-        tools.push(Arc::new(McpResourceTool {
-            public_name: read_name,
-            operation: ResourceOp::Read,
-            server: Arc::clone(server),
-        }));
-    }
+    tools.append(&mut endpoints);
     Ok(tools)
 }
 
 mod resources;
 #[cfg(test)]
 use resources::render_resource_result;
-use resources::{McpResourceTool, ResourceOp};
 
 async fn write_message(stdin: &mut ChildStdin, message: &Value) -> Result<(), String> {
     let mut line = serde_json::to_vec(message).map_err(|error| error.to_string())?;
@@ -1341,6 +1304,24 @@ async fn read_message(stdout: &mut BufReader<ChildStdout>) -> Result<Value, Stri
         return serde_json::from_slice(&line)
             .map_err(|error| format!("invalid MCP JSON-RPC message: {error}"));
     }
+}
+
+// Server names delimit a role grant (`mcp__docs__*`). Lossy normalization,
+// embedded delimiters and names cut off by the provider's length ceiling
+// must not let two server identities share that prefix. Reserve x0_ for
+// escaped names, independent of discovery order or the other live servers.
+fn server_namespace(name: &str) -> String {
+    let clean = sanitize_name(name);
+    if !name.is_empty()
+        && name == clean
+        && name.len() <= 40
+        && !name.contains("__")
+        && !name.ends_with('_')
+        && !name.starts_with("x0_")
+    {
+        return clean;
+    }
+    format!("x0_{}", nuo_tool_sdk::vfs_short_hash(name.as_bytes()))
 }
 
 fn sanitize_name(name: &str) -> String {

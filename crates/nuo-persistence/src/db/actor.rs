@@ -67,6 +67,42 @@ impl PersistenceCommand {
                 });
                 let _ = ack.send(res);
             }
+            Self::CompareExchangeKV {
+                key,
+                expected,
+                value,
+                ack,
+            } => {
+                let res = guarded(|| {
+                    crate::db::kv_store::compare_exchange_kv(
+                        &engine.conn,
+                        &key,
+                        expected.as_deref(),
+                        &value,
+                    )
+                });
+                let _ = ack.send(res);
+            }
+            Self::CompareExchangeKVWithArchive {
+                key,
+                expected,
+                value,
+                archive_entries,
+                prune,
+                ack,
+            } => {
+                let res = guarded(|| {
+                    crate::db::kv_store::compare_exchange_kv_with_archive(
+                        &engine.conn,
+                        &key,
+                        expected.as_deref(),
+                        &value,
+                        &archive_entries,
+                        prune.as_ref().map(|(p, k)| (p.as_str(), *k)),
+                    )
+                });
+                let _ = ack.send(res);
+            }
             Self::SetProviderState {
                 scope,
                 key,
@@ -270,7 +306,9 @@ impl PersistenceCommand {
                     warn!(%error, "could not persist queued usage statistics");
                 }
             }
-            Self::DeleteKV { ack, .. } => {
+            Self::DeleteKV { ack, .. }
+            | Self::CompareExchangeKV { ack, .. }
+            | Self::CompareExchangeKVWithArchive { ack, .. } => {
                 let _ = ack.send(Err(error));
             }
             Self::UpsertWorkspaceTrustGrant { ack, .. } => {

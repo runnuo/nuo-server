@@ -1,5 +1,5 @@
 use super::super::record::record_command;
-use nuo_protocol::{CommandResult, RoleMemoryWrite};
+use nuo_protocol::{AgentMemoryWrite, CommandResult};
 
 pub(crate) async fn memory(
     session: &nuo_persistence::thread::ThreadSession,
@@ -20,7 +20,7 @@ pub(crate) async fn memory(
             crate::memory::dialogue::DialogueMemory::open(&dirs, &m.role_id)?.manage(
                 &key,
                 &args,
-                policy.write == RoleMemoryWrite::Turn,
+                policy.write == AgentMemoryWrite::Turn,
             )
         })
         .await

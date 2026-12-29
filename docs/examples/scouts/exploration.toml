@@ -1,0 +1,130 @@
+# Merge into server.toml. Keep one [collaboration] table and preserve any
+# other grants you need. Use the same full parent session ID in both plans.
+[collaboration]
+spawn = ["scout", "reviewer"]
+
+# This patrol publishes verified discoveries to eligible subscribers.
+[[schedules]]
+id = "rust-release-discovery"
+enabled = false
+session = "REPLACE_WITH_DURABLE_SESSION_ID"
+role = "reviewer"
+every_secs = 86400
+max_runs = 36
+timeout_secs = 180
+tracking = { notify = "high" }
+prompt = """
+Check the latest stable Rust release against the official Rust Blog and
+the Rust and Cargo release notes. Use rust-stable for the version and date.
+The compiler survey covers language changes. The cargo survey covers
+package management. Use stable keys and canonical URLs for unchanged facts.
+
+When assigned exploration, look for one related change documented on a
+different primary source page. Explain the effect on existing projects.
+Use high priority for changes that require action before upgrading.
+In the final report cite sources and identify any gaps or disputes.
+"""
+
+[[schedules.team.scouts]]
+domain = "compiler"
+role = "scout"
+
+[[schedules.team.scouts]]
+domain = "cargo"
+role = "scout"
+
+# Two surveys, one ordinary follow-up, exploration, review and a report.
+# Earlier checks take priority and may leave too little room to explore.
+[schedules.team.patrol]
+runs_per_cycle = 6
+recheck_after_secs = 604800
+# Optional estimated spending thresholds require known prices and usage.
+# cycle_budget_nano_usd = 200_000_000
+# total_budget_nano_usd = 1_000_000_000
+
+[schedules.team.patrol.planning]
+min_interval_secs = 21600
+max_interval_secs = 172800
+# Optional for this patrol only. Uncomment before the first run to enable
+# owner feedback and use past review results to prioritize research.
+# learning = true
+
+[schedules.team.exploration]
+idle_cycles = 2
+publish_verified = true
+
+# Optional for this patrol only. Uncomment the whole block before the
+# first run to limit exploration to agenda questions. With auto_start
+# off, review the first report and approve a question before probing.
+# [schedules.team.agenda]
+# auto_start = false
+# max_probes = 2
+# lifetime_cycles = 6
+
+# Optional strategy for the first patrol. Enable the agenda above too.
+# All questions share four probes across the lifetime of this schedule.
+# [schedules.team.strategy]
+# max_probes = 4
+#
+# [[schedules.team.strategy.milestones]]
+# id = "compiler-impact"
+# domain = "compiler"
+# objective = "Identify a source change needed to compile an existing project."
+# weight = 2
+#
+# [[schedules.team.strategy.milestones]]
+# id = "cargo-impact"
+# domain = "cargo"
+# objective = "Identify a Cargo setting that must change when upgrading."
+
+# Optional with the strategy above. Each change requires owner approval.
+# Leave both lines commented to keep the initial milestones fixed.
+# [schedules.team.strategy.evolution]
+# max_changes = 8
+
+# This patrol may use the first patrol's discoveries as research clues.
+# It has its own budget and does not publish discoveries back.
+[[schedules]]
+id = "rust-upgrade-impact"
+enabled = false
+session = "REPLACE_WITH_DURABLE_SESSION_ID"
+role = "reviewer"
+every_secs = 86400
+max_runs = 36
+timeout_secs = 180
+tracking = { notify = "high" }
+prompt = """
+Identify migration work for projects adopting the latest stable Rust.
+The compatibility survey covers source changes documented in the Rust
+Reference and Edition Guide. The builds survey covers build settings and
+dependency resolution in the Cargo Book. Use distinct stable keys for
+each required action and canonical URLs for the supporting evidence.
+
+When assigned exploration, follow the clue to a separate primary source
+that documents a previously unreported migration step. Use high priority
+for steps needed to keep a build working. In the final report cite the
+confirmed steps and explain any remaining uncertainty.
+"""
+
+[[schedules.team.scouts]]
+domain = "compatibility"
+role = "scout"
+
+[[schedules.team.scouts]]
+domain = "builds"
+role = "scout"
+
+[schedules.team.patrol]
+runs_per_cycle = 6
+recheck_after_secs = 259200
+# cycle_budget_nano_usd = 200_000_000
+# total_budget_nano_usd = 1_000_000_000
+
+[schedules.team.patrol.planning]
+min_interval_secs = 21600
+max_interval_secs = 172800
+
+[schedules.team.exploration]
+idle_cycles = 2
+publish_verified = false
+share_from = "rust-release-discovery"

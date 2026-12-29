@@ -12,7 +12,7 @@ pub struct SkillsConfig {
     pub urls: Vec<String>,
     /// Skill names to disable (case-sensitive).
     pub disabled: Vec<String>,
-    /// Project root for `.nuo/skills/`. Set by the session bootstrap,
+    /// Project root for `.nuo/skills/` and `.agents/skills/`. Set by the session bootstrap,
     /// never deserialized from `config.toml`.
     /// A session without a project never scans the daemon working directory.
     #[serde(skip)]

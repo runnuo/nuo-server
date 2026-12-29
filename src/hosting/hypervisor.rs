@@ -77,7 +77,7 @@ impl Hypervisor {
         );
 
         let agent = Arc::new(Agent::new(provider, tools, identity));
-        agent.set_kind(nuo_protocol::AgentKind::Root);
+        agent.set_relation(nuo_protocol::AgentRelation::Root);
 
         Self {
             agent,
@@ -349,7 +349,7 @@ impl Tool for HypervisorCoordinateDebugTool {
     }
 
     fn description(&self) -> &str {
-        "Coordinate joint debugging (联调) between multiple sessions by linking their context and dispatching shared objectives."
+        "Coordinate joint debugging between multiple sessions by linking their context and dispatching shared objectives."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {

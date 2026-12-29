@@ -44,6 +44,7 @@ impl ThreadSession {
     /// Mirror the agent's todo list into the transcript as a `state` entry
     /// (latest wins on derivation) and persist.
     pub async fn set_todos(&self, todos: nuo_protocol::TodoList) -> Result<(), String> {
+        let _gate = self.persist_gate.lock().await;
         let state_entry = nuo_protocol::TranscriptEntry::from_state(0, Some(todos));
         let (data, undo) = {
             let mut state = self.state.lock().await;
@@ -67,7 +68,7 @@ impl ThreadSession {
             // both the journal and the derived index retain it.
             self.persist_with_mode_guarded(
                 data,
-                crate::db::SaveMode::Delta,
+                JournalWrite::Delta,
                 Vec::new(),
                 crate::db::CommitGuard::default(),
                 undo,
@@ -275,7 +276,13 @@ impl ThreadSession {
     }
 
     pub async fn request_usage_records(&self) -> Vec<nuo_protocol::RequestUsageRecord> {
-        self.state.lock().await.data.request_usage_records.clone()
+        self.state
+            .lock()
+            .await
+            .data
+            .request_usage_records
+            .records()
+            .to_vec()
     }
 
     /// Durable per-round completion summaries persisted in this session's
@@ -284,28 +291,58 @@ impl ThreadSession {
         self.state.lock().await.data.round_summaries.clone()
     }
 
-    /// Wholesale usage-record replacement. Rare (crash repair / ledger
-    /// reseed); persists as a full rewrite so records removed from the list
-    /// are removed from the durable ledger too.
+    /// Persist the ledger's dirty attempts. Missing keys are unchanged.
+    /// A delayed checkpoint cannot undo a later terminal turn.
     pub async fn set_request_usage_records(
         &self,
         records: Vec<nuo_protocol::RequestUsageRecord>,
     ) -> Result<(), String> {
-        let (data, should_persist, undo) = {
-            let mut state = self.state.lock().await;
-            let undo = SessionUndo::replacing(&state);
-            state.data.request_usage_records = records;
-            state.data.updated_at = unix_timestamp();
-            let empty_unpersisted = Self::should_skip_persist(&state);
-            if !empty_unpersisted {
-                state.defer_persist = false;
-            }
-            (state.data.clone(), !empty_unpersisted, undo)
-        };
-        if should_persist {
-            self.persist_full_rewrite(data, undo).await?;
+        if records.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let _gate = self.persist_gate.lock().await;
+        self.checkpoint_usage(&records).await.map(|_| ())
+    }
+
+    /// The caller holds the commit gate from reading the current attempt state.
+    pub(super) async fn checkpoint_usage(
+        &self,
+        records: &[nuo_protocol::RequestUsageRecord],
+    ) -> Result<usize, String> {
+        let (data, write, changes, undo) = {
+            let mut state = self.state.lock().await;
+            let write = if state.data.transcript.entries.is_empty()
+                && state.data.request_usage_records.records().is_empty()
+            {
+                JournalWrite::Metadata
+            } else {
+                JournalWrite::Usage
+            };
+            let mut undo = SessionUndo::appending(&state);
+            let changes = state.data.stage_usage(records, &mut undo.usage)?;
+            if changes.is_empty() {
+                return Ok(0);
+            }
+            // A billable attempt is durable even if it failed before the
+            // first assistant response. It does not reorder the thread picker.
+            state.defer_persist = false;
+            (
+                state.data.clone_metadata_without_history(),
+                write,
+                changes,
+                undo,
+            )
+        };
+        let count = changes.len();
+        self.persist_with_mode_guarded(
+            data,
+            write,
+            changes,
+            crate::db::CommitGuard::default(),
+            undo,
+        )
+        .await?;
+        Ok(count)
     }
 
     /// The session-scoped provider + model pin (C6). `None` means "follow the
@@ -341,7 +378,7 @@ mod tests {
 
         // role is immutable per session; role switching spawns a new session via reset_with
         let new_id = store
-            .reset_with(None, nuo_protocol::ThreadRoleManifest::developer())
+            .reset_with(None, nuo_protocol::ThreadAgentSnapshot::developer())
             .await
             .unwrap();
         assert!(!new_id.is_empty());
@@ -364,7 +401,7 @@ mod tests {
         assert_eq!(m.role_id, "developer");
         assert_eq!(
             m.builtin_tools(),
-            nuo_protocol::MainAgentRole::DEVELOPER_TOOLS
+            nuo_protocol::AgentSelection::DEVELOPER_TOOLS
         );
     }
 }

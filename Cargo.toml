@@ -14,11 +14,12 @@ rust-version = "1.95"
 license = "MIT"
 
 [workspace.dependencies]
+nuo-app-sdk = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.3" }
 nuo-trust = { path = "crates/nuo-trust" }
-nuo-agent-tools = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2" }
-nuo-skills = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2" }
-nuo-tool-execution = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2" }
-nuo-context = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2" }
+nuo-agent-tools = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.3" }
+nuo-skills = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.3" }
+nuo-tool-execution = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.3" }
+nuo-context = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.3" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
@@ -41,7 +42,9 @@ base64 = "0.22"
 hex = "0.4"
 hmac = "0.12"
 thiserror = "2.0"
-netune = { git = "https://github.com/ming2k/netune.git", tag = "v0.1.4" }
+netune = { git = "https://github.com/ming2k/netune.git", tag = "v0.2.1" }
+netune-egress = { git = "https://github.com/ming2k/netune.git", tag = "v0.2.1" }
+url = "2"
 http = "1.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
@@ -51,16 +54,16 @@ wasmi = { version = "2", default-features = false, features = ["std", "validate"
 wat = "1"
 
 # Shared libraries from `runnuo/nuo-lib`
-nuo-protocol = { version = "0.0.2", git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2" }
-nuo-tool-sdk = { version = "0.0.2", git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2" }
-nuo-host = { version = "0.0.2", git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2" }
+nuo-protocol = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.3" }
+nuo-tool-sdk = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.3" }
+nuo-host = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.3" }
 
 # Agent execution domain
-nuo-authorization = { version = "0.0.2", git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2" }
+nuo-authorization = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.3" }
 nuo-model-routing = { path = "crates/nuo-model-routing" }
-nuo-model-wire = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2" }
-nuo-workspace = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2", features = ["local"] }
-nuo-agent = { version = "0.0.2", git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2" }
+nuo-model-wire = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.3" }
+nuo-workspace = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.3", features = ["local"] }
+nuo-agent = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.3" }
 
 # Server-owned crates
 nuo-persistence = { version = "0.0.2", path = "crates/nuo-persistence" }
@@ -97,8 +100,10 @@ name = "nuo-server"
 path = "src/main.rs"
 
 [dependencies]
+nuo-app-sdk.workspace = true
 nuo-trust.workspace = true
 toml.workspace = true
+toml_edit = "0.25"
 nuo-plugin-host = { path = "crates/nuo-plugin-host" }
 nuo-wire-server = { path = "crates/nuo-wire-server" }
 nuo-sessions = { path = "crates/nuo-sessions" }
@@ -142,9 +147,6 @@ tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 jiff = { workspace = true }
-
-[features]
-collaboration = []
 
 [lints]
 workspace = true
@@ -202,6 +204,7 @@ lto = "thin"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 socket2 = { version = "0.6", features = ["all"] }
+rustix = { version = "1", features = ["fs"] }
 
 [[test]]
 name = "integration"

@@ -105,9 +105,8 @@ fn wasm_packages_require_admission_and_run_offline_in_the_sandbox() {
     }
     let registry = ProviderPluginRegistry::load_from_dir(root.path());
     assert_eq!(registry.plugins.len(), count);
-    let qoder = &registry.plugins["qoder"];
     let result = nuo_plugin_host::provider::test_offline_hook(
-        qoder,
+        &registry.plugins["antigravity"],
         "transform_event",
         &serde_json::json!({"data":"[DONE]"}),
     )

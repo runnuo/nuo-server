@@ -1,7 +1,6 @@
 //! Unified communication fabric providing transport-agnostic message exchange,
 //! monotonic timeline logging, directory discovery, and zero-trust peer routing.
 
-use crate::acp::address::AgentAddress;
 use crate::acp::channel::id::ChannelId;
 use crate::acp::channel::message::{ChannelMessage, Subscription, SubscriptionMode};
 use crate::acp::channel::surface::Channel;
@@ -10,14 +9,21 @@ use crate::acp::error::{ProtocolError, Result};
 use crate::acp::intent::{DelegationOutcome, MessageIntent};
 use crate::acp::manifest::AgentManifest;
 use crate::acp::routing::mailbox::MailboxHandle;
-use crate::acp::routing::policy::RoutingPolicy;
+use crate::acp::routing::policy::{ChannelAccess, ChannelAction, RoutingPolicy};
 use crate::acp::routing::router::AgentRouter;
 use crate::acp::routing::tracker::PresenceTracker;
 use crate::acp::transport::TransportSender;
+use crate::acp::{AgentAddress, BoardTask, TaskAction};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
+
+/// Bounds on agent-authored entries in addition to per-channel retention.
+pub const MAX_BOARD_MESSAGE_BYTES: usize = 32 * 1024;
+pub const MAX_BOARD_MENTIONS: usize = 64;
+pub const MAX_GROUP_SUBCHANNELS: usize = 32;
 
 /// Unified communication fabric: the single substrate connecting agents,
 /// monotonic timelines, and remote gateways.
@@ -34,9 +40,13 @@ pub struct Fabric {
 impl Fabric {
     /// Creates a new communication fabric with a designated identifier.
     pub fn new(id: impl Into<String>) -> Self {
+        Self::with_policy(id, Arc::new(super::CollaborationPolicy::default()))
+    }
+
+    pub fn with_policy(id: impl Into<String>, policy: Arc<dyn RoutingPolicy>) -> Self {
         Self {
             id: id.into(),
-            router: AgentRouter::new(),
+            router: AgentRouter::with_policy(policy),
             manifests: Arc::new(RwLock::new(HashMap::new())),
             channels: Arc::new(RwLock::new(HashMap::new())),
             replicators: Arc::new(RwLock::new(Vec::new())),
@@ -73,10 +83,31 @@ impl Fabric {
         manifest: AgentManifest,
         buffer: usize,
     ) -> crate::acp::routing::Mailbox {
+        self.join_hosted(manifest, buffer, None).await
+    }
+
+    /// Bind the session to its host-resolved canonical workspace. An unbound
+    /// member has no links under the standard collaboration policy.
+    pub async fn join_hosted(
+        &self,
+        manifest: AgentManifest,
+        buffer: usize,
+        workspace: Option<PathBuf>,
+    ) -> crate::acp::routing::Mailbox {
         let address = manifest.address.clone();
         // Publish the directory entry only after the route is usable.
         let mut guard = self.manifests.write().await;
-        let mailbox = self.router.register(address.clone(), buffer).await;
+        if guard.contains_key(&address) {
+            self.release_membership(&address).await;
+        }
+        let mailbox = self
+            .router
+            .register_hosted(
+                address.clone(),
+                buffer,
+                workspace.filter(|p| p.is_absolute()),
+            )
+            .await;
         guard.insert(address, manifest);
         mailbox
     }
@@ -98,9 +129,12 @@ impl Fabric {
         self.router.unregister(address).await;
         guard.remove(address);
         self.tracker.deregister(address).await;
-        let channels = self.channels().await;
-        for c in channels {
-            c.unsubscribe(address).await;
+        self.release_membership(address).await;
+    }
+
+    async fn release_membership(&self, actor: &AgentAddress) {
+        for channel in self.channels().await {
+            channel.remove_member(actor).await;
         }
     }
 
@@ -113,13 +147,18 @@ impl Fabric {
     /// Lists manifests of other reachable agents on this fabric.
     pub async fn peers_of(&self, caller: &AgentAddress) -> Vec<AgentManifest> {
         let guard = self.manifests.read().await;
-        let mut peers: Vec<AgentManifest> = guard
-            .values()
-            .filter(|m| &m.address != caller)
-            .cloned()
-            .collect();
+        let mut peers = Vec::new();
+        for manifest in guard.values() {
+            if self.can_delegate(caller, &manifest.address).await {
+                peers.push(manifest.clone());
+            }
+        }
         peers.sort_by(|a, b| a.address.cmp(&b.address));
         peers
+    }
+
+    pub async fn can_delegate(&self, caller: &AgentAddress, target: &AgentAddress) -> bool {
+        caller != target && self.router.discover(caller, target).await
     }
 
     /// Renders the peer directory as prompt text for a given agent.
@@ -185,6 +224,120 @@ impl Fabric {
         guard.values().cloned().collect()
     }
 
+    /// Agent-facing board discovery. The host's unscoped channel handles
+    /// are never supplied to a model. Materialize each group's root board
+    /// lazily so an agent can discover its namespace without guessing an ID.
+    pub async fn channels_for(&self, caller: &AgentAddress) -> Vec<Channel> {
+        let access = self.router.channels(caller, ChannelAction::Read).await;
+        if let ChannelAccess::Roots(roots) = &access {
+            for id in roots {
+                self.open_channel(id.clone()).await;
+            }
+        }
+        let mut channels = self.channels().await;
+        channels.retain(|c| access.allows(c.id()));
+        channels.sort_by(|a, b| a.id().cmp(b.id()));
+        channels
+    }
+
+    /// Expose only the intersection of discoverable peers and active
+    /// readers. Offline, out-of-workspace or link-only members stay hidden.
+    pub(crate) async fn visible_readers(
+        &self,
+        caller: &AgentAddress,
+        id: &ChannelId,
+    ) -> Vec<AgentAddress> {
+        if self
+            .authorize_channel(caller, id, ChannelAction::Read)
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let mut readers = Vec::new();
+        for peer in self.peers_of(caller).await {
+            if self
+                .router
+                .channels(&peer.address, ChannelAction::Read)
+                .await
+                .allows(id)
+            {
+                readers.push(peer.address);
+            }
+        }
+        readers
+    }
+
+    async fn authorize_channel(
+        &self,
+        caller: &AgentAddress,
+        id: &ChannelId,
+        action: ChannelAction,
+    ) -> Result<()> {
+        if !self.router.channels(caller, action).await.allows(id) {
+            return Err(ProtocolError::PolicyDenied(
+                "channel outside granted scope".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn read_channel(
+        &self,
+        caller: &AgentAddress,
+        id: &ChannelId,
+        limit: usize,
+    ) -> Result<Vec<ChannelMessage>> {
+        self.read_page(caller, id, None, limit).await
+    }
+
+    pub(crate) async fn read_page(
+        &self,
+        caller: &AgentAddress,
+        id: &ChannelId,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<ChannelMessage>> {
+        self.authorize_channel(caller, id, ChannelAction::Read)
+            .await?;
+        let channel = self
+            .channel(id)
+            .await
+            .ok_or_else(|| ProtocolError::ChannelNotFound(id.to_string()))?;
+        Ok(match after {
+            Some(seq) => channel.messages_after(seq, limit).await,
+            None => channel.recent(limit).await,
+        })
+    }
+
+    /// Returns true exactly when this call created the channel.
+    pub async fn create_channel(&self, caller: &AgentAddress, id: ChannelId) -> Result<bool> {
+        let access = self.router.channels(caller, ChannelAction::Open).await;
+        if !access.allows(&id) {
+            return Err(ProtocolError::PolicyDenied(
+                "channel outside granted scope".into(),
+            ));
+        }
+        let mut channels = self.channels.write().await;
+        if channels.contains_key(&id) {
+            return Ok(false);
+        }
+        if let ChannelAccess::Roots(roots) = &access
+            && let Some(root) = roots.iter().find(|root| id.is_within(root))
+            && channels
+                .keys()
+                .filter(|channel| channel.is_within(root))
+                .count()
+                >= MAX_GROUP_SUBCHANNELS
+        {
+            return Err(ProtocolError::RoomError(
+                "group channel limit reached".into(),
+            ));
+        }
+        channels.insert(id.clone(), Channel::new(id));
+        Ok(true)
+    }
+
     /// Retrieves all subscriptions held by an agent across channels on this fabric.
     pub async fn subscriptions_of(&self, agent: &AgentAddress) -> Vec<(Channel, Subscription)> {
         let channels = self.channels().await;
@@ -204,13 +357,11 @@ impl Fabric {
         channel_id: &ChannelId,
         mode: SubscriptionMode,
     ) -> Result<Subscription> {
-        if self.get_member(subscriber).await.is_none() {
-            return Err(ProtocolError::Unreachable(format!(
-                "`{subscriber}` is not a member of room `{}` and cannot subscribe to `{channel_id}`",
-                self.id
-            )));
-        }
-
+        let _membership = self.manifests.read().await;
+        self.authorize_channel(subscriber, channel_id, ChannelAction::Subscribe)
+            .await?;
+        self.authorize_channel(subscriber, channel_id, ChannelAction::Read)
+            .await?;
         let channel = self.channel(channel_id).await.ok_or_else(|| {
             ProtocolError::ChannelNotFound(format!(
                 "channel `{channel_id}` is not open in room `{}`",
@@ -226,6 +377,11 @@ impl Fabric {
         &self,
         payload: &crate::acp::intent::ChannelSyncPayload,
     ) -> Result<()> {
+        if payload.message.task.is_some() {
+            return Err(ProtocolError::PolicyDenied(
+                "board tasks are local to the owning fabric".into(),
+            ));
+        }
         let channel = self.open_channel(payload.channel.clone()).await;
         channel.record_replicated(payload.message.clone()).await;
         Ok(())
@@ -244,6 +400,70 @@ impl Fabric {
         body: impl Into<String>,
         mentions: Vec<AgentAddress>,
     ) -> Result<(ChannelMessage, Vec<AgentAddress>)> {
+        self.post(from, channel_id, body.into(), mentions, None)
+            .await
+    }
+
+    /// Post an explicit, locally claimable task. Tasks have the channel's
+    /// retention lifetime and are never replicated to independent fabrics.
+    pub async fn publish_task(
+        &self,
+        from: &AgentAddress,
+        channel_id: &ChannelId,
+        body: impl Into<String>,
+        mentions: Vec<AgentAddress>,
+    ) -> Result<(ChannelMessage, Vec<AgentAddress>)> {
+        self.authorize_channel(from, channel_id, ChannelAction::Coordinate)
+            .await?;
+        self.post(
+            from,
+            channel_id,
+            body.into(),
+            mentions,
+            Some(BoardTask::Open),
+        )
+        .await
+    }
+
+    /// Claims and leave are serialized. A claim cannot survive a concurrent
+    /// disconnect. Closed entries stay closed until their log record expires.
+    pub async fn update_task(
+        &self,
+        actor: &AgentAddress,
+        channel_id: &ChannelId,
+        seq: u64,
+        action: TaskAction,
+    ) -> Result<BoardTask> {
+        let _membership = self.manifests.read().await;
+        self.authorize_channel(actor, channel_id, ChannelAction::Read)
+            .await?;
+        self.authorize_channel(actor, channel_id, ChannelAction::Coordinate)
+            .await?;
+        let channel = self
+            .channel(channel_id)
+            .await
+            .ok_or_else(|| ProtocolError::ChannelNotFound(channel_id.to_string()))?;
+        channel.update_task(actor, seq, action).await
+    }
+
+    async fn post(
+        &self,
+        from: &AgentAddress,
+        channel_id: &ChannelId,
+        body: String,
+        mentions: Vec<AgentAddress>,
+        task: Option<BoardTask>,
+    ) -> Result<(ChannelMessage, Vec<AgentAddress>)> {
+        if body.trim().is_empty()
+            || body.len() > MAX_BOARD_MESSAGE_BYTES
+            || mentions.len() > MAX_BOARD_MENTIONS
+        {
+            return Err(ProtocolError::RoomError(format!(
+                "expected a nonempty message up to {MAX_BOARD_MESSAGE_BYTES} bytes with at most {MAX_BOARD_MENTIONS} mentions"
+            )));
+        }
+        self.authorize_channel(from, channel_id, ChannelAction::Publish)
+            .await?;
         let channel = self.channel(channel_id).await.ok_or_else(|| {
             ProtocolError::ChannelNotFound(format!(
                 "channel `{channel_id}` is not open in room `{}`",
@@ -252,21 +472,17 @@ impl Fabric {
         })?;
 
         for mention in &mentions {
-            if mention != from && self.get_member(mention).await.is_none() {
-                return Err(ProtocolError::Unreachable(format!(
-                    "mentioned agent `{mention}` is not a member of fabric `{}`",
-                    self.id
-                )));
+            if mention != from {
+                self.authorize_channel(mention, channel_id, ChannelAction::Read)
+                    .await?;
             }
         }
 
-        let message = channel
-            .publish(from.clone(), body, mentions.clone(), None)
-            .await;
+        let message = channel.publish(from.clone(), body, mentions, task).await;
 
         // Replicate to remote fabrics/rooms if replicators are attached.
         let replicators = self.replicators.read().await.clone();
-        if !replicators.is_empty() {
+        if message.task.is_none() && !replicators.is_empty() {
             let sync_intent = MessageIntent::channel_sync(channel_id.clone(), message.clone());
             let envelope = AgentEnvelope::new(
                 from.clone(),
@@ -349,29 +565,13 @@ impl Fabric {
         let envelope = self
             .build_delegation(sender, target, task.into(), budget)
             .await?;
-        let request_id = envelope.id;
-
-        let reply_rx = handle.register_reply(request_id).await;
-
-        if let Err(err) = self.dispatch(envelope).await {
-            handle.cancel_reply(request_id).await;
-            return Err(err);
-        }
-
-        match tokio::time::timeout(timeout, reply_rx).await {
-            Ok(Ok(reply)) => reply.outcome().ok_or_else(|| {
-                ProtocolError::DelegationError(format!(
-                    "peer `{target}` replied with a non-terminal intent"
-                ))
-            }),
-            Ok(Err(_)) => Err(ProtocolError::DelegationError(format!(
-                "reply channel for request {request_id} to `{target}` was closed"
-            ))),
-            Err(_) => {
-                handle.cancel_reply(request_id).await;
-                Err(ProtocolError::RequestTimeout(timeout.as_millis() as u64))
-            }
-        }
+        handle
+            .exchange(envelope, timeout, |env| {
+                self.router.dispatch_for(handle, env)
+            })
+            .await?
+            .outcome()
+            .ok_or_else(|| ProtocolError::DelegationError("unexpected delegation reply".into()))
     }
 
     /// Builds and validates a delegation envelope, without dispatching it.
@@ -382,22 +582,20 @@ impl Fabric {
         task: String,
         budget: Option<DelegationBudget>,
     ) -> Result<AgentEnvelope> {
-        if self.get_member(target).await.is_none() {
+        if !self.can_delegate(sender, target).await {
             return Err(ProtocolError::Unreachable(format!(
                 "target agent `{target}` is not a member of fabric `{}`",
                 self.id
             )));
         }
 
-        let mut envelope = AgentEnvelope::new(
+        let budget = budget.unwrap_or_default().descend()?;
+        Ok(AgentEnvelope::new(
             sender.clone(),
             target.clone(),
             MessageIntent::delegate(task),
-        );
-        if let Some(budget) = budget {
-            envelope = envelope.with_budget(budget);
-        }
-        Ok(envelope)
+        )
+        .with_budget(budget))
     }
 
     /// Sends a natural language query and awaits the peer's informational reply.
@@ -421,33 +619,20 @@ impl Fabric {
             target.clone(),
             MessageIntent::query(prompt.into()),
         );
-        let request_id = envelope.id;
-        let reply_rx = handle.register_reply(request_id).await;
-
-        if let Err(err) = self.dispatch(envelope).await {
-            handle.cancel_reply(request_id).await;
-            return Err(err);
-        }
-
-        match tokio::time::timeout(timeout, reply_rx).await {
-            Ok(Ok(reply)) => match reply.intent {
-                MessageIntent::Inform(payload) => Ok(payload.reply),
-                MessageIntent::Resolve(payload) => Ok(payload.output),
-                MessageIntent::Reject(payload) => {
-                    Err(ProtocolError::DelegationError(payload.reason))
-                }
-                other => Err(ProtocolError::DelegationError(format!(
-                    "peer replied with unexpected intent: {}",
-                    other.summary()
-                ))),
-            },
-            Ok(Err(_)) => Err(ProtocolError::DelegationError(format!(
-                "reply channel for query {request_id} to `{target}` was closed"
+        match handle
+            .exchange(envelope, timeout, |env| {
+                self.router.dispatch_for(handle, env)
+            })
+            .await?
+            .intent
+        {
+            MessageIntent::Inform(payload) => Ok(payload.reply),
+            MessageIntent::Resolve(payload) => Ok(payload.output),
+            MessageIntent::Reject(payload) => Err(ProtocolError::DelegationError(payload.reason)),
+            other => Err(ProtocolError::DelegationError(format!(
+                "unexpected reply: {}",
+                other.summary()
             ))),
-            Err(_) => {
-                handle.cancel_reply(request_id).await;
-                Err(ProtocolError::RequestTimeout(timeout.as_millis() as u64))
-            }
         }
     }
 

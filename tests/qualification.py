@@ -17,7 +17,9 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = Path(os.getenv("NUO_TEST_SERVER_BIN", ROOT / "target/release/nuo-server")).resolve()
-CLI = Path(os.getenv("NUO_TEST_BIN", ROOT.parent / "nuo-cli/target/release/nuo")).resolve()
+CLI_SIBLING = "nuo-cli-local" if ROOT.name == "nuo-server-local" else "nuo-cli"
+CLI_ROOT = Path(os.getenv("NUO_CLI_ROOT", ROOT.parent / CLI_SIBLING))
+CLI = Path(os.getenv("NUO_TEST_BIN", CLI_ROOT / "target/release/nuo")).resolve()
 
 
 class MockServer(ThreadingHTTPServer):

@@ -2,11 +2,90 @@
 
 use super::*;
 
+#[test]
+fn workflow_route_pins_the_actual_provider_model_and_endpoint() {
+    use nuo_persistence::config::AppRoute;
+    let mut connection = instance("review", Some("openrouter-api"));
+    let mut credentials = Credentials::default();
+    credentials.set_api_key("review", Some("fixture-key".into()));
+    let mut route = AppRoute {
+        roles: vec!["explore".into()],
+        connection: connection.name.clone(),
+        provider: connection.provider.clone(),
+        model: "lab/review-v1".into(),
+        endpoint: "https://openrouter.ai/api/v1".into(),
+        allow_private: true,
+    };
+    connection.models.include = vec![nuo_persistence::connections::DeclaredModel {
+        id: route.model.clone(),
+        ..Default::default()
+    }];
+    let mut cache = RemoteCatalogCache::default();
+    let initial = inputs_of(&cache, &RouteSettingsStore::default(), &credentials);
+    assert!(workflow_channel(&route, &connection, &initial, &[]).is_none());
+    cache
+        .remote_metadata
+        .entry("review".into())
+        .or_default()
+        .insert(
+            route.model.clone(),
+            nuo_protocol::RemoteModelMetadata {
+                context_window: Some(8192),
+                max_output_tokens: Some(1024),
+                ..Default::default()
+            },
+        );
+    let inputs = inputs_of(&cache, &RouteSettingsStore::default(), &credentials);
+    let resolve = |r: &AppRoute| workflow_channel(r, &connection, &inputs, &[]);
+    assert_eq!(resolve(&route).unwrap().model, route.model);
+    let mut reduced = connection.clone();
+    reduced.models.overrides.insert(
+        route.model.clone(),
+        nuo_protocol::model::CapabilityOverrides {
+            context_window: Some(1),
+            ..Default::default()
+        },
+    );
+    assert!(workflow_channel(&route, &reduced, &inputs, &[]).is_none());
+    reduced.models.overrides.clear();
+    reduced.models.include = vec![nuo_persistence::connections::DeclaredModel {
+        id: route.model.clone(),
+        max_output_tokens: Some(1),
+        ..Default::default()
+    }];
+    assert!(workflow_channel(&route, &reduced, &inputs, &[]).is_none());
+    let rules = [nuo_protocol::ModelAvailabilityRule {
+        pattern: route.model.clone(),
+        availability: nuo_protocol::Availability::disabled("rate limited", None, None),
+    }];
+    assert!(workflow_channel(&route, &connection, &inputs, &rules).is_none());
+    cache
+        .remote_metadata
+        .get_mut("review")
+        .unwrap()
+        .get_mut(&route.model)
+        .unwrap()
+        .endpoint = Some("https://other.example/v1".into());
+    let changed = inputs_of(&cache, &RouteSettingsStore::default(), &credentials);
+    assert!(workflow_channel(&route, &connection, &changed, &[]).is_none());
+    let original = route.clone();
+    for field in ["connection", "provider", "model", "endpoint"] {
+        route = original.clone();
+        match field {
+            "connection" => route.connection = "other".into(),
+            "provider" => route.provider = "other".into(),
+            "model" => route.model = "missing".into(),
+            _ => route.endpoint.push_str("/other"),
+        }
+        assert!(resolve(&route).is_none(), "{field}");
+    }
+}
+
 /// The seed list the DeepSeek package declares, read through the registry rather
 /// than from a compiled constant: the surface is a package now.
 fn deepseek_seeds() -> Vec<String> {
     ensure_test_init();
-    crate::model_provider_spec("deepseek")
+    crate::model_provider_spec("deepseek-api")
         .expect("the embedded DeepSeek package resolves")
         .models
         .iter()
@@ -15,8 +94,18 @@ fn deepseek_seeds() -> Vec<String> {
 }
 
 #[test]
+fn relay_namespace_keeps_the_direct_api_rate_card() {
+    use nuo_protocol::pricing::resolve_model_pricing;
+    ensure_test_init();
+    let direct = resolve_model_pricing("deepseek-api", "deepseek-flash").expect("direct rate");
+    let relay = resolve_model_pricing("openrouter-api", "deepseek/deepseek-flash");
+    assert_eq!(relay, Some(direct));
+    assert!(resolve_model_pricing("openrouter-api", "deepseek-flash").is_none());
+}
+
+#[test]
 fn preset_connection_derives_models_from_the_preset() {
-    let deepseek = instance("deepseek", Some("deepseek"));
+    let deepseek = instance("deepseek", Some("deepseek-api"));
     let models = route_models(&deepseek, &RemoteCatalogCache::default(), declarations());
     // DeepSeek is a Provider Plugin package; its seeds come from the manifest.
     assert_eq!(models, deepseek_seeds());
@@ -27,7 +116,7 @@ fn preset_connection_derives_models_from_the_preset() {
 
 #[test]
 fn openrouter_connection_derives_gateway_dialect_and_nex_seed() {
-    let connection = instance("openrouter", Some("openrouter"));
+    let connection = instance("openrouter", Some("openrouter-api"));
     assert_eq!(
         route_models(&connection, &RemoteCatalogCache::default(), declarations()),
         vec!["nex-agi/nex-n2.5-pro:free"]
@@ -68,7 +157,7 @@ fn responses_dialect_is_provider_owned_not_model_derived() {
         &Credentials::default(),
     );
 
-    let relay = instance("relay", Some("openrouter"));
+    let relay = instance("relay", Some("openrouter-api"));
     let channel = derive_channel(&relay, "nex-agi/nex-n2.5-pro:free", &inputs).unwrap();
     assert!(
         matches!(
@@ -81,7 +170,7 @@ fn responses_dialect_is_provider_owned_not_model_derived() {
         "a relay keeps its own dialect; a model id never selects one"
     );
 
-    let native = instance("deepseek", Some("deepseek"));
+    let native = instance("deepseek", Some("deepseek-api"));
     let channel = derive_channel(&native, "deepseek-flash", &inputs).unwrap();
     assert!(
         matches!(
@@ -112,14 +201,14 @@ fn responses_state_is_provider_declared_not_assumed() {
         &Credentials::default(),
     );
 
-    let relay = instance("relay", Some("openrouter"));
+    let relay = instance("relay", Some("openrouter-api"));
     let channel = derive_channel(&relay, "nex-agi/nex-n2.5-pro:free", &inputs).unwrap();
     assert!(
         matches!(channel.transport, Transport::OpenAiChatCompletions { .. }),
         "a chat-completions relay carries no response state to assume"
     );
 
-    let native = instance("deepseek", Some("deepseek"));
+    let native = instance("deepseek", Some("deepseek-api"));
     let channel = derive_channel(&native, "deepseek-flash", &inputs).unwrap();
     assert!(
         matches!(
@@ -140,7 +229,7 @@ fn discovered_model_list_prefers_the_cache() {
         "deepseek".to_string(),
         vec!["deepseek-v4-flash".to_string()],
     );
-    let deepseek = instance("deepseek", Some("deepseek"));
+    let deepseek = instance("deepseek", Some("deepseek-api"));
     assert_eq!(
         route_models(&deepseek, &cache, declarations()),
         vec!["deepseek-v4-flash"]
@@ -149,7 +238,7 @@ fn discovered_model_list_prefers_the_cache() {
 
 #[test]
 fn declared_extra_models_union_after_the_derived_set() {
-    let mut deepseek = instance("ds-personal", Some("deepseek"));
+    let mut deepseek = instance("ds-personal", Some("deepseek-api"));
     deepseek.models.include = vec![nuo_persistence::connections::DeclaredModel {
         id: "deepseek-v4-pro-preview-0912".into(),
         context_window: Some(500_000),
@@ -177,7 +266,7 @@ fn declared_extra_models_union_after_the_derived_set() {
 
     // Scoping: a second deepseek connection without extras derives nothing —
     // its snapshot floor is untouched and no extra id appears.
-    let other = instance("ds-other", Some("deepseek"));
+    let other = instance("ds-other", Some("deepseek-api"));
     assert_eq!(
         route_models(&other, &cache, declarations()),
         deepseek_seeds()
@@ -201,7 +290,7 @@ fn declared_extra_models_union_after_the_derived_set() {
 
 #[test]
 fn declared_extra_model_rides_the_preset_route_with_declared_capabilities() {
-    let mut deepseek = instance("ds-personal", Some("deepseek"));
+    let mut deepseek = instance("ds-personal", Some("deepseek-api"));
     deepseek.models.include = vec![nuo_persistence::connections::DeclaredModel {
         id: "deepseek-v4-pro-preview-0912".into(),
         context_window: Some(500_000),
@@ -352,7 +441,7 @@ fn remote_catalog_provider_defaults_to_open_admission() {
         "relay".to_string(),
         vec!["nex-agi/nex-n2.5-pro:free".to_string()],
     );
-    let connection = instance("relay", Some("openrouter"));
+    let connection = instance("relay", Some("openrouter-api"));
 
     assert_eq!(
         route_models(&connection, &cache, declarations()),
@@ -369,24 +458,24 @@ fn remote_catalog_provider_defaults_to_open_admission() {
 #[test]
 fn catalog_cache_identity_tracks_custom_headers() {
     let cache = RemoteCatalogCache::default();
-    let mut connection = instance("relay", Some("openrouter"));
-    let codex_identity = source_identity_for_connection(&connection, &cache).unwrap();
+    let mut connection = instance("relay", Some("openrouter-api"));
+    let default_identity = source_identity_for_connection(&connection, &cache).unwrap();
 
     connection
         .headers
-        .insert("User-Agent".to_string(), "codex_cli_rs/future".to_string());
+        .insert("User-Agent".to_string(), "nuo/future".to_string());
     connection.headers.insert(
         "openai-intent".to_string(),
         "conversation-edits".to_string(),
     );
     let future_identity = source_identity_for_connection(&connection, &cache).unwrap();
 
-    assert_ne!(codex_identity, future_identity);
+    assert_ne!(default_identity, future_identity);
 }
 
 #[test]
 fn deepseek_route_is_the_responses_transport() {
-    let deepseek = instance("deepseek", Some("deepseek"));
+    let deepseek = instance("deepseek", Some("deepseek-api"));
     let channel = derive_channel(
         &deepseek,
         "deepseek-v4-flash",
@@ -462,7 +551,7 @@ fn connection_uses_provider_transport_endpoint() {
 
 #[test]
 fn preset_instance_always_uses_the_hardcoded_template_endpoint() {
-    let deepseek = instance("deepseek", Some("deepseek"));
+    let deepseek = instance("deepseek", Some("deepseek-api"));
     let channel = derive_channel(
         &deepseek,
         "deepseek-v4-flash",
@@ -493,14 +582,14 @@ fn credential_resolves_env_then_credentials_then_empty() {
     unsafe {
         std::env::remove_var("DEEPSEEK_API_KEY");
     }
-    let deepseek = instance("deepseek", Some("deepseek"));
+    let deepseek = instance("deepseek", Some("deepseek-api"));
     assert_eq!(
         resolve_credential(&deepseek, &creds).expose_secret(),
         "from-file"
     );
 
     // `api_key_env` set and populated → env wins.
-    let mut env_instance = instance("deepseek", Some("deepseek"));
+    let mut env_instance = instance("deepseek", Some("deepseek-api"));
     env_instance.api_key_env = Some("DEEPSEEK_API_KEY".to_string());
     unsafe {
         std::env::set_var("DEEPSEEK_API_KEY", "from-env");
@@ -513,7 +602,7 @@ fn credential_resolves_env_then_credentials_then_empty() {
     // The surface's own declaration is the last resort: a connection with no
     // stored key still resolves the variable its package names.
     let stored = Credentials::default();
-    let declared = instance("declared-env", Some("deepseek"));
+    let declared = instance("declared-env", Some("deepseek-api"));
     assert_eq!(
         resolve_credential(&declared, &stored).expose_secret(),
         "from-env",
@@ -681,7 +770,7 @@ fn seedless_gateway_negotiates_only_advertised_protocols() {
     assert_eq!(models[0].max_output_tokens, None);
     // A Chat-default relay must honor a matched base's Responses preference
     // only while Responses is actually advertised.
-    let chat_relay = instance("relay", Some("openrouter"));
+    let chat_relay = instance("relay", Some("openrouter-api"));
     assert!(matches!(
         derive_channel(&chat_relay, &models[0].id, &inputs)
             .unwrap()
@@ -733,4 +822,59 @@ fn seedless_gateway_negotiates_only_advertised_protocols() {
         .or_default()
         .protocol = Some(WireProtocol::OpenAiResponses);
     assert!(derive_channel(&forced, &models[2].id, &inputs).is_err());
+}
+
+#[test]
+fn credential_binding_survives_only_unchanged_user_provider_reloads() {
+    let _sandbox = sandboxed_paths();
+    let id = "test-reload";
+    register_mock_provider(
+        id,
+        "https://initial.example/v1",
+        WireProtocol::OpenAiChatCompletions,
+        &["review"],
+        nuo_protocol::CatalogShape::OpenAi,
+    );
+    let connection = instance("primary", Some(id));
+    let stores = Stores::load();
+    let resolve = || {
+        reload_on_next_credential_bind();
+        derive_channel(&connection, "review", &stores.inputs())
+    };
+    let original = crate::model_provider_spec(id).unwrap();
+    resolve().expect("re-reading the same provider must not decline the primary route");
+    assert!(std::sync::Arc::ptr_eq(
+        &original,
+        &crate::model_provider_spec(id).unwrap()
+    ));
+
+    let mut providers = stores.providers.clone();
+    let mut provider = providers.get_provider(id).unwrap().clone();
+    providers.set_provider("unrelated", provider.clone());
+    providers.save().unwrap();
+    resolve().expect("another provider must not invalidate this route");
+
+    let expect_change = |providers: &ModelProviders| {
+        providers.save().unwrap();
+        let error = resolve().expect_err("stale route must be rejected");
+        assert_eq!(error.message(), "provider changed during route resolution");
+    };
+    provider.root_url = "https://changed.example/v1".into();
+    providers.set_provider(id, provider.clone());
+    expect_change(&providers);
+    provider.api_key_env = Some("NUO_TEST_RELOAD_KEY".into());
+    providers.set_provider(id, provider.clone());
+    expect_change(&providers);
+    let before_removal = crate::model_provider_spec(id).unwrap();
+    providers.remove_provider(id);
+    expect_change(&providers);
+    assert!(crate::model_provider_spec(id).is_none());
+
+    providers.set_provider(id, provider);
+    providers.save().unwrap();
+    Stores::load();
+    assert!(!std::sync::Arc::ptr_eq(
+        &before_removal,
+        &crate::model_provider_spec(id).unwrap()
+    ));
 }

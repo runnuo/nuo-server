@@ -123,41 +123,73 @@ impl ThreadRegistry {
         self.hypervisor.lock().await.clone()
     }
 
-    /// Register this session's master at `agent://local/session/<id>` on the ACP fabric.
-    ///
-    /// Returns the session's [`crate::acp::MailboxHandle`] so the caller can wire ACP
-    /// collaboration tools into the live agent ( step 8 / ).
+    /// The host supplies workspace and identity through a trusted registration
+    /// path. A manifest alone never grants access to other sessions.
     pub(super) async fn register_session_mailbox(
         &self,
         session_id: &str,
         events: &broadcast::Sender<AgentResponse>,
         cancel: &CancellationToken,
+        participant: Option<SessionParticipant<'_>>,
     ) -> Option<crate::acp::MailboxHandle> {
-        // Mesh registration is fail-open observability: an unaddressable session
-        // id skips the mailbox instead of aborting the session, and the caller
-        // simply wires no collaboration tools.
-        let addr =
-            crate::acp::AgentAddress::parse(&format!("agent://local/session/{session_id}")).ok()?;
-        let manifest = crate::acp::AgentManifest::new(
-            addr.clone(),
-            format!("Session {session_id}"),
-            "Hosted session root agent",
-        );
-        // Serialize registration and removal with the fabric operation.
+        let addr = crate::acp::AgentAddress::session(session_id).ok()?;
+        let role = participant
+            .as_ref()
+            .map(|p| p.agent.identity().name)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "session".to_string());
+        let mut manifest =
+            crate::acp::AgentManifest::new(addr.clone(), format!("Session {session_id}"), role);
+        if let Some(peer) = &participant {
+            manifest =
+                manifest.with_meta("instance_id", serde_json::json!(peer.agent.instance_id()));
+        }
+        let workspace = match participant.as_ref().and_then(|p| p.workspace) {
+            Some(path) if path.is_absolute() => tokio::fs::canonicalize(path).await.ok(),
+            _ => None,
+        };
+        let config = self.shared_config.read().await;
         let mut mailboxes = self.session_mailboxes.lock().await;
         if cancel.is_cancelled() {
             return None;
         }
-        let mailbox = self.fabric.join(manifest, 64).await;
+        mailboxes.remove(session_id);
+        let activated_at = jiff::Timestamp::now();
+        let mailbox = self
+            .fabric
+            .join_hosted(manifest, 64, workspace.clone())
+            .await;
         let handle = mailbox.handle();
+        let inbox = if let (Some(participant), Some(_), Ok(database)) =
+            (participant, workspace, self.storage.database())
+        {
+            let mut peer = super::peer::HostedPeer::attach(
+                addr,
+                mailbox,
+                participant,
+                database.clone(),
+                self.fabric.clone(),
+                cancel,
+                events.downgrade(),
+            );
+            peer.apply(
+                &super::peer::policy(&config.collaboration),
+                &self.fabric,
+                activated_at,
+            );
+            SessionInbox::Participant(peer)
+        } else {
+            SessionInbox::Control { _mailbox: mailbox }
+        };
         mailboxes.insert(
-            session_id.to_string(),
-            super::types::SessionMailbox {
+            session_id.to_owned(),
+            SessionMailbox {
                 owner: events.clone(),
-                _mailbox: mailbox,
+                inbox,
             },
         );
         drop(mailboxes);
+        drop(config);
 
         let mut hypervisor = self.hypervisor.lock().await;
         if hypervisor.is_none() {
@@ -185,9 +217,7 @@ impl ThreadRegistry {
             .is_some_and(|m| m.owner.same_channel(owner))
         {
             mailboxes.remove(session_id);
-            if let Ok(addr) =
-                crate::acp::AgentAddress::parse(&format!("agent://local/session/{session_id}"))
-            {
+            if let Ok(addr) = crate::acp::AgentAddress::session(session_id) {
                 self.fabric.leave(&addr).await;
             }
         }
@@ -360,7 +390,7 @@ impl ThreadRegistry {
     /// Used by client-driven shutdown to prevent killing running background tasks.
     /// A building session is active by definition: its harness is not ready yet.
     pub async fn has_active_work(&self) -> bool {
-        if !self.building.lock().await.is_empty() {
+        if self.media.has_work() || !self.building.lock().await.is_empty() {
             return true;
         }
         let map = self.sessions.lock().await;

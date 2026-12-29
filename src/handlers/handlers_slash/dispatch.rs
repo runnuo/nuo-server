@@ -102,8 +102,12 @@ pub async fn dispatch(cmd: String, env: SlashEnv<'_>) {
             commands::provider(env, name, args, &parts).await;
             Routed::Handler
         }
-        Some(BuiltinCmd::Role) => {
-            commands::role(env, name, args, &parts).await;
+        Some(BuiltinCmd::Agent) => {
+            commands::agent(env, name, args, &parts).await;
+            Routed::Handler
+        }
+        Some(BuiltinCmd::Room) => {
+            commands::room(env, name, args, &parts).await;
             Routed::Handler
         }
         Some(BuiltinCmd::Memory) => {

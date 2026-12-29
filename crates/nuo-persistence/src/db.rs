@@ -38,6 +38,10 @@ pub(crate) mod content_projection;
 pub mod garbage_collection;
 mod handle;
 pub mod input_history;
+mod journal_maintenance;
+pub use journal_maintenance::{
+    JournalMaintenance, JournalStatus, JournalUsage, compact_journals_offline, journal_status,
+};
 pub mod kv_store;
 pub mod migrations;
 pub mod permissions;
@@ -48,7 +52,10 @@ pub mod thread_session;
 pub mod usage_projection;
 pub mod workspace_trust;
 
-pub use handle::StorageMaintenanceReport;
+pub use handle::{
+    StorageMaintenanceReport, read_local_kv_keys, read_local_kv_keys_with_prefix,
+    read_local_kv_prefix,
+};
 pub(crate) use migrations::*;
 pub use migrations::{
     CURRENT_DB_VERSION, MigrationObserver, MigrationProgress, ThreadRecord, ThreadTranscriptView,
@@ -266,6 +273,7 @@ pub(crate) struct PreparedSave {
     pub(crate) disabled_tools_json: String,
     pub(crate) round_interrupts_json: String,
     pub(crate) role_manifest_json: Option<String>,
+    pub(crate) room_config_json: Option<String>,
     pub(crate) provider_pin_json: Option<String>,
     pub(crate) retry_pending_json: Option<String>,
     /// `None` means "keep the stored todos" (`COALESCE` in the upsert).
@@ -667,7 +675,7 @@ pub(crate) fn upsert_attempt(
     conn: &Connection,
     entry: &nuo_protocol::usage_stats::UsageStatRecord,
 ) -> Result<bool> {
-    use nuo_protocol::{RequestUsageRecord, RequestUsageSource};
+    use nuo_protocol::RequestUsageRecord;
     let key = &entry.record.key;
     let previous: Option<String> = conn
         .prepare_cached("SELECT payload FROM usage_records WHERE session_id=?1 AND actor_id=?2 AND round=?3 AND turn=?4 AND attempt=?5")?
@@ -675,32 +683,10 @@ pub(crate) fn upsert_attempt(
         .optional()?;
     if let Some(previous) = previous {
         let old: RequestUsageRecord = decode_json(&previous)?;
-        if old == entry.record {
+        if !crate::thread::usage::should_update(&old, &entry.record)
+            .map_err(rusqlite::Error::InvalidParameterName)?
+        {
             return Ok(false);
-        }
-        if old.status.is_terminal() {
-            if !entry.record.status.is_terminal() {
-                return Ok(false);
-            }
-            if old.source == RequestUsageSource::Reported
-                && entry.record.source != RequestUsageSource::Reported
-            {
-                return Ok(false);
-            }
-            if old.source == RequestUsageSource::Reported
-                && entry.record.source == RequestUsageSource::Reported
-            {
-                // Allow repaired metadata, but never conflicting authoritative counts.
-                if old.prompt_tokens != entry.record.prompt_tokens
-                    || old.completion_tokens != entry.record.completion_tokens
-                    || old.total_tokens != entry.record.total_tokens
-                {
-                    return Err(rusqlite::Error::InvalidParameterName(format!(
-                        "conflicting reported usage for {:?}",
-                        key
-                    )));
-                }
-            }
         }
     }
     let payload = serde_json::to_string(&entry.record)
@@ -773,6 +759,20 @@ pub(crate) enum PersistenceCommand {
     SetKV {
         entries: Vec<(String, String)>,
         ack: oneshot::Sender<Result<(), PersistenceError>>,
+    },
+    CompareExchangeKV {
+        key: String,
+        expected: Option<String>,
+        value: String,
+        ack: oneshot::Sender<Result<bool, PersistenceError>>,
+    },
+    CompareExchangeKVWithArchive {
+        key: String,
+        expected: Option<String>,
+        value: String,
+        archive_entries: Vec<(String, String)>,
+        prune: Option<(String, usize)>,
+        ack: oneshot::Sender<Result<bool, PersistenceError>>,
     },
     /// One Provider Plugin state write, one statement. The scope is host-supplied
     /// so a guest can never address another surface's or another thread's state.

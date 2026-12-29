@@ -312,7 +312,7 @@ mod followup_queue_tests {
         let store = Arc::new(nuo_persistence::thread::ThreadSession::for_workspace(
             crate::test_support::database(),
             None,
-            nuo_protocol::ThreadRoleManifest::developer(),
+            nuo_protocol::ThreadAgentSnapshot::developer(),
         ));
         let id = store.id().await;
         let lifecycle = Arc::new(RoundLifecycle::new());

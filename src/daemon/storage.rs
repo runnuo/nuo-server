@@ -83,6 +83,9 @@ fn maintain(handle: nuo_persistence::db::PersistenceHandle) {
             return;
         }
     };
+    if let Some(journal) = &report.journal {
+        log_journal_usage(journal);
+    }
     if report.reclaimed_blobs > 0
         || report.expired_preimages > 0
         || report.created_backup.is_some()
@@ -102,9 +105,27 @@ fn maintain(handle: nuo_persistence::db::PersistenceHandle) {
     }
 }
 
+fn log_journal_usage(report: &nuo_persistence::db::JournalMaintenance) {
+    tracing::info!(
+        compacted = report.compacted_sessions,
+        failed = report.failed_sessions,
+        logical_bytes_before = report.before.logical_bytes(),
+        logical_bytes_after = report.after.logical_bytes(),
+        segment_bytes = report.after.segment_bytes,
+        checkpoint_bytes = report.after.checkpoint_bytes,
+        "session journal maintenance"
+    );
+}
+
 /// Run once per daemon startup, scoped to its database.
 pub(super) async fn catch_up_projections(handle: nuo_persistence::db::PersistenceHandle) {
     let outcome = tokio::task::spawn_blocking(move || {
+        // Do this once after Ready so even a dormant, multi-segment legacy
+        // session benefits on a desktop that rarely stays up for 24 hours.
+        match handle.compact_journals_blocking() {
+            Ok(report) => log_journal_usage(&report),
+            Err(error) => tracing::warn!(%error, "startup journal maintenance failed"),
+        }
         nuo_persistence::thread::catch_up_projections_for(&handle)
     })
     .await;

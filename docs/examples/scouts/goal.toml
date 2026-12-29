@@ -1,0 +1,33 @@
+# Merge into server.toml and keep a single [collaboration] table.
+# This list replaces the default grants. Keep any other roles you still need.
+[collaboration]
+spawn = ["scout", "reviewer"]
+
+[[schedules]]
+id = "rust-release-goal"
+enabled = false
+session = "REPLACE_WITH_DURABLE_SESSION_ID"
+role = "scout"
+every_secs = 3600
+max_runs = 6
+timeout_secs = 180
+tracking = { notify = "high" }
+prompt = """
+Check the latest stable Rust announcement on the official Rust Blog and
+the official compiler and Cargo release notes. Determine whether this release
+requires migration work. Cite the original release URL and include the
+version and publication date in each finding. Use rust-stable for the release
+and cargo-migration for a separate Cargo compatibility issue. Reuse unchanged
+summaries and URLs. Mark only actionable changes as high priority.
+
+As scout, request independent review of an uncertain migration claim when
+the remaining budget permits. Stop once the version and migration impact are
+verified. Explain any remaining uncertainty in the report. As reviewer, check
+the assigned claim independently and return only findings.
+"""
+
+[schedules.goal]
+domains = ["compiler", "cargo"]
+delegates = ["reviewer"]
+min_interval_secs = 60
+max_interval_secs = 21600

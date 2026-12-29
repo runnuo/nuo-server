@@ -5,7 +5,7 @@
 //!
 //! | Mode | Shape | Mechanism |
 //! |------|-------|-----------|
-//! | Agent-to-agent | 1:1 request/reply | `Room::request` — correlated reply |
+//! | Agent-to-agent | 1:1 request/reply | `Fabric::request` — correlated reply |
 //! | Agent-to-channel | N:M publish/read | [`Channel`] — ordered log + subscriptions |
 //!
 //! Conflating them is what makes multi-agent systems either lossy or noisy. An
@@ -13,13 +13,12 @@
 //! needs an ordered record that any number of readers can consume at their own
 //! pace, without the author knowing or caring who is listening.
 
-pub mod id;
-pub mod message;
+pub use nuo_protocol::acp::channel::{id, message};
 pub mod surface;
 
 pub use id::{ChannelId, MAX_CHANNEL_ID_LEN};
 pub use message::{
-    ChannelMessage, NotificationDecision, NotifyReason, Subscription, SubscriptionFilter,
-    SubscriptionMode,
+    BoardTask, ChannelMessage, NotificationDecision, NotifyReason, Subscription,
+    SubscriptionFilter, SubscriptionMode, TaskAction,
 };
 pub use surface::{Channel, DEFAULT_CHANNEL_CAPACITY};

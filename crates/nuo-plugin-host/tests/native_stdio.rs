@@ -68,7 +68,7 @@ fn exercise_child() {
     assert!(root(Kind::Tool).starts_with(&dir));
     let db = nuo_persistence::db::PersistenceHandle::open(&nuo_host::paths::get(), None).unwrap();
     stage(&db, Kind::Tool, &dir.join("dist/tools"), "filesystem");
-    stage(&db, Kind::Role, &dir.join("dist/roles"), "developer");
+    stage(&db, Kind::Agent, &dir.join("dist/roles"), "developer");
     let session = ToolPluginSession {
         database: db.clone(),
         workspace: dir.clone(),

@@ -120,7 +120,8 @@ enum ShardCommand {
         ack: oneshot::Sender<Result<(), PersistenceError>>,
     },
     ExpirePreimages {
-        older_than_ms: u64,
+        thread_id: String,
+        effect_ids: Vec<i64>,
         now_ms: u64,
         ack: oneshot::Sender<Result<usize, PersistenceError>>,
     },
@@ -335,20 +336,28 @@ fn execute_shard_command(conn: &Connection, cmd: ShardCommand) {
             ack,
         } => {
             let res = (|| -> Result<(), PersistenceError> {
-                crate::workspace_effects::replay_effects(conn, &effects)?;
+                let tx = conn.unchecked_transaction()?;
+                crate::workspace_effects::replay_effects(&tx, &effects)?;
                 if let Some(seq) = journal_seq {
-                    crate::db::thread_session::advance_watermark(conn, &thread_id, seq)?;
+                    crate::db::thread_session::advance_watermark(&tx, &thread_id, seq)?;
                 }
+                tx.commit()?;
                 Ok(())
             })();
             let _ = ack.send(res);
         }
         ShardCommand::ExpirePreimages {
-            older_than_ms,
+            thread_id,
+            effect_ids,
             now_ms,
             ack,
         } => {
-            let res = crate::workspace_effects::expire_preimages(conn, older_than_ms, now_ms);
+            let res = crate::workspace_effects::project_expirations(
+                conn,
+                &thread_id,
+                &effect_ids,
+                now_ms,
+            );
             let _ = ack.send(res);
         }
     }
@@ -646,36 +655,36 @@ impl ContentShardPool {
         crate::workspace_effects::undoable_effects(&conn, thread_id, limit)
     }
 
-    pub(crate) async fn expire_preimages(
+    pub(crate) fn pending_expirations(
         &self,
         older_than_ms: u64,
-        now_ms: u64,
-    ) -> Result<usize, PersistenceError> {
-        let mut total = 0usize;
+    ) -> Result<std::collections::BTreeMap<String, Vec<i64>>, PersistenceError> {
+        let mut pending = std::collections::BTreeMap::new();
         for idx in 0..self.shard_count {
-            if !shard_path(&self.shards_dir, idx).exists() {
-                continue;
+            if let Some(conn) = open_shard_reader_conn(&shard_path(&self.shards_dir, idx))? {
+                crate::workspace_effects::collect_expirations(&conn, older_than_ms, &mut pending)?;
             }
-            let tx = self.writer_for_index(idx)?;
-            let (ack_tx, ack_rx) = oneshot::channel();
-            tx.send(ShardCommand::ExpirePreimages {
-                older_than_ms,
-                now_ms,
-                ack: ack_tx,
-            })
-            .await
-            .map_err(|_| PersistenceError::WriterDown)?;
-            total = total.saturating_add(ack_rx.await.map_err(|_| PersistenceError::WriterDown)??);
         }
-        Ok(total)
+        Ok(pending)
     }
 
-    pub(crate) fn expire_preimages_blocking(
+    pub(crate) async fn project_expirations(
         &self,
-        older_than_ms: u64,
+        thread_id: &str,
+        effect_ids: &[i64],
         now_ms: u64,
     ) -> Result<usize, PersistenceError> {
-        futures::executor::block_on(self.expire_preimages(older_than_ms, now_ms))
+        let tx = self.writer_for(thread_id)?;
+        let (ack, rx) = oneshot::channel();
+        tx.send(ShardCommand::ExpirePreimages {
+            thread_id: thread_id.to_string(),
+            effect_ids: effect_ids.to_vec(),
+            now_ms,
+            ack,
+        })
+        .await
+        .map_err(|_| PersistenceError::WriterDown)?;
+        rx.await.map_err(|_| PersistenceError::WriterDown)?
     }
 
     /// True if at least one content shard file currently exists on disk.

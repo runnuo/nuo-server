@@ -13,8 +13,10 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod app;
 pub mod author;
 pub mod lifecycle;
+mod metadata;
 pub mod provider;
 pub mod role;
 pub mod tool;

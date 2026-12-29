@@ -1,6 +1,12 @@
 //! User configuration schema and persistence.
 use nuo_host::fsutil;
 use nuo_host::paths;
+mod schedules;
+pub use schedules::{
+    Agenda, AppPlan, AppRoute, AppRouting, Evolution, Exploration, Goal, Governance, Milestone,
+    Notify, Patrol, Planning, Schedule, ScheduleSettings, Scout, Strategy, Team, Tracking, Watch,
+    WatchSource, valid_provider_endpoint,
+};
 mod skills;
 pub use skills::SkillsConfig;
 mod mcp;
@@ -22,8 +28,43 @@ pub use credentials::*;
 pub use routes::*;
 pub use types::*;
 
+/// Host grants. An absent spawn list selects the public builtins. An explicit
+/// list replaces that set, including the empty list which disables creation.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CollaborationConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spawn: Option<Vec<String>>,
+    /// Exact installed agent/package/tool grants. No implicit custom tools.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub delegated_tools: Vec<nuo_protocol::spawn::DelegatedToolGrant>,
+    /// Workflow revisions (64-char lowercase SHA-256 digest or unambiguous
+    /// installed workflow ID) granted to interactive sessions via `run_workflow`.
+    /// Empty by default; no workflow tool is exposed unless explicitly granted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<String>,
+    /// Mutual peers named by hosted session ID.
+    pub groups: Vec<Vec<String>>,
+    /// One-way requests from the first session ID to the second.
+    pub links: Vec<[String; 2]>,
+}
+
+impl CollaborationConfig {
+    /// True if `value` is a valid 64-character lowercase SHA-256 workflow digest
+    /// or a valid logical workflow identifier (`Schedule::valid_topic`).
+    pub fn valid_workflow_grant(value: &str) -> bool {
+        let is_digest = value.len() == 64
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        is_digest || Schedule::valid_topic(value)
+    }
+}
+
 #[derive(Debug, Serialize, Clone)]
 pub struct Config {
+    pub schedules: Vec<Schedule>,
+    pub collaboration: CollaborationConfig,
     pub default_connection: String,
     pub mcp: HashMap<String, McpServerConfig>,
     /// Maximum number of attempts for a single model request when the connection returns a
@@ -128,6 +169,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             default_connection: String::new(),
+            schedules: vec![],
+            collaboration: CollaborationConfig::default(),
             mcp: HashMap::new(),
             connection_retry_max_attempts: 8,
             connection_stream_restart_max_attempts: 3,
@@ -156,6 +199,14 @@ impl Default for Config {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct DomainServerFile {
+    #[serde(
+        default,
+        deserialize_with = "schedules::parse",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    schedules: Vec<Schedule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collaboration: Option<CollaborationConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     lifecycle: Option<DomainServerLifecycle>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -308,7 +359,14 @@ impl Config {
     /// Read one domain file. Absent → `None`; present but malformed → hard
     /// failure (fail-fast, `[INV-CONF-04]`).
     fn load_domain<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
-        let content = fs::read_to_string(path).ok()?;
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => fatal_config(format_args!(
+                "cannot read config file {}: {error}",
+                path.display()
+            )),
+        };
         match toml::from_str::<T>(&content) {
             Ok(value) => Some(value),
             Err(error) => fatal_config(format_args!(
@@ -323,6 +381,8 @@ impl Config {
         if let Some(server) =
             Self::load_domain::<DomainServerFile>(&Self::server_config_file_path())
         {
+            cfg.schedules = server.schedules;
+            cfg.collaboration = server.collaboration.unwrap_or_default();
             if let Some(lc) = server.lifecycle {
                 if let Some(s) = lc.shutdown_grace_secs {
                     cfg.server.shutdown_grace_secs = s;
@@ -439,6 +499,9 @@ impl Config {
     /// strict schema the loader parses.
     pub fn save_domain_files(&self) -> Result<(), Box<dyn std::error::Error>> {
         let server = DomainServerFile {
+            schedules: self.schedules.clone(),
+            collaboration: (self.collaboration != CollaborationConfig::default())
+                .then(|| self.collaboration.clone()),
             lifecycle: Some(DomainServerLifecycle {
                 shutdown_grace_secs: Some(self.server.shutdown_grace_secs),
                 idle_exit_minutes: Some(self.server.idle_exit_minutes),
@@ -568,6 +631,16 @@ impl Config {
             defer_tools: bool,
             #[serde(default = "default_true")]
             enable_resources: bool,
+            #[serde(default)]
+            allow_resources: Vec<String>,
+            #[serde(default)]
+            deny_resources: Vec<String>,
+            #[serde(default)]
+            enable_prompts: bool,
+            #[serde(default)]
+            allow_prompts: Vec<String>,
+            #[serde(default)]
+            deny_prompts: Vec<String>,
         }
         fn default_true() -> bool {
             true
@@ -604,6 +677,11 @@ impl Config {
                                 deny_tools: entry.deny_tools,
                                 defer_tools: entry.defer_tools,
                                 enable_resources: entry.enable_resources,
+                                allow_resources: entry.allow_resources,
+                                deny_resources: entry.deny_resources,
+                                enable_prompts: entry.enable_prompts,
+                                allow_prompts: entry.allow_prompts,
+                                deny_prompts: entry.deny_prompts,
                                 sandbox_root: None,
                             },
                         );

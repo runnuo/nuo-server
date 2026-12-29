@@ -1,0 +1,23 @@
+schema_version = 1
+id = "@ID@"
+name = "@ID@"
+version = "0.1.0"
+description = "Run a local research task"
+
+preset = true
+
+[orchestration]
+strategy = "pipeline"
+abi = 2
+state_version = 1
+agents = ["@AGENT@"]
+
+[[actions]]
+id = "status"
+title = "Status"
+operation = "status"
+
+[[actions]]
+id = "report"
+title = "Latest report"
+operation = "report"

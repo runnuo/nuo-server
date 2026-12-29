@@ -20,7 +20,7 @@ fn relay_surfaces_default_to_curated_noise_hygiene() {
             "omen-alpha".to_string(),
         ],
     );
-    let connection = instance("my-go", Some("openrouter"));
+    let connection = instance("my-go", Some("openrouter-api"));
 
     let models = route_models(&connection, &cache, declarations());
     assert!(models.contains(&"deepseek-v4.1-flash".to_string()));
@@ -57,7 +57,7 @@ fn relay_surfaces_default_to_curated_noise_hygiene() {
         "my-deepseek".to_string(),
         vec!["deepseek-v4.1-flash".to_string()],
     );
-    let native = instance("my-deepseek", Some("deepseek"));
+    let native = instance("my-deepseek", Some("deepseek-api"));
     assert_eq!(
         route_models(&native, &native_cache, declarations()),
         vec!["deepseek-v4.1-flash"]
@@ -75,7 +75,7 @@ fn relay_labels_and_seeds_survive_the_hygiene_valve() {
         "my-go".to_string(),
         vec!["deepseek-v4.1-flash".to_string(), "beam-free".to_string()],
     );
-    let connection = instance("my-go", Some("openrouter"));
+    let connection = instance("my-go", Some("openrouter-api"));
     let inputs = inputs_with_cache(&cache);
 
     let ch = derive_channel(&connection, "deepseek-v4.1-flash", &inputs).expect("channel");
@@ -100,7 +100,7 @@ fn relay_labels_and_seeds_survive_the_hygiene_valve() {
     assert!(!models.contains(&"beam-free".to_string()));
 
     // ...but an id the surface's own baseline curates is never filtered by that
-    // same valve: `openrouter` seeds a `:free` service tier deliberately.
+    // same valve: `openrouter-api` seeds a `:free` service tier deliberately.
     let mut seeded_cache = RemoteCatalogCache::default();
     seeded_cache.connection_models.insert(
         "my-go".to_string(),

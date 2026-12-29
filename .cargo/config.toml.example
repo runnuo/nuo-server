@@ -14,7 +14,4 @@ rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 # [build]
 # rustc-wrapper = "sccache"
 
-# 3. Local sibling-repository overrides for co-development live in their own
-#    committed template: copy `.cargo/local-siblings.toml` to `.cargo/config.toml`
-#    inside a linked `dev` worktree (never in the primary checkout).
-#    See `docs/dev/local-verification.md`.
+# In the linked local worktree use python3 scripts/dev.py setup.

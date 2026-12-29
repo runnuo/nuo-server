@@ -4,15 +4,13 @@
 //! Each handler is one match arm, lifted unchanged. Parameters are named to
 //! match the original loop locals (`session`, `agent`, `resp_tx`, …) so the
 //! body reads exactly as it did inline.
-use crate::integrations::mcp::McpRuntime;
 use nuo_agent::Agent;
-use nuo_persistence::{config::Config, thread::ThreadSession};
+use nuo_persistence::thread::ThreadSession;
 use nuo_protocol::AgentResponse;
-use nuo_skills::SkillRegistry;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-use crate::hosting::thread_view::{build_session_context, build_sessions_overview};
+use crate::hosting::thread_view::build_sessions_overview;
 
 /// `AgentRequest::DeleteSession` — delete by id (or short-id prefix) and push
 /// a fresh sessions-overview snapshot, or surface the storage error.
@@ -209,151 +207,6 @@ pub fn context_plan(
         thread_id: session_id,
         plan: agent.context_plan_view(),
     });
-}
-
-/// `AgentRequest::QuerySessionContext` — build and push the
-/// model/tools/permissions/skills/mcp snapshot for the Tools / Mcp / Skills /
-/// Permissions manager modals.
-pub fn query_context(
-    agent: &Agent,
-    skills_registry: &Arc<SkillRegistry>,
-    mcp_runtime: &Arc<McpRuntime>,
-    config: &Config,
-    resp_tx: &mpsc::UnboundedSender<AgentResponse>,
-) {
-    let snapshot = build_session_context(
-        agent,
-        skills_registry,
-        &mcp_runtime.statuses_snapshot(),
-        config,
-    );
-    let _ = resp_tx.send(AgentResponse::ThreadContext(snapshot));
-}
-
-/// `AgentRequest::RevokePermission` — drop one cached always-allow rule and
-/// push a refreshed snapshot, or report there was nothing matching.
-pub fn revoke_permission(
-    agent: &Agent,
-    skills_registry: &Arc<SkillRegistry>,
-    mcp_runtime: &Arc<McpRuntime>,
-    config: &Config,
-    resp_tx: &mpsc::UnboundedSender<AgentResponse>,
-    tool: String,
-    scope: String,
-) {
-    let removed = agent.revoke_allowed_tool(&tool, &scope);
-    if removed {
-        let snapshot = build_session_context(
-            agent,
-            skills_registry,
-            &mcp_runtime.statuses_snapshot(),
-            config,
-        );
-        let _ = resp_tx.send(AgentResponse::ThreadContext(snapshot));
-    } else {
-        let _ = resp_tx.send(AgentResponse::Error(format!(
-            "No cached always-allow rule for {} {}.",
-            tool, scope
-        )));
-    }
-}
-
-/// `AgentRequest::ClearAllPermissions` — drop every cached always-allow rule
-/// for this process and push a refreshed snapshot so the permissions manager
-/// modal reflects the now-empty list.
-pub fn clear_all_permissions(
-    agent: &Agent,
-    skills_registry: &Arc<SkillRegistry>,
-    mcp_runtime: &Arc<McpRuntime>,
-    config: &Config,
-    resp_tx: &mpsc::UnboundedSender<AgentResponse>,
-) {
-    agent.clear_allowed_tools();
-    let snapshot = build_session_context(
-        agent,
-        skills_registry,
-        &mcp_runtime.statuses_snapshot(),
-        config,
-    );
-    let _ = resp_tx.send(AgentResponse::ThreadContext(snapshot));
-}
-
-/// `AgentRequest::ToggleTool` — enable/disable a tool for the session and
-/// push a refreshed snapshot. A no-op (unknown tool, or already in the target
-/// state) still refreshes the snapshot so the modal settles rather than
-/// leaving the row looking stale, plus surfaces a soft error.
-pub fn toggle_tool(
-    agent: &Agent,
-    skills_registry: &Arc<SkillRegistry>,
-    mcp_runtime: &Arc<McpRuntime>,
-    config: &Config,
-    resp_tx: &mpsc::UnboundedSender<AgentResponse>,
-    name: String,
-    enabled: bool,
-) {
-    let changed = agent.set_tool_enabled(&name, enabled);
-    let snapshot = build_session_context(
-        agent,
-        skills_registry,
-        &mcp_runtime.statuses_snapshot(),
-        config,
-    );
-    if !changed {
-        let _ = resp_tx.send(AgentResponse::Error(format!(
-            "Tool '{}' is unknown or already {}.",
-            name,
-            if enabled { "enabled" } else { "disabled" }
-        )));
-    }
-    let _ = resp_tx.send(AgentResponse::ThreadContext(snapshot));
-}
-
-/// `AgentRequest::ToggleMcpServer` — connect/disconnect a configured MCP server
-/// for the live session (session-scoped; config.toml is untouched). The runtime
-/// rebuilds the agent's tool list, then we push a refreshed snapshot. A failure
-/// to connect surfaces as a soft error but still refreshes the snapshot so the
-/// row settles on its new (Failed) status.
-pub async fn toggle_mcp_server(
-    agent: &Agent,
-    skills_registry: &Arc<SkillRegistry>,
-    mcp_runtime: &Arc<McpRuntime>,
-    config: &Config,
-    resp_tx: &mpsc::UnboundedSender<AgentResponse>,
-    name: String,
-    enabled: bool,
-) {
-    if let Err(error) = mcp_runtime.set_enabled(&name, enabled).await {
-        let _ = resp_tx.send(AgentResponse::Error(error));
-    }
-    let snapshot = build_session_context(
-        agent,
-        skills_registry,
-        &mcp_runtime.statuses_snapshot(),
-        config,
-    );
-    let _ = resp_tx.send(AgentResponse::ThreadContext(snapshot));
-}
-
-/// `AgentRequest::ReconnectMcpServer` — re-establish one server's connection on
-/// demand (the `/mcp` modal's `r` action) and push a refreshed snapshot.
-pub async fn reconnect_mcp_server(
-    agent: &Agent,
-    skills_registry: &Arc<SkillRegistry>,
-    mcp_runtime: &Arc<McpRuntime>,
-    config: &Config,
-    resp_tx: &mpsc::UnboundedSender<AgentResponse>,
-    name: String,
-) {
-    if let Err(error) = mcp_runtime.reconnect(&name).await {
-        let _ = resp_tx.send(AgentResponse::Error(error));
-    }
-    let snapshot = build_session_context(
-        agent,
-        skills_registry,
-        &mcp_runtime.statuses_snapshot(),
-        config,
-    );
-    let _ = resp_tx.send(AgentResponse::ThreadContext(snapshot));
 }
 
 #[cfg(test)]

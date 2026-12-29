@@ -5,10 +5,12 @@ setup-scripts = true
 
 [scripts.setup.nuo-binary]
 command = [
-    "sh",
+    "bash",
     "-c",
-    '''set -eu
-exe=$(cargo build --locked --manifest-path ../nuo-cli/Cargo.toml --bin nuo --message-format=json \
+    '''set -euo pipefail
+cli=../nuo-cli
+if [[ ${PWD##*/} == nuo-server-local ]]; then cli=../nuo-cli-local; fi
+exe=$(cd "${NUO_CLI_ROOT:-$cli}" && cargo build --locked --bin nuo --message-format=json \
   | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1)
 server=$(cargo build --locked -p nuo-server --bin nuo-server --message-format=json \
   | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1)

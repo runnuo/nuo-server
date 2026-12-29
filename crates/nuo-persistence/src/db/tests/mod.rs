@@ -5,6 +5,7 @@
 pub(super) use super::*;
 
 mod helpers;
+mod kv;
 mod listing;
 mod migration;
 mod migration_scenarios;

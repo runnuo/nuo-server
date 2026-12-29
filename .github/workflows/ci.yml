@@ -47,13 +47,15 @@ jobs:
           ref: ${{ startsWith(github.ref, 'refs/tags/') && github.ref || 'refs/heads/main' }}
           path: nuo-cli
           persist-credentials: false
+      - run: python3 -B tests/installer.py
       - name: Use the release commit timestamp for both builds
         run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - run: rustup show active-toolchain
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-machete,cargo-deny,cargo-nextest
-      - run: python3 -B tests/installer.py
+      - run: python3 -B scripts/test_dev.py
+      - run: python3 scripts/dev.py verify-graph
       - run: python3 scripts/check_architecture.py
       - run: cargo deny check
       - run: cargo machete
@@ -61,12 +63,31 @@ jobs:
       - run: cargo fmt --all --check
       - run: rustup target add wasm32-unknown-unknown
       - run: bash tests/fixtures/providers/build-wasm.sh
-      - run: cargo check --locked -p nuo-server --features collaboration
-      - run: cargo build --locked --manifest-path ../nuo-cli/Cargo.toml --bin nuo
+      - run: cargo build --locked --bin nuo
+        working-directory: nuo-cli
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo nextest run --locked --workspace --profile unit
       - run: cargo nextest run --locked --workspace --profile integration
       - run: cargo nextest run --locked --workspace --profile e2e
+      - name: Install the native isolation driver and static toolchain
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap libc6-dev gcc
+      - name: Verify plugin scenarios with the native SDK examples
+        working-directory: nuo-lib
+        run: >-
+          python3 -B -m conformance --suite contracts --suite protocol
+          --suite agent --suite server --suite cli --require stock-audit=L3
+          --require conversation=L3 --require monitoring=L3 --require research=L3 --require collaboration=L3
+          --require workflow=L3 --require events=L3 --require local-search=L3
+          --require human-review=L3 --require autonomy=L3 --require business=L3
+          --require rag=L1 --require long-memory=L3 --require analysis=L1
+          --require coding=L3 --require mcp=L3 --require application-ui=L1
+          --require multi-model=L3 --require media=L3 --require voice=L3 --require computer-use=L3
+          --require marketplace=L3 --output target/server-scenarios
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: server-scenarios
+          path: nuo-lib/target/server-scenarios/
       - run: cargo test --locked --workspace --doc
       - uses: actions/setup-node@v4
         with:
@@ -74,11 +95,12 @@ jobs:
       - run: cargo build --locked --bin nuo-server
       - name: Build is stable (no phantom rebuilds)
         run: ./scripts/dev/check-build-cache.sh --bin nuo-server
-      - run: python3 scripts/check_wire.py
+      - run: python3 scripts/check_wire.py --capabilities
       - run: cargo nextest run --locked --workspace --run-ignored only -E 'binary(integration) | test(regression_guests_open_in_server_sandbox)'
       - run: cargo doc --locked --workspace --no-deps
       - run: cargo build --locked --release --bin nuo-server
-      - run: cargo build --locked --release --manifest-path ../nuo-cli/Cargo.toml --bin nuo
+      - run: cargo build --locked --release --bin nuo
+        working-directory: nuo-cli
       - run: |
           export NUO_TEST_BIN="$PWD/../nuo-cli/target/release/nuo"
           export NUO_TEST_SERVER_BIN="$PWD/target/release/nuo-server"

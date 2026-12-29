@@ -110,7 +110,7 @@ async fn add_provider_oauth_auth_mismatch_never_writes_connection_or_token() {
     // Pending auth was minted for one surface, but the params request another:
     // single-use authorization must never cross surfaces.
     let pending = PendingOAuthAuthorization {
-        auth: nuo_protocol::ConnectionAuth::negotiated("google-antigravity"),
+        auth: nuo_protocol::ConnectionAuth::negotiated("antigravity"),
         tokens: nuo_model_routing::TokenSet {
             access: "tok".into(),
             refresh: "ref".into(),
@@ -313,7 +313,7 @@ async fn adr0199_handlers_mutate_preset_and_connection_scopes() {
         &mut config,
         &resp_tx,
         &mut usage,
-        ModelTargetScope::Provider("deepseek".into()),
+        ModelTargetScope::Provider("deepseek-api".into()),
         nuo_protocol::model::DeclaredModel {
             id: "deepseek-v4-preview".into(),
             context_window: Some(1_000_000),
@@ -326,7 +326,7 @@ async fn adr0199_handlers_mutate_preset_and_connection_scopes() {
     assert!(matches!(picker, AgentResponse::ProviderPicker(_)));
 
     let providers = ModelProviders::load();
-    let ds = providers.get("deepseek").expect("provider scope saved");
+    let ds = providers.get("deepseek-api").expect("provider scope saved");
     assert_eq!(ds.include.len(), 1);
     assert_eq!(ds.include[0].id, "deepseek-v4-preview");
 
@@ -335,14 +335,14 @@ async fn adr0199_handlers_mutate_preset_and_connection_scopes() {
         &mut config,
         &resp_tx,
         &mut usage,
-        ModelTargetScope::Provider("deepseek".into()),
+        ModelTargetScope::Provider("deepseek-api".into()),
         "deepseek-chat".into(),
     )
     .await;
     let _ = resp_rx.recv().await;
 
     let providers = ModelProviders::load();
-    let ds = providers.get("deepseek").unwrap();
+    let ds = providers.get("deepseek-api").unwrap();
     assert_eq!(ds.exclude, vec!["deepseek-chat"]);
 
     // 3. Clear rule on provider scope
@@ -350,14 +350,14 @@ async fn adr0199_handlers_mutate_preset_and_connection_scopes() {
         &mut config,
         &resp_tx,
         &mut usage,
-        ModelTargetScope::Provider("deepseek".into()),
+        ModelTargetScope::Provider("deepseek-api".into()),
         "deepseek-chat".into(),
     )
     .await;
     let _ = resp_rx.recv().await;
 
     let providers = ModelProviders::load();
-    let ds = providers.get("deepseek").unwrap();
+    let ds = providers.get("deepseek-api").unwrap();
     assert!(!ds.exclude.contains(&"deepseek-chat".to_string()));
 }
 
@@ -751,7 +751,7 @@ async fn query_provider_quotas_snapshot_aggregates_connections() {
     query_provider_quotas(
         &ProviderState::for_test(),
         &resp_tx,
-        Some("deepseek".to_string()),
+        Some("deepseek-api".to_string()),
         false,
     )
     .await;
@@ -760,7 +760,7 @@ async fn query_provider_quotas_snapshot_aggregates_connections() {
         .expect("must receive ProviderQuotas response");
     match resp {
         AgentResponse::ProviderQuotas(snapshot) => {
-            assert_eq!(snapshot.provider_filter.as_deref(), Some("deepseek"));
+            assert_eq!(snapshot.provider_filter.as_deref(), Some("deepseek-api"));
             // Connections from default store or empty test environment
             assert_eq!(snapshot.total_accounts, snapshot.entries.len());
         }
@@ -787,7 +787,7 @@ async fn query_provider_quotas_emits_immediate_initial_and_streamed_snapshots() 
         .connections
         .push(nuo_persistence::connections::Connection {
             name: "test-deepseek".into(),
-            provider: "deepseek".into(),
+            provider: "deepseek-api".into(),
             auth: nuo_protocol::ConnectionAuth::Static,
             ..Default::default()
         });
@@ -798,7 +798,7 @@ async fn query_provider_quotas_emits_immediate_initial_and_streamed_snapshots() 
     query_provider_quotas(
         &ProviderState::for_test(),
         &resp_tx,
-        Some("deepseek".to_string()),
+        Some("deepseek-api".to_string()),
         true,
     )
     .await;

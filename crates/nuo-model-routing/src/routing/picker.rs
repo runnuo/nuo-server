@@ -683,7 +683,7 @@ mod display_policy_tests {
     #[test]
     fn structural_policy_lifts_bare_relay_ids_into_typography() {
         ensure_init();
-        let spec = crate::model_provider_spec("openrouter").expect("spec");
+        let spec = crate::model_provider_spec("openrouter-api").expect("spec");
         assert_eq!(spec.display_policy, DisplayPolicy::Structural);
         assert_eq!(
             spec.resolve_display_label(None, "deepseek-v4.1-flash"),

@@ -13,6 +13,7 @@ mod memory;
 mod misc;
 pub(crate) use memory::memory;
 mod provider;
+mod room;
 mod security;
 mod thread;
 mod workspace;
@@ -22,13 +23,14 @@ pub(crate) use automation::apply_auto_approve;
 pub(crate) use automation::{auto_approve, confinement, jobs};
 pub(crate) use misc::{context, language, stats, trace, user_command};
 pub(crate) use provider::{compact, provider, retry};
+pub(crate) use room::room;
 pub(crate) use security::permissions;
 /// The `/title` policy, re-exported for its own unit test: the regenerate path
 /// spends a model call and must be observable without assembling a full
 /// `SlashEnv` (config, MCP runtime, workspace store, skills, UI bridge).
 #[cfg(test)]
 pub(crate) use thread::apply_title;
-pub(crate) use thread::{fork, role, search, threads, title, tree};
+pub(crate) use thread::{agent, fork, search, threads, title, tree};
 
 /// The `/threads <id>` matcher, re-exported for its own unit test: the ambiguity rule is the
 /// whole point of the function and cannot be observed through a temp-dir store, which never

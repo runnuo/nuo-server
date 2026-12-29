@@ -17,3 +17,14 @@ Durable storage, per-session journals, SQLite projections, configuration, and me
 - **`connections`**: Credential and token storage (`connections.toml`, `credentials.toml`, `auth.toml`) for model providers and OAuth integrations.
 - **`blobs`**: Content-addressed artifact storage (`blobs/`) with ledger-governed, grace-windowed mark-and-sweep garbage collection.
 - **`usage_stats`**: Attempt-keyed token usage ledger and recoverable contribution projections inside `nuo.db`.
+
+## Journal maintenance
+
+[Incremental accounting](../../docs/adr/0052-incremental-attempt-accounting.md)
+keeps request updates proportional to changed attempts.
+[Session checkpoints](../../docs/adr/0053-session-journal-checkpoints.md)
+fold dialogue and workspace effects through the same durable sequence.
+[Rolling generations](../../docs/adr/0054-journal-backup-generations.md)
+can reuse verified identical files across backups. See the
+[operator guide](../../docs/how-to/session-storage.md) for inspection,
+offline compaction and the version 15 writer gate.

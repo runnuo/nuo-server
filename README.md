@@ -1,6 +1,6 @@
 # Nuo Server (傩)
 
-[English](README.md) | [简体中文](README-zh.md)
+[English](README.md) | [简体中文](README.zh.md)
 
 > The project name **Nuo** derives from the Chinese Pinyin for **傩** (*Nuó*), a traditional ritual for communing with the divine. Nuo draws its inspiration from using different masks to embody different identities when communicating with intelligence.
 
@@ -14,7 +14,7 @@
 - **[nuo-server](https://github.com/runnuo/nuo-server)** (this repo): headless daemon host.
 - **[nuo-cli](https://github.com/runnuo/nuo-cli)**: standalone terminal client (CLI + TUI).
 - **[nuo-desktop](https://github.com/runnuo/nuo-desktop)**: native desktop host.
-- Each server plugin owns its repository under `nuo-provider-<id>`, `nuo-tool-<id>`, `nuo-role-<id>`.
+- Check out independent server extensions under `../nuo-ext-<name>/`. Their manifests declare package IDs and capabilities.
 
 ## What This Repository Owns
 
@@ -54,9 +54,11 @@ Deployment scripts install and remove the supervisor units. Process lifecycle be
 
 The server publishes its discovery record under the platform state directory and serves local IPC plus WebSocket/HTTP. Plugins are built and staged by their owning repository, then installed and admitted through the server's public control plane:
 
+Run this example from `runnuo/workspace/nuo-server-local/` with `NUO_LIB` set to a [nuo-lib checkout with SDK 0.0.1](docs/dev/internals/plugins.md).
+
 ```bash
-(cd ../providers/commandcode-goat && python3 ../../nuo-lib/scripts/plugin.py build)
-nuo-server plugin install ../providers/commandcode-goat/dist/commandcode-goat
+(cd ../nuo-ext-commandcode-goat && python3 ../nuo-server-local/scripts/plugin.py build)
+nuo-server plugin install ../nuo-ext-commandcode-goat/dist/commandcode-goat
 nuo-server plugin approve provider commandcode-goat
 ```
 
@@ -76,6 +78,34 @@ nuo-server plugin pack DIR --out DEST
 - [Architecture Overview](docs/explanation/architecture-overview.md)
 - [Wire Protocol Reference](docs/reference/wire-protocol.md)
 - [Reference](docs/reference/index.md)
-- [Local Verification](docs/dev/local-verification.md)
+- [Local Verification](docs/dev/guides/local-verification.md)
 - [Architectural Decision Records](docs/adr/README.md)
 - [Server package boundaries](docs/dev/subsystems.md)
+
+## Linked development checkout
+
+Use `runnuo/workspace/nuo-server-local/` on branch `local` for development.
+The primary checkout is `runnuo/main/nuo-server/` on `main`. Keep
+`nuo-lib` and `nuo-agent` under `runnuo/workspace/`.
+
+Check `git worktree list` before creating a checkout. For a new branch,
+run these commands from `runnuo/main/nuo-server/`. If `local` already exists
+without a checkout, use `git worktree add ../../workspace/nuo-server-local local`
+for the second command.
+
+```sh
+python3 scripts/dev.py setup
+git worktree add -b local ../../workspace/nuo-server-local main
+```
+
+Skip creation for an existing checkout. From `runnuo/workspace/nuo-server-local/` run
+
+```sh
+git status --short --branch
+python3 scripts/dev.py setup
+python3 scripts/dev.py doctor
+```
+
+Keep the generated lockfile and any local Netune pin adjustment unstaged. Use `python3 scripts/dev.py verify-graph` to verify the locked dependency graph before promotion.
+
+[Project governance](docs/governance.md)

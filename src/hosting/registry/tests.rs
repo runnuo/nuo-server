@@ -195,7 +195,7 @@ mod acp_fabric_tests {
 
         let (owner, _) = broadcast::channel(1);
         registry
-            .register_session_mailbox("s-test", &owner, &CancellationToken::new())
+            .register_session_mailbox("s-test", &owner, &CancellationToken::new(), None)
             .await;
         assert!(registry.hypervisor().await.is_some());
 
@@ -223,7 +223,7 @@ mod acp_fabric_tests {
         let registry = ThreadRegistry::prehost_only(crate::test_support::database());
         let (owner, _) = broadcast::channel(1);
         registry
-            .register_session_mailbox("s-live", &owner, &CancellationToken::new())
+            .register_session_mailbox("s-live", &owner, &CancellationToken::new(), None)
             .await;
 
         let from = crate::acp::AgentAddress::parse("agent://local/hypervisor").unwrap();
@@ -256,6 +256,7 @@ mod acp_fabric_tests {
             });
             Arc::new(PendingSession {
                 id: "same".into(),
+                spawn: Default::default(),
                 workspace_root: None,
                 role: "developer".into(),
                 events,
@@ -290,29 +291,24 @@ mod acp_fabric_tests {
             .await
             .insert(replacement.id.clone(), replacement.clone());
         assert!(registry.end_subscription("same", &handle).await.is_err());
+        assert!(handle.wait_until_ready().await.is_err());
         assert!(!replacement.cancel.is_cancelled());
         assert!(registry.cancel_building("same").await);
     }
 
-    /// Regression test: a connection that subscribed while a thread was still
-    /// `Building` holds `AttachHandle::Building(pending)` for the life of the
-    /// subscription. Once promoted to a live `HostedThread`, subsequent calls
-    /// to `handle.snapshot()` (on broadcast lag re-anchor or re-subscribe) MUST
-    /// read live state from the `HostedThread` rather than replaying the frozen
-    /// attach-time snapshot — and once the `HostedThread` is dropped,
-    /// `handle.snapshot()` MUST return `None` rather than a stale copy.
-    #[tokio::test]
-    async fn promoted_building_handle_returns_live_snapshot_and_live_session_id() {
-        let dir = std::env::temp_dir().join(format!(
-            "nuo-promoted-building-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+    async fn promoted_fixture() -> (
+        tempfile::TempDir,
+        Arc<HostedThread>,
+        Arc<PendingSession>,
+        mpsc::Receiver<AgentRequest>,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_owned();
         let session = Arc::new(ThreadSession::for_path(dir.join("session.json")));
         let initial_id = session.id().await;
 
         let (events_tx, _) = broadcast::channel::<AgentResponse>(16);
-        let (req_tx, _req_rx) = mpsc::channel::<AgentRequest>(16);
+        let (req_tx, req_rx) = mpsc::channel::<AgentRequest>(16);
         let (phase_tx, _) = tokio::sync::watch::channel(nuo_protocol::ThreadPhase::Ready);
         let human_channel = Arc::new(nuo_agent::HumanChannel::default());
         let sync_buffer = Arc::new(Mutex::new(AttachSyncBuffer::new()));
@@ -320,6 +316,7 @@ mod acp_fabric_tests {
 
         let pending = Arc::new(PendingSession {
             id: initial_id.clone(),
+            spawn: Default::default(),
             workspace_root: Some(dir.clone()),
             role: "developer".to_string(),
             events: events_tx.clone(),
@@ -351,6 +348,7 @@ mod acp_fabric_tests {
         )));
 
         let hosted = Arc::new(HostedThread {
+            spawn: None,
             workspace_root: Some(dir.clone()),
             human_channel,
             session: session.clone(),
@@ -377,6 +375,276 @@ mod acp_fabric_tests {
 
         // Simulate promotion at T=0 when the transcript is still empty.
         let _ = pending.promoted.set(Arc::downgrade(&hosted));
+        (temp, hosted, pending, req_rx)
+    }
+
+    #[tokio::test]
+    async fn delegated_spawn_grants_follow_reload_before_and_during_promotion() {
+        use crate::composition::role_plugins::SessionSpawn;
+        let db = crate::test_support::database();
+        let registry = ThreadRegistry::prehost_only(db.clone());
+        let (_dir, _hosted, pending, _) = promoted_fixture().await;
+        registry
+            .building
+            .lock()
+            .await
+            .insert(pending.id.clone(), pending.clone());
+        let runtime = Arc::new(nuo_agent::SpawnRuntime::new(
+            Arc::new(nuo_protocol::unavailable::NoProvider),
+            Default::default(),
+            nuo_protocol::SpawnCatalog::builtins(),
+        ));
+        let spawn = SessionSpawn::new(runtime.clone(), Default::default(), false, &db);
+        let mut config = nuo_persistence::config::Config::default();
+        config.collaboration.spawn = Some(Vec::new());
+        registry.install_config(config.clone()).await;
+        let _gate = registry
+            .register_spawn(&pending, spawn, &Default::default(), &db)
+            .await
+            .unwrap();
+        assert!(runtime.catalog().is_empty());
+        config.collaboration.spawn = Some(vec!["explore".into()]);
+        registry.install_config(config.clone()).await;
+        assert!(runtime.catalog().get("explore").is_some());
+        config.collaboration.spawn = Some(Vec::new());
+        registry.install_config(config).await;
+        assert!(runtime.catalog().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scout_alerts_are_passive_and_private_to_the_live_session() {
+        use nuo_persistence::config::{Config, Notify, Schedule};
+        use nuo_protocol::{NoticeKind, NoticeSeverity, RoundEvent, RoundScope};
+
+        let registry = ThreadRegistry::prehost_only(crate::test_support::database());
+        let (_dir, hosted, pending, mut requests) = promoted_fixture().await;
+        let (_other_dir, other, _, _) = promoted_fixture().await;
+        let id = pending.id.as_str();
+        let other_id = other.session.id().await;
+        let mut notices = hosted.events.subscribe();
+        let mut other_notices = other.events.subscribe();
+        let plan: Schedule = serde_json::from_value(serde_json::json!({
+            "id": "news", "session": id, "role": "explore", "every_secs": 60,
+            "prompt": "private prompt", "tracking": {"notify":"high"}
+        }))
+        .unwrap();
+        let mut config = Config {
+            schedules: vec![plan],
+            ..Default::default()
+        };
+        registry.install_config(config.clone()).await;
+        let hint = |id: &str, attempt, count, high| crate::schedules::ScheduleAlert {
+            schedule_id: id.to_owned(),
+            attempt,
+            count,
+            high,
+            completion: None,
+        };
+        registry.notify_schedule(id, &hint("news", 1, 2, 1)).await;
+        assert!(registry.sessions.lock().await.is_empty());
+        assert!(registry.building.lock().await.is_empty());
+        registry
+            .sessions
+            .lock()
+            .await
+            .extend([(id.to_owned(), hosted.clone()), (other_id.clone(), other)]);
+
+        registry
+            .notify_schedule(&other_id, &hint("news", 1, 2, 1))
+            .await;
+        registry.notify_schedule(id, &hint("news", 1, 2, 0)).await;
+        registry.notify_schedule(id, &hint("other", 1, 2, 1)).await;
+        registry.notify_schedule(id, &hint("news", 1, 0, 1)).await;
+        assert!(notices.try_recv().is_err());
+        assert!(other_notices.try_recv().is_err());
+        registry.notify_schedule(id, &hint("news", 7, 3, 2)).await;
+        let AgentResponse::Round {
+            thread_id,
+            scope:
+                RoundScope::Session {
+                    event: RoundEvent::Notice(notice),
+                },
+        } = notices.try_recv().unwrap()
+        else {
+            panic!("expected a passive notice")
+        };
+        assert_eq!(thread_id, id);
+        assert_eq!(notice.kind, NoticeKind::ReviewAlert);
+        assert_eq!(notice.severity, NoticeSeverity::Warning);
+        assert_eq!(notice.id, "scout/news/7");
+        assert!(
+            notice
+                .title
+                .contains("2 new or updated findings (2 high priority)")
+        );
+        assert!(
+            notice
+                .body
+                .as_ref()
+                .unwrap()
+                .contains("nuo-server schedule show news")
+        );
+        assert!(!format!("{notice:?}").contains("private prompt"));
+        assert!(other_notices.try_recv().is_err());
+        assert!(requests.try_recv().is_err());
+
+        config.schedules[0].tracking.as_mut().unwrap().notify = Notify::Off;
+        registry.install_config(config.clone()).await;
+        registry.notify_schedule(id, &hint("news", 8, 1, 1)).await;
+        assert!(notices.try_recv().is_err());
+        config.schedules[0].tracking.as_mut().unwrap().notify = Notify::All;
+        registry.install_config(config).await;
+        registry.notify_schedule(id, &hint("news", 9, 1, 0)).await;
+        assert!(notices.try_recv().is_ok());
+        hosted.session.reset().await.unwrap();
+        registry.notify_schedule(id, &hint("news", 10, 1, 1)).await;
+        assert!(notices.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn scout_completion_without_changes_replays_metadata_once_until_ack() {
+        let (_guard, _root) = crate::test_support::sandboxed_paths();
+        let db = crate::test_support::database();
+        let registry = ThreadRegistry::prehost_only(db.clone());
+        let (_dir, hosted, pending, mut requests) = promoted_fixture().await;
+        let id = pending.id.clone();
+        let handle = AttachHandle::Building(pending);
+        let mut notices = hosted.events.subscribe();
+        registry.sessions.lock().await.insert(id.clone(), hosted);
+        registry
+            .install_config(nuo_persistence::config::Config {
+                schedules: serde_json::from_value(serde_json::json!([{
+                    "id":"completed","session":id,"role":"explore","prompt":"private prompt",
+                    "every_secs":60,"max_runs":2,"tracking":{"notify":"high"},
+                    "goal":{"domains":["rust"],"min_interval_secs":60,"max_interval_secs":600}
+                }]))
+                .unwrap(),
+                ..Default::default()
+            })
+            .await;
+        let stop = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        let task = tokio::spawn(crate::schedules::serve(
+            db,
+            registry.schedule_config(),
+            Arc::new(|_, _| {
+                Box::pin(async {
+                    Ok(
+                        r#"{"findings":[],"report":"private report","decision":{"action":"stop"}}"#
+                            .into(),
+                    )
+                })
+            }),
+            tx,
+            stop.clone(),
+        ));
+        let (owner, alert) = tokio::time::timeout(std::time::Duration::from_secs(8), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        stop.cancel();
+        task.await.unwrap();
+        assert_eq!(owner, id);
+        assert_eq!(alert.count, 0);
+        registry.notify_schedule(&id, &alert).await;
+        let live = notices.try_recv().unwrap();
+        let replay = registry.schedule_on_attach(&id, &handle).await.unwrap();
+        for event in [live, replay] {
+            let message = serde_json::to_string(&event).unwrap();
+            assert!(message.contains("final report"));
+            assert!(message.contains("nuo-server schedule show completed"));
+            assert!(!message.contains("private"));
+        }
+        assert!(requests.try_recv().is_err());
+        crate::schedules::acknowledge("completed", alert.attempt).unwrap();
+        assert!(registry.schedule_on_attach(&id, &handle).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reconnect_replays_only_an_unacknowledged_update_for_this_subscription() {
+        use nuo_persistence::config::Config;
+        use std::time::Duration;
+        let (_guard, _root) = crate::test_support::sandboxed_paths();
+        let db = crate::test_support::database();
+        let registry = ThreadRegistry::prehost_only(db.clone());
+        let (_dir, hosted, pending, mut requests) = promoted_fixture().await;
+        let id = pending.id.clone();
+        let handle = AttachHandle::Building(pending);
+        let mut other_client = hosted.events.subscribe();
+        registry.sessions.lock().await.insert(id.clone(), hosted);
+        let mut config = Config {
+            schedules: serde_json::from_value(serde_json::json!([
+                {"id":"source","session":id,"role":"explore","prompt":"private prompt",
+                 "every_secs":60,"max_runs":1,"tracking":{"notify":"off"}},
+                {"id":"digest","session":id,"role":"explore","prompt":"private prompt",
+                 "on_change":"source","max_runs":1,"tracking":{"notify":"high"}}
+            ]))
+            .unwrap(),
+            ..Default::default()
+        };
+        registry.install_config(config.clone()).await;
+        let stop = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(2);
+        let engine = tokio::spawn(crate::schedules::serve(
+            db,
+            registry.schedule_config(),
+            Arc::new(|_, _| {
+                Box::pin(async {
+                    Ok(serde_json::json!({"findings":[{
+                        "key":"result", "url":"https://example.com/source",
+                        "summary":"private model output", "priority":"high"
+                    }]})
+                    .to_string()
+                    .into())
+                })
+            }),
+            tx,
+            stop.clone(),
+        ));
+        let (owner, alert) = tokio::time::timeout(Duration::from_secs(8), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        stop.cancel();
+        engine.await.unwrap();
+        assert_eq!(owner, id);
+        assert_eq!(alert.schedule_id, "digest");
+
+        let replay = registry.schedule_on_attach(&id, &handle).await.unwrap();
+        let text = serde_json::to_string(&replay).unwrap();
+        assert!(text.contains("nuo-server schedule show digest"));
+        assert!(!text.contains("private"));
+        assert!(!text.contains("example.com"));
+        assert!(other_client.try_recv().is_err());
+        assert!(requests.try_recv().is_err());
+        assert!(
+            registry
+                .schedule_on_attach("another", &handle)
+                .await
+                .is_none()
+        );
+        config.schedules[0].enabled = false;
+        registry.install_config(config.clone()).await;
+        assert!(registry.schedule_on_attach(&id, &handle).await.is_none());
+        config.schedules[0].enabled = true;
+        registry.install_config(config).await;
+        assert!(registry.schedule_on_attach(&id, &handle).await.is_some());
+        crate::schedules::acknowledge("digest", alert.attempt).unwrap();
+        assert!(registry.schedule_on_attach(&id, &handle).await.is_none());
+    }
+
+    /// Regression test: a connection that subscribed while a thread was still
+    /// `Building` holds `AttachHandle::Building(pending)` for the life of the
+    /// subscription. Once promoted to a live `HostedThread`, subsequent calls
+    /// to `handle.snapshot()` (on broadcast lag re-anchor or re-subscribe) MUST
+    /// read live state from the `HostedThread` rather than replaying the frozen
+    /// attach-time snapshot — and once the `HostedThread` is dropped,
+    /// `handle.snapshot()` MUST return `None` rather than a stale copy.
+    #[tokio::test]
+    async fn promoted_building_handle_returns_live_snapshot_and_live_session_id() {
+        let (_dir, hosted, pending, _req_rx) = promoted_fixture().await;
+        let initial_id = pending.id.clone();
+        let session = hosted.session.clone();
         let initial_snapshot = crate::hosting::snapshot::build_full_session_snapshot(&hosted).await;
         assert!(initial_snapshot.messages.is_empty());
         // A stale driver cannot remove the entry of a replacement driver
@@ -399,6 +667,9 @@ mod acp_fabric_tests {
         registry.sessions.lock().await.remove(&initial_id);
 
         let handle = AttachHandle::Building(pending);
+        let ready = handle.clone().wait_until_ready().await.unwrap();
+        assert!(Arc::ptr_eq(&ready, &hosted));
+        drop(ready);
 
         // Now append turns to the live session (simulating normal conversation).
         session
@@ -449,7 +720,6 @@ mod acp_fabric_tests {
             handle.snapshot().await.is_none(),
             "evicted promoted handle must not replay stale attach-time snapshot"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(handle.wait_until_ready().await.is_err());
     }
 }

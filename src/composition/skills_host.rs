@@ -1,5 +1,6 @@
 //! Session-scoped skill discovery, download, trust and filesystem watching.
 mod discovery;
+pub(crate) mod managed;
 mod metadata;
 mod remote;
 use crate::security::workspace::WorkspaceSecurityStore;
@@ -82,10 +83,11 @@ pub fn spawn_reactive_watcher(
     cancel: tokio_util::sync::CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     let roots = discovery::discoverable_skill_directories(config);
+    let mut changes = managed::CHANGES.subscribe();
     let mut subscription = fs_watcher.subscribe();
 
-    for root in roots {
-        let _ = subscription.watch_if_exists(&root, true);
+    for root in &roots {
+        let _ = subscription.watch_if_exists(root, true);
     }
 
     let registry = registry.clone();
@@ -103,20 +105,23 @@ pub fn spawn_reactive_watcher(
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
-                event = subscription.recv() => {
-                    let Some(event) = event else {
-                        break;
-                    };
-                    tracing::debug!(
-                        "reactive skill filesystem event: {:?}, reloading...",
-                        event.kind
-                    );
-                    tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => break,
-                        () = registry.reload() => {}
+                change = changes.recv() => {
+                    if let Ok(root) = change && !roots.contains(&root) {
+                        continue;
+                    }
+                    for root in &roots {
+                        let _ = subscription.watch_if_exists(root, true);
                     }
                 }
+                event = subscription.recv() => {
+                    let Some(event) = event else { break };
+                    tracing::debug!("reactive skill filesystem event: {:?}, reloading...", event.kind);
+                }
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                () = registry.reload() => {}
             }
         }
         // `subscription` drops here, decrementing refcounts and unwatching

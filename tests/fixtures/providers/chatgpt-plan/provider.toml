@@ -1,0 +1,34 @@
+schema_version = 1
+id = "chatgpt-plan"
+name = "ChatGPT Plan"
+version = "0.0.1"
+description = "Access models through a ChatGPT plan using Codex with PKCE OAuth and live model discovery"
+
+root_url = "https://chatgpt.com/backend-api/codex"
+default_protocol = "openai-responses"
+dialect = "standard"
+user_agent = "nuo-chatgpt-plan/0.0.1"
+display_policy = "native"
+responses_state = "stateless"
+retry_profile = "conservative"
+
+models = []
+
+[catalog]
+source = "wasm"
+
+[auth.oauth]
+flow = "pkce"
+client_id = "app_EMoamEEZ73f0CkXaXp7hrann"
+authorize_url = "https://auth.openai.com/oauth/authorize"
+token_url = "https://auth.openai.com/oauth/token"
+scopes = ["openid", "profile", "email", "offline_access"]
+redirect_uri = "http://localhost:1455/auth/callback"
+
+[wasm]
+module = "plugin.wasm"
+hooks = ["fetch_catalog"]
+timeout_ms = 15000
+
+[permissions]
+allow_domains = ["chatgpt.com"]

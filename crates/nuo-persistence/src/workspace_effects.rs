@@ -594,33 +594,45 @@ mod tests;
 /// to recent work rather than to lifetime history.
 pub const DEFAULT_PREIMAGE_RETENTION_DAYS: u64 = 30;
 
-/// Expire journal rows whose pre-images are past the retention window.
-///
-/// Returns the number of rows newly expired. Expiry is a **non-destructive**
-/// transition: the row keeps its observation (what path, what op, which hashes,
-/// when) and gains `expired_at_ms`; only the *bytes* leave the live set, because
-/// `DbReader::live_blob_hashes` stops
-/// counting them. That split is deliberate — the journal is evidence, and a change
-/// that happened does not stop having happened because its bytes were reclaimed.
-///
-/// Only completed, not-yet-reversed rows expire. An unconfirmed row keeps whatever
-/// it has, or a post-crash inspection could not tell what it recorded; a reversed
-/// row's pre-image has already served its purpose.
-pub fn expire_preimages(
+/// Select confirmed edits only. A concurrent completion after this read
+/// belongs to a later pass, even if the edit predates the cutoff.
+pub(crate) fn collect_expirations(
     conn: &Connection,
     older_than_ms: u64,
+    pending: &mut std::collections::BTreeMap<String, Vec<i64>>,
+) -> Result<(), PersistenceError> {
+    let mut stmt = conn.prepare(
+        "SELECT thread_id, id FROM workspace_effects
+          WHERE expired_at_ms IS NULL AND completed_at_ms IS NOT NULL
+            AND reversed_at_ms IS NULL AND created_at_ms < ?1",
+    )?;
+    let mut rows = stmt.query([older_than_ms as i64])?;
+    while let Some(row) = rows.next()? {
+        pending.entry(row.get(0)?).or_default().push(row.get(1)?);
+    }
+    Ok(())
+}
+
+/// Apply only the exact ids already recorded in a durable expiry frame.
+pub(crate) fn project_expirations(
+    conn: &Connection,
+    thread_id: &str,
+    ids: &[i64],
     now_ms: u64,
 ) -> Result<usize, PersistenceError> {
-    let expired = conn.execute(
-        "UPDATE workspace_effects
-            SET expired_at_ms = ?1
-          WHERE expired_at_ms IS NULL
-            AND completed_at_ms IS NOT NULL
-            AND reversed_at_ms IS NULL
-            AND created_at_ms < ?2",
-        params![now_ms as i64, older_than_ms as i64],
-    )?;
-    Ok(expired)
+    let tx = conn.unchecked_transaction()?;
+    let mut count = 0;
+    {
+        let mut stmt = tx.prepare_cached(
+            "UPDATE workspace_effects SET expired_at_ms = ?1
+              WHERE thread_id = ?2 AND id = ?3 AND expired_at_ms IS NULL",
+        )?;
+        for id in ids {
+            count += stmt.execute(params![now_ms as i64, thread_id, id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(count)
 }
 
 /// Expire the live pre-images of one thread that is being deleted.

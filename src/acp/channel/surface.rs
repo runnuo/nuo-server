@@ -1,10 +1,10 @@
 use crate::acp::address::AgentAddress;
 use crate::acp::channel::id::ChannelId;
 use crate::acp::channel::message::{
-    ChannelMessage, NotificationDecision, Subscription, SubscriptionMode,
+    BoardTask, ChannelMessage, NotificationDecision, Subscription, SubscriptionMode, TaskAction,
 };
 use crate::acp::error::{ProtocolError, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -17,7 +17,7 @@ pub const DEFAULT_CHANNEL_CAPACITY: usize = 512;
 ///
 /// | Mode | Shape | Mechanism |
 /// |------|-------|-----------|
-/// | Agent-to-agent | 1:1, request/reply | `Room::request` — correlated reply |
+/// | Agent-to-agent | 1:1, request/reply | `Fabric::request` — correlated reply |
 /// | Agent-to-channel | N:M, publish/read | `Channel` — ordered log + subscriptions |
 ///
 /// The log is the source of truth: publishing always appends, and reading is
@@ -30,7 +30,7 @@ pub struct Channel {
 }
 
 struct ChannelState {
-    messages: Vec<ChannelMessage>,
+    messages: VecDeque<ChannelMessage>,
     next_seq: u64,
     subscriptions: HashMap<AgentAddress, Subscription>,
     capacity: usize,
@@ -50,7 +50,7 @@ impl Channel {
         Self {
             id,
             state: Arc::new(RwLock::new(ChannelState {
-                messages: Vec::new(),
+                messages: VecDeque::new(),
                 next_seq: 1,
                 subscriptions: HashMap::new(),
                 capacity: capacity.max(1),
@@ -70,7 +70,7 @@ impl Channel {
     /// Crate-private, and deliberately so: a bare [`Channel`] has no directory and
     /// therefore cannot check that the subscriber exists, so exposing this would
     /// let a caller create a subscription that can be notified but can never read
-    /// what it was notified about. [`Room::subscribe`](crate::acp::routing::Room::subscribe)
+    /// what it was notified about. [`Fabric::subscribe`](crate::acp::routing::Fabric::subscribe)
     /// is the public entry point and enforces membership.
     ///
     /// Re-subscribing changes only the notification mode; the read cursor is
@@ -125,7 +125,7 @@ impl Channel {
     ///
     /// Crate-private because publication is what triggers notification, and only
     /// the room can decide who is eligible to be notified and verify that the
-    /// author is a member. [`Room::publish`](crate::acp::routing::Room::publish) is the
+    /// author is a member. [`Fabric::publish`](crate::acp::routing::Fabric::publish) is the
     /// public entry point.
     ///
     /// Publishing never fails for lack of subscribers: the channel is a record,
@@ -135,7 +135,7 @@ impl Channel {
         from: AgentAddress,
         body: impl Into<String>,
         mentions: Vec<AgentAddress>,
-        thread: Option<String>,
+        task: Option<BoardTask>,
     ) -> ChannelMessage {
         let mut state = self.state.write().await;
 
@@ -146,7 +146,8 @@ impl Channel {
             body: body.into(),
             at: jiff::Timestamp::now(),
             mentions,
-            thread,
+            thread: None,
+            task,
         };
         state.next_seq += 1;
 
@@ -163,15 +164,56 @@ impl Channel {
             );
         }
 
-        state.messages.push(message.clone());
+        state.messages.push_back(message.clone());
 
         // Bound retention; sequence numbers keep advancing so a cursor pointing
         // at an evicted message correctly reads as "nothing new to replay".
         while state.messages.len() > state.capacity {
-            state.messages.remove(0);
+            state.messages.pop_front();
         }
 
         message
+    }
+
+    /// Test and transition under one write lock. Both late requests and
+    /// attempts to modify ordinary messages fail without touching the log.
+    pub(crate) async fn update_task(
+        &self,
+        actor: &AgentAddress,
+        seq: u64,
+        action: TaskAction,
+    ) -> Result<BoardTask> {
+        let mut state = self.state.write().await;
+        let task = state
+            .messages
+            .iter_mut()
+            .find(|entry| entry.seq == seq)
+            .and_then(|entry| entry.task.as_mut())
+            .ok_or_else(|| ProtocolError::RoomError("no retained task at this sequence".into()))?;
+        *task = match (&*task, action) {
+            (BoardTask::Open, TaskAction::Claim) => BoardTask::Claimed(actor.clone()),
+            (BoardTask::Claimed(owner), TaskAction::Release) if owner == actor => BoardTask::Open,
+            (BoardTask::Claimed(owner), TaskAction::Close) if owner == actor => {
+                BoardTask::Closed(actor.clone())
+            }
+            _ => {
+                return Err(ProtocolError::RoomError(format!(
+                    "invalid transition for task {seq} ({task})"
+                )));
+            }
+        };
+        Ok(task.clone())
+    }
+
+    /// Leaving the room gives other workers a chance to complete open work.
+    pub(crate) async fn remove_member(&self, actor: &AgentAddress) {
+        let mut state = self.state.write().await;
+        state.subscriptions.remove(actor);
+        for message in &mut state.messages {
+            if matches!(&message.task, Some(BoardTask::Claimed(owner)) if owner == actor) {
+                message.task = Some(BoardTask::Open);
+            }
+        }
     }
 
     /// Records a message that was replicated from another host's channel.
@@ -181,9 +223,9 @@ impl Channel {
         if message.seq >= state.next_seq {
             state.next_seq = message.seq + 1;
         }
-        state.messages.push(message);
+        state.messages.push_back(message);
         while state.messages.len() > state.capacity {
-            state.messages.remove(0);
+            state.messages.pop_front();
         }
     }
 
@@ -266,8 +308,8 @@ impl Channel {
         agent: &AgentAddress,
         limit: usize,
     ) -> Result<Vec<ChannelMessage>> {
+        let mut state = self.state.write().await;
         let from_cursor = {
-            let state = self.state.read().await;
             let sub = state.subscriptions.get(agent).ok_or_else(|| {
                 ProtocolError::NotSubscribed(format!(
                     "`{agent}` is not subscribed to channel `{}`",
@@ -277,7 +319,6 @@ impl Channel {
             sub.cursor
         };
 
-        let mut state = self.state.write().await;
         let messages: Vec<ChannelMessage> = state
             .messages
             .iter()

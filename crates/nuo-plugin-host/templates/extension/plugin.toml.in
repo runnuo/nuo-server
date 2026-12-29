@@ -1,0 +1,9 @@
+schema_version = 2
+id = "@ID@"
+name = "@ID@"
+version = "0.1.0"
+description = "An agent and a workflow for local research"
+
+[provides]
+agents = ["@ID@"]
+workflows = ["@ID@"]

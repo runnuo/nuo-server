@@ -4,7 +4,7 @@ use super::*;
 
 fn scope(connection: &str, thread: &str) -> nuo_protocol::ProviderStateScope {
     nuo_protocol::ProviderStateScope {
-        provider_id: "google-antigravity".to_string(),
+        provider_id: "antigravity".to_string(),
         connection: connection.to_string(),
         thread: thread.to_string(),
     }

@@ -54,11 +54,10 @@ pub async fn fetch_remote_catalog(
     let response = match protocol {
         CatalogShape::OpenAi => fetch_bearer_models_response(&req, options).await?,
         CatalogShape::Anthropic => {
-            let mut request =
-                nuo_model_wire::transport::Request::new(netune::Method::GET, &endpoint)
-                    .header("user-agent", user_agent)
-                    .header("x-api-key", req.api_key.expose_secret())
-                    .header("anthropic-version", ANTHROPIC_VERSION);
+            let mut request = nuo_model_wire::transport::Request::new(http::Method::GET, &endpoint)
+                .header("user-agent", user_agent)
+                .header("x-api-key", req.api_key.expose_secret())
+                .header("anthropic-version", ANTHROPIC_VERSION);
             if req.api_key.expose_secret().trim().is_empty() {
                 request = request.header("x-api-key", "");
             }
@@ -68,9 +67,8 @@ pub async fn fetch_remote_catalog(
             client.send(request).await.map_err(ModelListError::Http)?
         }
         CatalogShape::Google => {
-            let mut request =
-                nuo_model_wire::transport::Request::new(netune::Method::GET, &endpoint)
-                    .header("user-agent", user_agent);
+            let mut request = nuo_model_wire::transport::Request::new(http::Method::GET, &endpoint)
+                .header("user-agent", user_agent);
             let secret = req.api_key.expose_secret().trim();
             if !secret.is_empty() {
                 if secret.starts_with("ya29.") || secret.starts_with("Bearer ") {

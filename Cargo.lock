@@ -1395,8 +1395,8 @@ dependencies = [
 
 [[package]]
 name = "netune"
-version = "0.1.4"
-source = "git+https://github.com/ming2k/netune.git?tag=v0.1.4#0c3baad06683444f0f31d7040d9f67650db19de6"
+version = "0.2.1"
+source = "git+https://github.com/ming2k/netune.git?tag=v0.2.1#9be5585d3a1af17d76653095b2464a601421989a"
 dependencies = [
  "base64",
  "brotli",
@@ -1420,13 +1420,13 @@ dependencies = [
 
 [[package]]
 name = "netune-egress"
-version = "0.1.4"
-source = "git+https://github.com/ming2k/netune.git?tag=v0.1.4#0c3baad06683444f0f31d7040d9f67650db19de6"
+version = "0.2.1"
+source = "git+https://github.com/ming2k/netune.git?tag=v0.2.1#9be5585d3a1af17d76653095b2464a601421989a"
 
 [[package]]
 name = "netune-http1"
-version = "0.1.4"
-source = "git+https://github.com/ming2k/netune.git?tag=v0.1.4#0c3baad06683444f0f31d7040d9f67650db19de6"
+version = "0.2.1"
+source = "git+https://github.com/ming2k/netune.git?tag=v0.2.1#9be5585d3a1af17d76653095b2464a601421989a"
 dependencies = [
  "bytes",
  "http",
@@ -1435,8 +1435,8 @@ dependencies = [
 
 [[package]]
 name = "netune-http2"
-version = "0.1.4"
-source = "git+https://github.com/ming2k/netune.git?tag=v0.1.4#0c3baad06683444f0f31d7040d9f67650db19de6"
+version = "0.2.1"
+source = "git+https://github.com/ming2k/netune.git?tag=v0.2.1#9be5585d3a1af17d76653095b2464a601421989a"
 dependencies = [
  "bytes",
  "http",
@@ -1445,8 +1445,8 @@ dependencies = [
 
 [[package]]
 name = "netune-io"
-version = "0.1.4"
-source = "git+https://github.com/ming2k/netune.git?tag=v0.1.4#0c3baad06683444f0f31d7040d9f67650db19de6"
+version = "0.2.1"
+source = "git+https://github.com/ming2k/netune.git?tag=v0.2.1#9be5585d3a1af17d76653095b2464a601421989a"
 dependencies = [
  "netune-trace",
  "tokio",
@@ -1454,8 +1454,8 @@ dependencies = [
 
 [[package]]
 name = "netune-tls"
-version = "0.1.4"
-source = "git+https://github.com/ming2k/netune.git?tag=v0.1.4#0c3baad06683444f0f31d7040d9f67650db19de6"
+version = "0.2.1"
+source = "git+https://github.com/ming2k/netune.git?tag=v0.2.1#9be5585d3a1af17d76653095b2464a601421989a"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -1470,16 +1470,16 @@ dependencies = [
 
 [[package]]
 name = "netune-trace"
-version = "0.1.4"
-source = "git+https://github.com/ming2k/netune.git?tag=v0.1.4#0c3baad06683444f0f31d7040d9f67650db19de6"
+version = "0.2.1"
+source = "git+https://github.com/ming2k/netune.git?tag=v0.2.1#9be5585d3a1af17d76653095b2464a601421989a"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "netune-ws"
-version = "0.1.4"
-source = "git+https://github.com/ming2k/netune.git?tag=v0.1.4#0c3baad06683444f0f31d7040d9f67650db19de6"
+version = "0.2.1"
+source = "git+https://github.com/ming2k/netune.git?tag=v0.2.1#9be5585d3a1af17d76653095b2464a601421989a"
 dependencies = [
  "base64",
  "bytes",
@@ -1608,8 +1608,8 @@ dependencies = [
 
 [[package]]
 name = "nuo-agent"
-version = "0.0.2"
-source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.2#0b73046b7a9ff4814f4d319f972a949f1da379e2"
+version = "0.0.3"
+source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.3#ebb1f36d9f930dbfb73262e20bab276de0e3a5a7"
 dependencies = [
  "async-trait",
  "fastrand",
@@ -1633,8 +1633,8 @@ dependencies = [
 
 [[package]]
 name = "nuo-agent-tools"
-version = "0.0.2"
-source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.2#0b73046b7a9ff4814f4d319f972a949f1da379e2"
+version = "0.0.3"
+source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.3#ebb1f36d9f930dbfb73262e20bab276de0e3a5a7"
 dependencies = [
  "async-trait",
  "inventory",
@@ -1645,9 +1645,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nuo-app-sdk"
+version = "0.1.0"
+source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.3#33eeadd1b10c5f268ae0dfe2e8350d2bdd9664b6"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nuo-authorization"
-version = "0.0.2"
-source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.2#0b73046b7a9ff4814f4d319f972a949f1da379e2"
+version = "0.0.3"
+source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.3#ebb1f36d9f930dbfb73262e20bab276de0e3a5a7"
 dependencies = [
  "nuo-protocol",
  "nuo-tool-sdk",
@@ -1659,8 +1668,8 @@ dependencies = [
 
 [[package]]
 name = "nuo-context"
-version = "0.0.2"
-source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.2#0b73046b7a9ff4814f4d319f972a949f1da379e2"
+version = "0.0.3"
+source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.3#ebb1f36d9f930dbfb73262e20bab276de0e3a5a7"
 dependencies = [
  "async-trait",
  "nuo-host",
@@ -1675,8 +1684,8 @@ dependencies = [
 
 [[package]]
 name = "nuo-host"
-version = "0.0.2"
-source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.2#c9d625eba3b5364e9f54e625f306df34e6a88802"
+version = "0.0.3"
+source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.3#33eeadd1b10c5f268ae0dfe2e8350d2bdd9664b6"
 dependencies = [
  "base64",
  "directories",
@@ -1704,7 +1713,6 @@ dependencies = [
  "glob",
  "http",
  "mockito",
- "netune",
  "nuo-host",
  "nuo-model-wire",
  "nuo-persistence",
@@ -1721,8 +1729,8 @@ dependencies = [
 
 [[package]]
 name = "nuo-model-wire"
-version = "0.0.2"
-source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.2#c9d625eba3b5364e9f54e625f306df34e6a88802"
+version = "0.0.3"
+source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.3#33eeadd1b10c5f268ae0dfe2e8350d2bdd9664b6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1748,6 +1756,8 @@ dependencies = [
  "crc32c",
  "futures",
  "hex",
+ "jiff",
+ "netune-egress",
  "nuo-authorization",
  "nuo-host",
  "nuo-protocol",
@@ -1760,6 +1770,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -1774,6 +1785,7 @@ dependencies = [
  "hex",
  "http",
  "netune",
+ "nuo-app-sdk",
  "nuo-host",
  "nuo-model-routing",
  "nuo-model-wire",
@@ -1797,8 +1809,8 @@ dependencies = [
 
 [[package]]
 name = "nuo-protocol"
-version = "0.0.2"
-source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.2#c9d625eba3b5364e9f54e625f306df34e6a88802"
+version = "0.0.3"
+source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.3#33eeadd1b10c5f268ae0dfe2e8350d2bdd9664b6"
 dependencies = [
  "async-trait",
  "base64",
@@ -1809,9 +1821,11 @@ dependencies = [
  "inventory",
  "jiff",
  "nuo-ui-view",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
+ "spdx",
  "thiserror 2.0.21",
  "tokio-util",
  "url",
@@ -1836,6 +1850,7 @@ dependencies = [
  "netune",
  "nuo-agent",
  "nuo-agent-tools",
+ "nuo-app-sdk",
  "nuo-authorization",
  "nuo-context",
  "nuo-host",
@@ -1851,6 +1866,7 @@ dependencies = [
  "nuo-trust",
  "nuo-wire-server",
  "nuo-workspace",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -1861,6 +1877,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "toml",
+ "toml_edit",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -1879,8 +1896,8 @@ dependencies = [
 
 [[package]]
 name = "nuo-skills"
-version = "0.0.2"
-source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.2#0b73046b7a9ff4814f4d319f972a949f1da379e2"
+version = "0.0.3"
+source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.3#ebb1f36d9f930dbfb73262e20bab276de0e3a5a7"
 dependencies = [
  "async-trait",
  "nuo-protocol",
@@ -1891,8 +1908,8 @@ dependencies = [
 
 [[package]]
 name = "nuo-tool-execution"
-version = "0.0.2"
-source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.2#0b73046b7a9ff4814f4d319f972a949f1da379e2"
+version = "0.0.3"
+source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.3#ebb1f36d9f930dbfb73262e20bab276de0e3a5a7"
 dependencies = [
  "async-trait",
  "futures",
@@ -1908,8 +1925,8 @@ dependencies = [
 
 [[package]]
 name = "nuo-tool-macros"
-version = "0.0.2"
-source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.2#c9d625eba3b5364e9f54e625f306df34e6a88802"
+version = "0.0.3"
+source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.3#33eeadd1b10c5f268ae0dfe2e8350d2bdd9664b6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1919,8 +1936,8 @@ dependencies = [
 
 [[package]]
 name = "nuo-tool-sdk"
-version = "0.0.2"
-source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.2#c9d625eba3b5364e9f54e625f306df34e6a88802"
+version = "0.0.3"
+source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.3#33eeadd1b10c5f268ae0dfe2e8350d2bdd9664b6"
 dependencies = [
  "async-trait",
  "inventory",
@@ -1941,8 +1958,8 @@ version = "0.0.2"
 
 [[package]]
 name = "nuo-ui-view"
-version = "0.0.2"
-source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.2#c9d625eba3b5364e9f54e625f306df34e6a88802"
+version = "0.0.3"
+source = "git+https://github.com/runnuo/nuo-lib.git?tag=v0.0.3#33eeadd1b10c5f268ae0dfe2e8350d2bdd9664b6"
 dependencies = [
  "serde",
 ]
@@ -1965,8 +1982,8 @@ dependencies = [
 
 [[package]]
 name = "nuo-workspace"
-version = "0.0.2"
-source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.2#0b73046b7a9ff4814f4d319f972a949f1da379e2"
+version = "0.0.3"
+source = "git+https://github.com/runnuo/nuo-agent.git?tag=v0.0.3#ebb1f36d9f930dbfb73262e20bab276de0e3a5a7"
 dependencies = [
  "nuo-protocol",
  "nuo-tool-sdk",
@@ -2586,6 +2603,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "spdx"
+version = "0.13.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25ee68a0bcb4ca2153e4ddaafe134777134e46913edbb2707e139ab5225959f6"
+dependencies = [
+ "smallvec",
+]
+
+[[package]]
 name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2876,6 +2902,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3165f65f62e28e0115a00b2ebdd37eb6f3b641855f9d636d3cd4103767159ad7"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "toml_edit"
+version = "0.25.15+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1340ea94a5856333492c9064b02c778b191dd2c853778d9609debdcdfea3a614"
+dependencies = [
+ "indexmap",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow",
 ]
 
 [[package]]
@@ -3506,6 +3545,9 @@ name = "winnow"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "wit-bindgen"

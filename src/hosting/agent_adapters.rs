@@ -39,6 +39,14 @@ impl ConversationStore for ThreadSessionAdapter {
         self.0.role()
     }
 
+    fn agent_name(&self) -> Option<String> {
+        self.0.agent_name()
+    }
+
+    fn room_config(&self) -> Option<nuo_protocol::RoomConfig> {
+        self.0.room_config()
+    }
+
     fn workspace(&self) -> Option<PathBuf> {
         self.0.workspace().map(|w| w.root)
     }

@@ -1,9 +1,11 @@
 use super::mailbox::{Mailbox, MailboxCore, MailboxHandle};
+use super::policy::{ChannelAccess, ChannelAction, MemberRef, RoutingPolicy};
 use crate::acp::address::AgentAddress;
 use crate::acp::envelope::AgentEnvelope;
 use crate::acp::error::{ProtocolError, Result};
 use crate::acp::transport::TransportSender;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{RwLock, mpsc};
 
@@ -89,6 +91,23 @@ impl std::fmt::Debug for BoundaryEnforcement {
     }
 }
 
+struct Endpoint {
+    core: Arc<MailboxCore>,
+    workspace: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct Directory(HashMap<AgentAddress, Endpoint>);
+
+impl Directory {
+    fn member<'a>(&'a self, address: &'a AgentAddress) -> MemberRef<'a> {
+        MemberRef {
+            address,
+            workspace: self.0.get(address).and_then(|e| e.workspace.as_deref()),
+        }
+    }
+}
+
 /// Message routing hub delivering envelopes between registered agent mailboxes
 /// and forwarding remote-addressed traffic through attached gateways.
 ///
@@ -96,7 +115,7 @@ impl std::fmt::Debug for BoundaryEnforcement {
 /// replies and unsolicited traffic without holding the consuming receiver.
 #[derive(Clone)]
 pub struct AgentRouter {
-    endpoints: Arc<RwLock<HashMap<AgentAddress, Arc<MailboxCore>>>>,
+    endpoints: Arc<RwLock<Directory>>,
     gateways: Arc<RwLock<Vec<RemoteGateway>>>,
     policy: Arc<RwLock<Arc<dyn super::policy::RoutingPolicy>>>,
 }
@@ -104,9 +123,9 @@ pub struct AgentRouter {
 impl Default for AgentRouter {
     fn default() -> Self {
         Self {
-            endpoints: Arc::new(RwLock::new(HashMap::new())),
+            endpoints: Arc::new(RwLock::new(Directory::default())),
             gateways: Arc::new(RwLock::new(Vec::new())),
-            policy: Arc::new(RwLock::new(Arc::new(super::policy::AllowAllPolicy))),
+            policy: Arc::new(RwLock::new(Arc::new(super::CollaborationPolicy::default()))),
         }
     }
 }
@@ -114,6 +133,34 @@ impl Default for AgentRouter {
 impl AgentRouter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_policy(policy: Arc<dyn RoutingPolicy>) -> Self {
+        Self {
+            policy: Arc::new(RwLock::new(policy)),
+            ..Self::default()
+        }
+    }
+
+    pub(super) async fn discover(&self, from: &AgentAddress, to: &AgentAddress) -> bool {
+        let policy = self.policy.read().await;
+        let directory = self.endpoints.read().await;
+        directory.0.contains_key(from)
+            && directory.0.contains_key(to)
+            && policy.discover(directory.member(from), directory.member(to))
+    }
+
+    pub(super) async fn channels(
+        &self,
+        from: &AgentAddress,
+        action: ChannelAction,
+    ) -> ChannelAccess {
+        let policy = self.policy.read().await;
+        let directory = self.endpoints.read().await;
+        if !directory.0.contains_key(from) {
+            return ChannelAccess::Roots(Vec::new());
+        }
+        policy.channels(directory.member(from), action)
     }
 
     /// Sets the dynamic routing policy for access control and topology supervision.
@@ -165,12 +212,24 @@ impl AgentRouter {
     ///
     /// Outbound traffic from the mailbox is routed back through this router.
     pub async fn register(&self, address: AgentAddress, buffer: usize) -> Mailbox {
+        self.register_hosted(address, buffer, None).await
+    }
+
+    pub(super) async fn register_hosted(
+        &self,
+        address: AgentAddress,
+        buffer: usize,
+        workspace: Option<PathBuf>,
+    ) -> Mailbox {
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<AgentEnvelope>(buffer);
         let (mailbox, core) = Mailbox::new(buffer, outbound_tx);
 
+        let owner = Arc::downgrade(&core);
         {
             let mut guard = self.endpoints.write().await;
-            guard.insert(address.clone(), core);
+            guard
+                .0
+                .insert(address.clone(), Endpoint { core, workspace });
         }
 
         // Forward outbound traffic from this mailbox into the routing network.
@@ -183,12 +242,16 @@ impl AgentRouter {
                 let Some(endpoints) = endpoints.upgrade() else {
                     break;
                 };
+                if env.source != address {
+                    tracing::warn!("outbound source did not match mailbox owner");
+                    continue;
+                }
                 let router = AgentRouter {
                     endpoints,
                     gateways: gateways.clone(),
                     policy: policy.clone(),
                 };
-                if let Err(err) = router.route(env).await {
+                if let Err(err) = router.route_from(env, Some(&owner)).await {
                     tracing::warn!(error = %err, "router failed to deliver envelope");
                 }
             }
@@ -200,18 +263,18 @@ impl AgentRouter {
     /// Unregisters an agent from the router.
     pub async fn unregister(&self, address: &AgentAddress) {
         let mut guard = self.endpoints.write().await;
-        guard.remove(address);
+        guard.0.remove(address);
     }
 
     /// Whether an address is currently registered locally.
     pub async fn is_registered(&self, address: &AgentAddress) -> bool {
-        self.endpoints.read().await.contains_key(address)
+        self.endpoints.read().await.0.contains_key(address)
     }
 
     /// Retrieves the delivery core for a registered address.
     pub async fn endpoint_for(&self, address: &AgentAddress) -> Option<Arc<MailboxCore>> {
         let guard = self.endpoints.read().await;
-        guard.get(address).cloned()
+        guard.0.get(address).map(|e| e.core.clone())
     }
 
     /// Obtains a sending mailbox handle for a registered address.
@@ -222,7 +285,7 @@ impl AgentRouter {
 
     /// All locally registered addresses.
     pub async fn registered_addresses(&self) -> Vec<AgentAddress> {
-        self.endpoints.read().await.keys().cloned().collect()
+        self.endpoints.read().await.0.keys().cloned().collect()
     }
 
     /// Routes an incoming envelope to its addressee.
@@ -235,22 +298,49 @@ impl AgentRouter {
     /// channel's log and the room points subscribers at it, so fan-out is
     /// resolved where subscriptions live rather than by the router.
     pub async fn route(&self, envelope: AgentEnvelope) -> Result<()> {
-        let decision = {
-            let guard = self.policy.read().await;
-            guard.evaluate(&envelope)
-        };
-        if let super::policy::RoutingDecision::Deny { reason } = decision {
-            return Err(ProtocolError::PolicyDenied(reason));
-        }
+        self.route_from(envelope, None).await
+    }
 
-        let endpoints: Vec<(AgentAddress, Arc<MailboxCore>)> = {
-            let guard = self.endpoints.read().await;
-            guard.iter().map(|(a, c)| (a.clone(), c.clone())).collect()
-        };
+    pub(super) async fn dispatch_for(
+        &self,
+        sender: &MailboxHandle,
+        envelope: AgentEnvelope,
+    ) -> Result<()> {
+        let owner = Arc::downgrade(&sender.core());
+        self.route_from(envelope, Some(&owner)).await
+    }
 
+    async fn route_from(
+        &self,
+        envelope: AgentEnvelope,
+        owner: Option<&std::sync::Weak<MailboxCore>>,
+    ) -> Result<()> {
         let target_addr = &envelope.target;
+        let endpoint = {
+            let policy = self.policy.read().await;
+            let directory = self.endpoints.read().await;
+            if let Some(owner) = owner
+                && !directory
+                    .0
+                    .get(&envelope.source)
+                    .is_some_and(|e| owner.as_ptr() == Arc::as_ptr(&e.core))
+            {
+                return Err(ProtocolError::PolicyDenied(
+                    "mailbox has been replaced".into(),
+                ));
+            }
+            let decision = policy.evaluate(
+                &envelope,
+                directory.member(&envelope.source),
+                directory.member(target_addr),
+            );
+            if let super::RoutingDecision::Deny { reason } = decision {
+                return Err(ProtocolError::PolicyDenied(reason));
+            }
+            directory.0.get(target_addr).map(|e| e.core.clone())
+        };
 
-        if let Some((_, core)) = endpoints.iter().find(|(addr, _)| addr == target_addr) {
+        if let Some(core) = endpoint {
             return core.deliver(envelope).await;
         }
 

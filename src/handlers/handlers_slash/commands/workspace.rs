@@ -81,6 +81,9 @@ pub(crate) async fn undo(env: SlashEnv<'_>, name: &str, args: &str, _parts: &[&s
     let targets: Vec<_> = candidates
         .into_iter()
         .filter(|effect| Some(&effect.round_id) == newest_round.as_ref())
+        // Pick the round first. A tool that rolled itself back must not
+        // cause /undo to reach back into a previous round.
+        .filter(|effect| !unchanged_edit(effect))
         .collect();
 
     if targets.is_empty() {
@@ -182,6 +185,16 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Keep the journal receipt for an attempted edit, but do not offer to
+/// restore identical bytes. Two missing hashes do not prove equality.
+fn unchanged_edit(effect: &nuo_protocol::WorkspaceEffect) -> bool {
+    effect.op == nuo_protocol::JournalOp::Edit
+        && effect.effect_class == "file_bytes"
+        && effect.is_completed()
+        && effect.before_hash.is_some()
+        && effect.before_hash == effect.after_hash
+}
+
 /// Project journal rows into the three groups `/diff` reports.
 ///
 /// The grouping is the point: a change the journal cannot reverse must not appear
@@ -199,6 +212,9 @@ fn project_changes(
     let mut irreversible = Vec::new();
     let mut unconfirmed = Vec::new();
     for effect in effects {
+        if unchanged_edit(effect) {
+            continue;
+        }
         let file = nuo_protocol::ChangedFile {
             path: display_path(effect.path.as_deref(), workspace_root),
             tool: effect.tool_name.clone(),

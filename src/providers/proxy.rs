@@ -26,7 +26,7 @@ pub struct ProxyProvider {
     /// Dump directory while capture is on; `None` when off.
     debug_dir: Arc<std::sync::Mutex<Option<PathBuf>>>,
     /// Monotonic counter for unique filenames within the same millisecond.
-    debug_seq: AtomicU64,
+    debug_seq: Arc<AtomicU64>,
 }
 
 impl ProxyProvider {
@@ -47,8 +47,24 @@ impl ProxyProvider {
             holder,
             debug_enabled: Arc::new(AtomicBool::new(false)),
             debug_dir: Arc::new(std::sync::Mutex::new(None)),
-            debug_seq: AtomicU64::new(0),
+            debug_seq: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Keep pricing, capabilities and execution on the same route for one
+    /// metered child. Trace settings and sequence numbers remain session-wide.
+    pub(crate) fn pinned(&self) -> Arc<Self> {
+        let provider = self
+            .holder
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Arc::new(Self {
+            holder: Arc::new(RwLock::new(provider)),
+            debug_enabled: self.debug_enabled.clone(),
+            debug_dir: self.debug_dir.clone(),
+            debug_seq: self.debug_seq.clone(),
+        })
     }
 
     /// Resolve a capture record for the upcoming call, or `None` when capture
@@ -494,6 +510,22 @@ mod tests {
 
     fn capture_dir() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("nuo-capture-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn metered_child_retains_its_route_across_a_session_switch() {
+        let initial: Arc<dyn Provider> = Arc::new(TwoEventProvider);
+        let proxy = ProxyProvider::new(Arc::new(RwLock::new(initial.clone())));
+        let child = proxy.pinned();
+        *proxy.holder.write().unwrap() = Arc::new(TwoEventProvider);
+        assert!(Arc::ptr_eq(&child.holder.read().unwrap(), &initial));
+        assert!(!Arc::ptr_eq(
+            &proxy.pinned().holder.read().unwrap(),
+            &initial
+        ));
+        proxy.set_debug_capture(true, capture_dir());
+        assert!(child.debug_capture_enabled());
+        assert!(Arc::ptr_eq(&child.debug_seq, &proxy.debug_seq));
     }
 
     #[tokio::test]

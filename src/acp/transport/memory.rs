@@ -10,11 +10,11 @@ use tokio::sync::mpsc;
 /// Used for co-located agents and as the backbone for tests. Cross-host
 /// transports (IPC, WebSocket, NATS) implement the same two traits.
 pub struct ChannelSender {
-    sender: mpsc::Sender<AgentEnvelope>,
+    sender: mpsc::Sender<Vec<u8>>,
 }
 
 impl ChannelSender {
-    pub fn new(sender: mpsc::Sender<AgentEnvelope>) -> Self {
+    pub fn new(sender: mpsc::Sender<Vec<u8>>) -> Self {
         Self { sender }
     }
 }
@@ -23,7 +23,7 @@ impl ChannelSender {
 impl TransportSender for ChannelSender {
     async fn send(&self, envelope: AgentEnvelope) -> Result<()> {
         self.sender
-            .send(envelope)
+            .send(nuo_protocol::acp::encode(envelope)?)
             .await
             .map_err(|e| ProtocolError::Transport(format!("channel send failed: {e}")))
     }
@@ -31,11 +31,11 @@ impl TransportSender for ChannelSender {
 
 /// Receiving end of a [`ChannelSender`].
 pub struct ChannelReceiver {
-    receiver: mpsc::Receiver<AgentEnvelope>,
+    receiver: mpsc::Receiver<Vec<u8>>,
 }
 
 impl ChannelReceiver {
-    pub fn new(receiver: mpsc::Receiver<AgentEnvelope>) -> Self {
+    pub fn new(receiver: mpsc::Receiver<Vec<u8>>) -> Self {
         Self { receiver }
     }
 }
@@ -43,10 +43,12 @@ impl ChannelReceiver {
 #[async_trait]
 impl TransportReceiver for ChannelReceiver {
     async fn recv(&mut self) -> Result<AgentEnvelope> {
-        self.receiver
+        let frame = self
+            .receiver
             .recv()
             .await
-            .ok_or_else(|| ProtocolError::Transport("channel closed by peer".into()))
+            .ok_or_else(|| ProtocolError::Transport("channel closed by peer".into()))?;
+        nuo_protocol::acp::decode(&frame)
     }
 }
 

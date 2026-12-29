@@ -174,11 +174,12 @@ mod confinement_arg_tests {
 #[cfg(test)]
 mod role_command_tests {
     use crate::composition::startup::BuiltinCmd;
-    use nuo_protocol::MainAgentRole;
+    use nuo_protocol::AgentSelection;
 
     #[test]
-    fn role_command_resolves_to_builtin_role() {
-        assert_eq!(BuiltinCmd::from_slash("/role"), Some(BuiltinCmd::Role));
+    fn agent_command_and_role_alias_share_dispatch() {
+        assert_eq!(BuiltinCmd::from_slash("/agent"), Some(BuiltinCmd::Agent));
+        assert_eq!(BuiltinCmd::from_slash("/role"), Some(BuiltinCmd::Agent));
     }
 
     #[test]
@@ -189,9 +190,9 @@ mod role_command_tests {
 
     #[test]
     fn builtin_roles_only_include_developer() {
-        assert_eq!(MainAgentRole::ALL.len(), 1);
-        assert_eq!(MainAgentRole::ALL[0], MainAgentRole::Developer);
-        assert_eq!(MainAgentRole::ALL[0].as_str(), "developer");
+        assert_eq!(AgentSelection::ALL.len(), 1);
+        assert_eq!(AgentSelection::ALL[0], AgentSelection::Developer);
+        assert_eq!(AgentSelection::ALL[0].as_str(), "developer");
     }
 }
 

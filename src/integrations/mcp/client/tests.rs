@@ -18,7 +18,6 @@ async fn a_cancelled_tool_call_returns_without_waiting_for_the_server() {
             json!({"name": "slow_tool", "arguments": {}}),
             Some(&cancel),
             Some(&mut progress),
-            None,
         ),
     )
     .await
@@ -58,12 +57,10 @@ done
             json!({"name": "left", "arguments": {}}),
             Some(&cancel),
             None,
-            None,
         ),
         client.request_with(
             "tools/call",
             json!({"name": "right", "arguments": {}}),
-            None,
             None,
             None,
         ),
@@ -102,12 +99,10 @@ done
             json!({"name": "left", "arguments": {}}),
             None,
             None,
-            None,
         ),
         client.request_with(
             "tools/call",
             json!({"name": "right", "arguments": {}}),
-            None,
             None,
             None,
         ),
@@ -152,7 +147,6 @@ done
             json!({"name": "mock_tool", "arguments": {}}),
             Some(&CancellationToken::new()),
             Some(&mut progress),
-            None,
         )
         .await
         .expect("mock call");
@@ -473,12 +467,10 @@ async fn two_http_requests_overlap_and_share_the_session() {
             json!({"name": "slow", "arguments": {}}),
             None,
             None,
-            None,
         ),
         client.request_with(
             "tools/call",
             json!({"name": "slow", "arguments": {}}),
-            None,
             None,
             None,
         ),
@@ -575,7 +567,6 @@ async fn http_sse_progress_is_delivered_before_the_result() {
             json!({"name": "stream", "arguments": {}}),
             None,
             Some(&mut progress),
-            None,
         )
         .await
         .expect("SSE call");
@@ -676,7 +667,6 @@ async fn an_expired_http_session_reinitializes_and_retries_once() {
         .request_with(
             "tools/call",
             json!({"name": "expiring", "arguments": {}}),
-            None,
             None,
             None,
         )
@@ -790,8 +780,7 @@ async fn untrusted_mcp_drops_cached_transport_before_reuse() {
     let Err(reason) = server.ensure_connected().await else {
         panic!("untrusted cache was reused")
     };
-    assert!(reason.contains("quarantined"));
-    assert!(!reason.contains("tools/call"));
+    assert_eq!(reason, McpConnectionFailure::TrustRequired);
     assert!(server.client.lock().await.is_none());
 }
 
@@ -813,4 +802,272 @@ done
         command: vec!["sh".to_string(), "-c".to_string(), script.to_string()],
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn negotiated_endpoint_support_distinguishes_legacy_servers() {
+    use http::StatusCode;
+    use netune::mock::{Matcher, Mock, MockResponse};
+
+    for (reply, expected) in [
+        (json!({}), [None, None, None]),
+        (json!({"capabilities": {}}), [None, None, None]),
+        (
+            json!({"capabilities": {"resources": {"listChanged": true}, "prompts": {}}}),
+            [Some(false), Some(true), Some(true)],
+        ),
+        (
+            json!({"capabilities": {"tools": {}}}),
+            [Some(true), Some(false), Some(false)],
+        ),
+        (
+            json!({"protocolVersion": MCP_STATELESS_VERSION, "capabilities": {"tools": {}}}),
+            [None, None, None],
+        ),
+    ] {
+        let mock = Mock::new();
+        mock.on(Matcher::post("/mcp").when(|r| recorded_method(r) == "initialize"))
+            .reply_with(move |r| json_reply(r, reply.clone()));
+        mock.on(Matcher::post("/mcp").when(|r| recorded_method(r) == "notifications/initialized"))
+            .reply(MockResponse::new(StatusCode::ACCEPTED));
+        let http = netune::Client::with_transport(mock, netune::ClientConfig::default());
+        let config = McpServerConfig {
+            url: Some("http://mock.invalid/mcp".to_string()),
+            ..Default::default()
+        };
+        let client = McpClient::connect_with_http(&config, Some(http))
+            .await
+            .unwrap();
+        assert_eq!(
+            ["tools", "resources", "prompts"].map(|name| client.supports(name)),
+            expected
+        );
+    }
+}
+
+#[cfg(unix)]
+fn endpoint_fixture(dir: &tempfile::TempDir) -> McpServer {
+    use crate::security::user_assets::{AssetSpec, UserAsset, UserAssetAxis, UserAssetLedger};
+
+    // Every line identifies its process so a reconnect cannot accidentally
+    // satisfy cancellation assertions for a previous request with the same id.
+    let script = r#"
+while IFS= read -r line; do
+  printf '%s %s\n' "$$" "$line" >> "$TRACE"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"capabilities":{"tools":{},"resources":{},"prompts":{}}}}\n' "$id" ;;
+    *'"method":"resources/list"'*)
+      if [ ! -f "$TRACE.first" ]; then
+        : > "$TRACE.first"
+        exit 1
+      fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"resources":[]}}\n' "$id" ;;
+    *'"method":"prompts/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"bad cursor"}}\n' "$id" ;;
+    *'"method":"prompts/get"'*|*'"method":"tools/call"'*) exit 1 ;;
+    *'"method":"resources/read"'*)
+      printf '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"nuo-%s","progress":1,"message":"ready"}}\n' "$id" ;;
+  esac
+done
+"#;
+    let config = McpServerConfig {
+        command: vec!["sh".into(), "-c".into(), script.into()],
+        environment: HashMap::from([(
+            "TRACE".into(),
+            dir.path().join("wire").display().to_string(),
+        )]),
+        ..Default::default()
+    };
+    let handle = nuo_persistence::db::PersistenceHandle::spawn(dir.path().join("trust.db"), None);
+    UserAssetLedger::for_handle(handle.clone())
+        .decide(
+            &UserAsset::new(UserAssetAxis::Mcp, "fixture"),
+            &AssetSpec::mcp(&config),
+            nuo_trust::TrustEffect::Granted,
+        )
+        .unwrap();
+    McpServer::new(
+        config,
+        "fixture".into(),
+        Arc::new(WorkspaceSecurityStore::for_handle(handle)),
+    )
+}
+
+#[cfg(unix)]
+fn wire(dir: &tempfile::TempDir, method: &str) -> Vec<(String, Value)> {
+    std::fs::read_to_string(dir.path().join("wire"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let (pid, raw) = line.split_once(' ')?;
+            let request: Value = serde_json::from_str(raw).ok()?;
+            (request["method"] == method).then(|| (pid.to_owned(), request))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_only_endpoints_reconnect_once_after_transport_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = endpoint_fixture(&dir);
+    let request = async |method: &str| {
+        server
+            .request_endpoint(method, json!({}), &CancellationToken::new(), &mut |_| {})
+            .await
+    };
+    timeout(Duration::from_secs(5), async {
+        let result = request("resources/list").await.unwrap();
+        assert_eq!(result["resources"], json!([]));
+        let attempts = wire(&dir, "resources/list");
+        assert_eq!(attempts.len(), 2);
+        assert_ne!(attempts[0].0, attempts[1].0);
+        assert!(matches!(
+            request("prompts/list").await,
+            Err(McpError::Protocol(_))
+        ));
+        assert_eq!(wire(&dir, "prompts/list").len(), 1);
+        assert!(matches!(
+            request("prompts/get").await,
+            Err(McpError::Transport(_))
+        ));
+        assert_eq!(wire(&dir, "prompts/get").len(), 2);
+        assert_eq!(wire(&dir, "initialize").len(), 3);
+        assert!(server.client.lock().await.is_none());
+        assert!(request("tools/call").await.is_err());
+        assert!(wire(&dir, "tools/call").is_empty());
+        let mutation = server
+            .call_tool(
+                "write",
+                json!({}),
+                &CancellationToken::new(),
+                &mut |_| {},
+                false,
+            )
+            .await;
+        assert!(matches!(mutation, Err(McpError::Transport(_))));
+        assert_eq!(wire(&dir, "tools/call").len(), 1);
+    })
+    .await
+    .expect("retry budget");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_an_endpoint_retires_only_its_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = endpoint_fixture(&dir);
+    let cancel = CancellationToken::new();
+    let params = json!({"uri": "test://slow"});
+    timeout(Duration::from_secs(5), async {
+        let client = server.ensure_connected().await.unwrap();
+        let result = server
+            .request_endpoint("resources/read", params.clone(), &cancel, &mut |_| {
+                cancel.cancel()
+            })
+            .await;
+        assert!(matches!(result, Err(McpError::Cancelled)));
+        assert!(Arc::ptr_eq(
+            &client,
+            &server.ensure_connected().await.unwrap()
+        ));
+
+        // Simulate a dispatcher dropping a future after the server has been
+        // replaced. Only the old client's pending request may be cancelled.
+        let ready = tokio::sync::Notify::new();
+        let token = CancellationToken::new();
+        let mut started = |_| ready.notify_one();
+        {
+            let request = server.request_endpoint("resources/read", params, &token, &mut started);
+            tokio::pin!(request);
+            tokio::select! {
+                _ = ready.notified() => {}
+                result = &mut request => panic!("expected a pending request, got {result:?}"),
+            }
+            server.reset().await;
+            let replacement = server.ensure_connected().await.unwrap();
+            assert!(!Arc::ptr_eq(&client, &replacement));
+        }
+        assert!(client.inflight.pending.lock().unwrap().is_empty());
+        while wire(&dir, "notifications/cancelled").len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let sent = wire(&dir, "resources/read");
+        let cancelled = wire(&dir, "notifications/cancelled");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(cancelled.len(), 2);
+        for ((pid, request), (cancel_pid, notification)) in sent.iter().zip(cancelled) {
+            assert_eq!(pid, &cancel_pid);
+            assert_eq!(request["id"], notification["params"]["requestId"]);
+        }
+        server.retire();
+        assert!(server.ensure_connected().await.is_err());
+        assert!(server.client.lock().await.is_none());
+    })
+    .await
+    .expect("cancellation budget");
+}
+
+#[test]
+fn catalog_changes_during_startup_replay_once_per_family() {
+    let inflight = Inflight::new();
+    for _ in 0..100 {
+        inflight.notify(McpNotification::ToolsListChanged);
+        inflight.notify(McpNotification::ResourcesListChanged);
+        inflight.notify(McpNotification::PromptsListChanged);
+        inflight.notify(McpNotification::ResourceUpdated {
+            uri: "desk://private".into(),
+        });
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sink: McpNotificationSink = Arc::new(move |event| tx.send(event).unwrap());
+    inflight.set_notification_sink(sink.clone());
+    inflight.set_notification_sink(sink);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(McpNotification::ToolsListChanged)
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(McpNotification::ResourcesListChanged)
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(McpNotification::PromptsListChanged)
+    ));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn catalog_and_server_names_cannot_grant_another_source() {
+    assert_eq!(server_namespace("desk"), "desk");
+    let aliases = [
+        "team_docs",
+        "team.docs",
+        "team-docs",
+        "team__docs",
+        "team_",
+        "team",
+    ];
+    let namespaces: HashSet<_> = aliases.map(server_namespace).into_iter().collect();
+    assert_eq!(namespaces.len(), aliases.len());
+    assert!(
+        namespaces
+            .iter()
+            .all(|name| !name.contains("__") && !name.ends_with('_'))
+    );
+    let encoded = server_namespace("team.docs");
+    assert_ne!(server_namespace(&encoded), encoded);
+    for op in [
+        "list_resources",
+        "read_resource",
+        "list_prompts",
+        "get_prompt",
+    ] {
+        assert!(resources::reserved(op));
+    }
+    assert!(!resources::reserved("lookup"));
 }

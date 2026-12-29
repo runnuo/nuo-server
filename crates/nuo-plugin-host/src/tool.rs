@@ -1,10 +1,13 @@
 //! Host-side runtime for installed native stdio Tool Plugins.
 //!
-//! Each admitted Tool Plugin package is started once per session and speaks
-//! `nuo-tool-host-v2` over stdin/stdout. The host builds its `Tool` adapters
+//! Trusted packages run once per session. Isolated packages run a fresh
+//! process for every call with a restricted subset of `nuo-tool-host-v2`.
+//! The host builds its `Tool` adapters
 //! strictly from the `Initialize` descriptors; no concrete tool crate is linked
 //! into the runtime. Admission and package digest are re-checked before every
 //! execution, so revoking or changing an installed package fails closed.
+
+mod isolated;
 
 use crate::lifecycle::{self, Executable};
 use futures::StreamExt;
@@ -25,7 +28,7 @@ use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::AsyncWriteExt,
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::Mutex,
+    sync::{Mutex, MutexGuard},
     time::timeout,
 };
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -49,9 +52,10 @@ pub struct ToolPluginSession {
 }
 
 struct Process {
-    _child: Child,
+    child: Child,
     input: ChildStdin,
     output: FramedRead<ChildStdout, LinesCodec>,
+    isolated: bool,
 }
 
 fn err(error: impl std::fmt::Display) -> String {
@@ -61,6 +65,9 @@ fn err(error: impl std::fmt::Display) -> String {
 impl Process {
     async fn send(&mut self, frame: Frame) -> Result<(), String> {
         let mut bytes = serde_json::to_vec(&frame).map_err(err)?;
+        if self.isolated && bytes.len() > isolated::FRAME_LIMIT {
+            return Err("isolated tool request too large".into());
+        }
         bytes.push(b'\n');
         self.input.write_all(&bytes).await.map_err(err)
     }
@@ -72,10 +79,13 @@ impl Process {
             .await
             .ok_or("tool plugin process closed")?
             .map_err(err)?;
+        if self.isolated {
+            return isolated::decode(&line);
+        }
         serde_json::from_str(&line).map_err(|_| "invalid tool plugin frame".to_owned())
     }
 
-    async fn open(exe: &Executable) -> Result<(Self, Vec<ToolDescriptor>), String> {
+    fn spawn_trusted(exe: &Executable) -> Result<Child, String> {
         let mut command = Command::new(&exe.path);
         let package_dir = exe
             .path
@@ -91,16 +101,29 @@ impl Process {
         for key in ["NUO_TOKEN", "NUO_HOME", "NUO_SERVER_TOKEN"] {
             command.env_remove(key);
         }
-        let mut child = command.spawn().map_err(err)?;
+        command.spawn().map_err(err)
+    }
+
+    async fn open(exe: &Executable) -> Result<(Self, Vec<ToolDescriptor>), String> {
+        let isolated = exe.package.isolated();
+        let (mut child, limit) = if isolated {
+            (
+                nuo_host::isolated_tool::spawn(&exe.path)?,
+                isolated::FRAME_LIMIT,
+            )
+        } else {
+            (Self::spawn_trusted(exe)?, MAX_FRAME_BYTES)
+        };
         let input = child.stdin.take().ok_or("missing tool plugin stdin")?;
         let output = FramedRead::new(
             child.stdout.take().ok_or("missing tool plugin stdout")?,
-            LinesCodec::new_with_max_length(MAX_FRAME_BYTES),
+            LinesCodec::new_with_max_length(limit),
         );
         let mut io = Self {
-            _child: child,
+            child,
             input,
             output,
+            isolated,
         };
         io.send(Frame::Request {
             id: 0,
@@ -146,6 +169,9 @@ struct Broker {
     exe: Arc<Executable>,
     session: ToolPluginSession,
     io: Mutex<Option<Process>>,
+    /// The session retains these adapters even after a cancelled read kills
+    /// the process. A new process must still opt into receiving prompts.
+    readers: std::collections::HashSet<String>,
     /// The package's declared configuration schema, when it has one. Parsed
     /// once at mount from the admitted manifest; readiness and timeout rules
     /// are evaluated against it and the live resolved configuration.
@@ -190,10 +216,74 @@ impl Broker {
     }
 
     async fn open_process(&self) -> Result<Process, String> {
-        let (process, _) = timeout(INIT_TIMEOUT, Process::open(&self.exe))
+        let (process, descriptors) = timeout(INIT_TIMEOUT, Process::open(&self.exe))
             .await
             .map_err(|_| "tool plugin restart timed out".to_string())??;
+        // Process::open has already matched the complete inventory by name.
+        let permissions = &self.exe.package.manifest["permissions"];
+        if descriptors
+            .iter()
+            .any(|d| self.readers.contains(&d.name) && !local_reader(d, permissions))
+        {
+            return Err("local reader eligibility changed on restart".into());
+        }
         Ok(process)
+    }
+
+    async fn checkout(&self) -> Result<(MutexGuard<'_, Option<Process>>, Process), String> {
+        let mut slot = match self.io.try_lock() {
+            Ok(slot) => slot,
+            Err(_) => {
+                // Refuse an already revoked package before waiting on a busy plugin.
+                self.check_admission().await?;
+                self.io.lock().await
+            }
+        };
+        // A grant or package can change in the queue. Executable::check reads
+        // files and the trust store only, with no dependency on this slot.
+        self.check_admission().await?;
+        let process = match slot.take() {
+            Some(process) => process,
+            None => {
+                let process = self.open_process().await?;
+                // Initialize can itself take seconds. No session data has
+                // been sent yet.
+                self.check_admission().await?;
+                process
+            }
+        };
+        Ok((slot, process))
+    }
+
+    async fn dispatch(
+        &self,
+        ctx: &ToolContext,
+        id: u64,
+        build: impl FnOnce(ToolInvocationMeta) -> Request,
+    ) -> Result<(MutexGuard<'_, Option<Process>>, Process), String> {
+        if self.exe.package.isolated() {
+            return Err("isolated tool requires a single-use call".into());
+        }
+        // Keep the slot until the caller returns the process after a matching
+        // response. Dropping a partially used process forces a fresh handshake.
+        let (slot, mut process) = tokio::select! {
+            biased;
+            _ = ctx.cancel_token.cancelled() => return Err("cancelled".into()),
+            result = self.checkout() => result?,
+        };
+        let context = describe_call(
+            &self.exe.package.id,
+            &self.exe.package.manifest["permissions"],
+            &self.session,
+            ctx,
+        );
+        process
+            .send(Frame::Request {
+                id,
+                method: build(context),
+            })
+            .await?;
+        Ok((slot, process))
     }
 }
 
@@ -203,29 +293,22 @@ struct MountedTool {
 }
 
 impl MountedTool {
-    async fn request(
+    async fn request_preview(
         &self,
         ctx: &ToolContext,
-        method: Request,
-        expect_id: u64,
+        arguments: &Value,
     ) -> Result<Response, String> {
-        self.broker.check_admission().await?;
-        let permissions = &self.broker.exe.package.manifest["permissions"];
-        let session = &self.broker.session;
-        // One session owns one process per package; hold the slot lock for the
-        // whole request so concurrent calls serialize instead of forking a
-        // second process.
-        let mut slot = self.broker.io.lock().await;
-        let mut process = match slot.take() {
-            Some(process) => process,
-            None => self.broker.open_process().await?,
-        };
-        process
-            .send(Frame::Request {
-                id: expect_id,
-                method,
+        let expect_id = 3;
+        let (mut slot, mut process) = self
+            .broker
+            .dispatch(ctx, expect_id, |context| Request::Preview {
+                tool: self.name().to_string(),
+                arguments: arguments.clone(),
+                context,
             })
             .await?;
+        let permissions = &self.broker.exe.package.manifest["permissions"];
+        let session = &self.broker.session;
         loop {
             let frame = tokio::select! {
                 frame = process.read() => frame?,
@@ -272,32 +355,22 @@ impl MountedTool {
         call: ToolInvocation<'_>,
         stream: &mut (dyn FnMut(ToolStream) + Send),
     ) -> Result<ToolOutput, String> {
-        self.broker.check_admission().await?;
-        let permissions = self.broker.exe.package.manifest["permissions"].clone();
-        let session = self.broker.session.clone();
-        let context = describe_call(&self.broker.exe.package.id, &permissions, &session, ctx);
-        let expected_name = self.name().to_string();
-        let arguments = call.arguments.clone();
-        let input = call.input.clone();
+        if self.broker.exe.package.isolated() {
+            return self.invoke_isolated(ctx, call).await;
+        }
         let call_id = call.call_id.to_string();
-
-        let mut slot = self.broker.io.lock().await;
-        let mut process = match slot.take() {
-            Some(process) => process,
-            None => self.broker.open_process().await?,
-        };
-        process
-            .send(Frame::Request {
-                id: 1,
-                method: Request::Execute {
-                    call_id: call_id.clone(),
-                    tool: expected_name,
-                    arguments,
-                    context,
-                    input,
-                },
+        let (mut slot, mut process) = self
+            .broker
+            .dispatch(ctx, 1, |context| Request::Execute {
+                call_id: call_id.clone(),
+                tool: self.name().to_string(),
+                arguments: call.arguments.clone(),
+                context,
+                input: call.input.clone(),
             })
             .await?;
+        let permissions = &self.broker.exe.package.manifest["permissions"];
+        let session = &self.broker.session;
 
         loop {
             let frame = tokio::select! {
@@ -388,6 +461,14 @@ impl MountedTool {
 
 #[async_trait::async_trait]
 impl Tool for MountedTool {
+    fn package(&self) -> Option<(&str, Option<&str>)> {
+        let pkg = &self.broker.exe.package;
+        Some((&pkg.id, pkg.manifest["version"].as_str()))
+    }
+    fn allows_delegated_read(&self) -> bool {
+        self.descriptor
+            .allows_delegated_read(&self.broker.exe.package.manifest["permissions"])
+    }
     fn name(&self) -> &str {
         &self.descriptor.name
     }
@@ -505,24 +586,8 @@ impl Tool for MountedTool {
         if !self.descriptor.supports_preview {
             return None;
         }
-        let session = self.broker.session.clone();
-        let permissions = self.broker.exe.package.manifest["permissions"].clone();
-        let context = describe_call(
-            &self.broker.exe.package.id,
-            &permissions,
-            &session,
-            &ToolContext::default(),
-        );
         match self
-            .request(
-                &ToolContext::default(),
-                Request::Preview {
-                    tool: self.name().to_string(),
-                    arguments: arguments.clone(),
-                    context,
-                },
-                3,
-            )
+            .request_preview(&ToolContext::default(), arguments)
             .await
         {
             Ok(Response::Preview { preview }) => preview,
@@ -603,10 +668,12 @@ pub async fn mount(
         .filter_map(Result::ok)
         .filter(|entry| entry.path().join("tool.toml").is_file())
         .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
-        .filter(|id| nuo_protocol::is_valid_role_id(id))
+        .filter(|id| nuo_protocol::is_valid_agent_definition_id(id))
         .collect();
     ids.sort();
     let mut tools = ToolSet::default();
+    let mut reserved = std::collections::HashSet::new();
+    let mut isolated_tools = Vec::new();
     for id in ids {
         let exe = match Executable::open(&session.database, &id) {
             Ok(exe) => exe,
@@ -626,7 +693,9 @@ pub async fn mount(
                 continue;
             }
         };
+        let isolated = exe.package.isolated();
         let config_schema = match lifecycle::config_schema(&exe.package.manifest) {
+            Ok(Some(_)) if isolated => continue,
             Ok(schema) => schema,
             Err(error) => {
                 tracing::warn!(%id, %error, "tool plugin schema invalid; skipped");
@@ -647,12 +716,27 @@ pub async fn mount(
             );
         }
         let broker = Arc::new(Broker {
+            readers: descriptors
+                .iter()
+                .filter(|d| !isolated && local_reader(d, &exe.package.manifest["permissions"]))
+                .map(|d| d.name.clone())
+                .collect(),
             exe: Arc::new(exe),
             session: session.clone(),
-            io: Mutex::new(Some(process)),
+            // Isolated discovery never keeps a guest alive for later calls.
+            io: Mutex::new((!isolated).then_some(process)),
             config_schema,
         });
         for mut descriptor in descriptors {
+            if isolated {
+                isolated_tools.push(MountedTool {
+                    broker: Arc::clone(&broker),
+                    descriptor,
+                });
+                continue;
+            }
+            reserved.insert(descriptor.name.clone());
+            reserved.extend(descriptor.aliases.iter().cloned());
             // Initialize cannot add or redirect installation suggestions.
             let ui = broker.exe.package.ui.get(&descriptor.name).cloned();
             if descriptor.presentation.is_some() || ui.is_some() {
@@ -661,15 +745,7 @@ pub async fn mount(
                     .get_or_insert_with(Default::default)
                     .ui = ui;
             }
-            if tools.variants_of(&descriptor.name).is_some() {
-                tracing::warn!(
-                    plugin = %id,
-                    tool = %descriptor.name,
-                    "tool plugin declares a duplicate tool name; skipped"
-                );
-                continue;
-            }
-            let reader = local_reader(&descriptor, &broker.exe.package.manifest["permissions"]);
+            let reader = broker.readers.contains(&descriptor.name);
             let tool: Arc<dyn Tool> = Arc::new(MountedTool {
                 broker: Arc::clone(&broker),
                 descriptor,
@@ -678,6 +754,12 @@ pub async fn mount(
                 readers.insert(format!("{id}/{}", tool.name()), tool.clone());
             }
             tools.insert(tool);
+        }
+    }
+    // Trusted tools and aliases have priority regardless of directory order.
+    for tool in isolated_tools {
+        if reserved.insert(tool.descriptor.name.clone()) {
+            tools.insert(Arc::new(tool));
         }
     }
     (tools, readers)
@@ -690,6 +772,9 @@ fn local_reader(d: &ToolDescriptor, permissions: &Value) -> bool {
         .iter()
         .any(|t| t == nuo_tool_sdk::plugin_protocol::LOCAL_RETRIEVAL_V1)
         && d.risk_profile == nuo_tool_sdk::RiskProfile::ReadOnly
+        && d.scopes
+            .iter()
+            .all(|scope| matches!(scope, ToolScope::ReadOnly))
         && d.effect_class == nuo_tool_sdk::EffectClass::None
         && matches!(
             d.scope_rule,
@@ -702,15 +787,39 @@ fn local_reader(d: &ToolDescriptor, permissions: &Value) -> bool {
         && !d.affects_control_flow
         && !d.spawns_subagent
         && d.speculative_safe
-        && permissions["confined"] == true
-        && ["network", "exec", "fs_read", "fs_write"]
-            .iter()
-            .all(|k| permissions[*k] != true)
+        && nuo_tool_sdk::plugin_protocol::allows_delegated_read_permissions(permissions)
+        && permissions["network"] != true
+        && permissions["fs_read"] != true
 }
+
+#[cfg(all(test, unix))]
+mod tests;
 
 #[cfg(test)]
 mod retrieval_tests {
     use super::*;
+    #[test]
+    fn automatic_reader_rejects_conflicting_scopes() {
+        let mut descriptor: ToolDescriptor = serde_json::from_value(serde_json::json!({
+            "name":"search","description":"fixture","parameters_schema":{},
+            "risk_profile":"read_only","effect_class":"none","exposure":"direct",
+            "speculative_safe":true,"capability_tags":["retrieval.local.v1"],
+            "scopes":["read_only"]
+        }))
+        .unwrap();
+        let confined = serde_json::json!({"confined":true});
+        assert!(local_reader(&descriptor, &confined));
+        for scope in [
+            ToolScope::Workspace,
+            ToolScope::Network,
+            ToolScope::Execution,
+            ToolScope::Collaboration,
+        ] {
+            descriptor.scopes = vec![ToolScope::ReadOnly, scope];
+            assert!(!local_reader(&descriptor, &confined));
+        }
+    }
+
     #[test]
     fn automatic_reader_requires_double_opt_in() {
         let mut d: ToolDescriptor = serde_json::from_value(serde_json::json!({
@@ -724,6 +833,11 @@ mod retrieval_tests {
         for grant in ["network", "exec", "fs_read", "fs_write"] {
             let mut permissions = confined.clone();
             permissions[grant] = true.into();
+            assert!(!local_reader(&d, &permissions));
+        }
+        for grant in ["network", "fs_read", "unknown"] {
+            let mut permissions = confined.clone();
+            permissions[grant] = "true".into();
             assert!(!local_reader(&d, &permissions));
         }
         d.requires_user = true;

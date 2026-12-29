@@ -5,9 +5,15 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 target=wasm32-unknown-unknown
 output="$PWD/../../../target/fixture-wasm"
 mkdir -p "$output"
+# Cargo searches the invocation directory for config. The host's patches
+# would add unused entries to the independent guests' locked manifests.
+fixtures=$PWD
+scratch=$(mktemp -d)
+trap 'rmdir -- "$scratch"' EXIT
 for manifest in */wasm/Cargo.toml; do
     id=${manifest%%/*}
-    cargo build --locked --release --target "$target" --target-dir "$output/build" --manifest-path "$manifest"
+    (cd "$scratch" && cargo build --locked --release --target "$target" \
+        --target-dir "$output/build" --manifest-path "$fixtures/$manifest")
     artifact="$output/build/$target/release/nuo_provider_plugin_${id//-/_}.wasm"
     if ! cmp -s "$artifact" "$output/$id.wasm"; then
         cp "$artifact" "$output/$id.wasm"

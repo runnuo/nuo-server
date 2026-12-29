@@ -1,0 +1,13 @@
+schema_version = 5
+id = "@ID@"
+name = "@ID@"
+version = "0.1.0"
+description = "Summarize supplied research material"
+instructions = "Summarize the supplied material and flag unsupported claims."
+workspace = "unbound"
+
+[capabilities]
+tools = []
+
+[permissions]
+confined = true

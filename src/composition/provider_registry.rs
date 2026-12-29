@@ -1,5 +1,7 @@
 //! Model channels are registered from installed packages and user declarations.
 
+mod chat;
+
 use nuo_model_routing::catalog::Channel;
 use std::sync::Arc;
 
@@ -111,13 +113,13 @@ impl nuo_model_routing::CatalogDiscovery for NuoCatalogDiscovery {
 /// Build a dynamic or static credential source for one connection.
 pub fn build_credential_source(
     host: &nuo_model_routing::CredentialHost,
-    _provider_id: &str,
+    provider_id: &str,
     connection_name: &str,
     auth: &nuo_protocol::ConnectionAuth,
     api_key: nuo_protocol::SecretString,
     _dialect: nuo_protocol::ProviderDialect,
 ) -> std::sync::Arc<dyn nuo_protocol::CredentialSource> {
-    if auth.is_negotiated() {
+    let source: Arc<dyn nuo_protocol::CredentialSource> = if auth.is_negotiated() {
         std::sync::Arc::new(nuo_model_routing::auth::OAuthCredentialSource::new(
             host,
             connection_name,
@@ -125,7 +127,10 @@ pub fn build_credential_source(
         ))
     } else {
         nuo_protocol::static_credential(api_key)
-    }
+    };
+    // The connection name selects the key. Owner decisions apply to the
+    // installed provider, including when several aliases select it.
+    chat::bind(provider_id, source)
 }
 
 /// Initialize user-declared providers and installed Provider Plugins.

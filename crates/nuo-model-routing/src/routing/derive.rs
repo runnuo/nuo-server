@@ -283,6 +283,16 @@ pub fn derive_channel(
             "no credential source builder registered (composition root not initialized)",
         )
     })?;
+    // A reload between selecting the destination and binding the credentials
+    // must not pair the old endpoint with the new package's authorization.
+    if model_provider_spec(&connection.provider)
+        .is_none_or(|current| !std::sync::Arc::ptr_eq(&route.spec, &current))
+    {
+        return Err(nuo_protocol::ProviderError::invalid_request(
+            &connection.provider,
+            "provider changed during route resolution",
+        ));
+    }
 
     let transport = match route.protocol {
         WireProtocol::GoogleGenerateContent => Transport::GoogleGenerateContent {
@@ -418,6 +428,7 @@ fn resolve_catalog_model(
 }
 
 struct BaseRoute {
+    spec: std::sync::Arc<crate::ModelProviderSpec>,
     protocol: WireProtocol,
     base_url: String,
     user_agent: String,
@@ -516,6 +527,7 @@ fn base_route(
         dialect: spec.dialect,
         responses_state: spec.responses_state,
         retry_profile: spec.retry_profile,
+        spec,
     })
 }
 
@@ -678,7 +690,7 @@ mod tests {
     fn effective_availability_with_rules_enforces_dynamic_provider_rule() {
         let conn = Connection {
             name: "antigravity".to_string(),
-            provider: "google-antigravity".to_string(),
+            provider: "antigravity".to_string(),
             ..Default::default()
         };
         let providers = ModelProviders::default();

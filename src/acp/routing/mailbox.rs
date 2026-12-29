@@ -1,9 +1,33 @@
+use crate::acp::AgentAddress;
 use crate::acp::envelope::AgentEnvelope;
 use crate::acp::error::{ProtocolError, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use std::sync::Mutex;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
+
+struct AwaitedReply {
+    peer: AgentAddress,
+    sender: Option<oneshot::Sender<AgentEnvelope>>,
+}
+
+/// The registration lives exactly as long as the requesting future, even on
+/// cancellation while waiting for capacity in the target's inbox.
+struct Registration<'a> {
+    mailbox: &'a MailboxCore,
+    request: Uuid,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        self.mailbox
+            .replies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.request);
+    }
+}
 
 /// Delivery core shared between an agent's mailbox handles and the router.
 ///
@@ -17,7 +41,7 @@ use uuid::Uuid;
 /// Keeping these paths separate is what makes concurrent delegation safe:
 /// waiting for a reply can never consume — or discard — an unrelated peer task.
 pub struct MailboxCore {
-    replies: Mutex<HashMap<Uuid, oneshot::Sender<AgentEnvelope>>>,
+    replies: Mutex<HashMap<Uuid, AwaitedReply>>,
     inbox_tx: mpsc::Sender<AgentEnvelope>,
     outbound_tx: mpsc::Sender<AgentEnvelope>,
 }
@@ -29,8 +53,11 @@ impl MailboxCore {
             && let Some(request_id) = envelope.correlation_id
         {
             let waiting = {
-                let mut guard = self.replies.lock().await;
-                guard.remove(&request_id)
+                let mut guard = self.replies.lock().unwrap_or_else(|p| p.into_inner());
+                guard
+                    .get_mut(&request_id)
+                    .filter(|entry| entry.peer == envelope.source)
+                    .and_then(|entry| entry.sender.take())
             };
 
             match waiting {
@@ -49,29 +76,18 @@ impl MailboxCore {
             return Ok(());
         }
 
+        // A notification points at an already committed entry. A slow or
+        // unavailable reader must never stall the publisher or other readers.
+        if matches!(envelope.intent, crate::acp::MessageIntent::ChannelNotify(_)) {
+            return self
+                .inbox_tx
+                .try_send(envelope)
+                .map_err(|_| ProtocolError::Transport("notification inbox unavailable".into()));
+        }
         self.inbox_tx
             .send(envelope)
             .await
             .map_err(|_| ProtocolError::Transport("inbox channel closed".into()))
-    }
-
-    /// Registers interest in the reply to `request_id`.
-    pub async fn register_reply(&self, request_id: Uuid) -> oneshot::Receiver<AgentEnvelope> {
-        let (tx, rx) = oneshot::channel();
-        let mut guard = self.replies.lock().await;
-        guard.insert(request_id, tx);
-        rx
-    }
-
-    /// Abandons interest in a reply, used when a request times out.
-    pub async fn cancel_reply(&self, request_id: Uuid) {
-        let mut guard = self.replies.lock().await;
-        guard.remove(&request_id);
-    }
-
-    /// Number of in-flight requests currently awaiting replies.
-    pub async fn pending_reply_count(&self) -> usize {
-        self.replies.lock().await.len()
     }
 
     /// Creates a cloneable sending handle from this delivery core.
@@ -108,41 +124,47 @@ impl MailboxHandle {
         envelope: AgentEnvelope,
         timeout: std::time::Duration,
     ) -> Result<AgentEnvelope> {
-        let request_id = envelope.id;
-        let reply_rx = self.register_reply(request_id).await;
+        self.exchange(envelope, timeout, |env| self.send(env)).await
+    }
 
-        if let Err(err) = self.send(envelope).await {
-            self.cancel_reply(request_id).await;
-            return Err(err);
+    pub(crate) async fn exchange<F: Future<Output = Result<()>>>(
+        &self,
+        envelope: AgentEnvelope,
+        timeout: std::time::Duration,
+        dispatch: impl FnOnce(AgentEnvelope) -> F,
+    ) -> Result<AgentEnvelope> {
+        let request = envelope.id;
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut replies = self.core.replies.lock().unwrap_or_else(|p| p.into_inner());
+            let std::collections::hash_map::Entry::Vacant(slot) = replies.entry(request) else {
+                return Err(ProtocolError::RoutingError("duplicate request id".into()));
+            };
+            slot.insert(AwaitedReply {
+                peer: envelope.target.clone(),
+                sender: Some(sender),
+            });
         }
-
-        match tokio::time::timeout(timeout, reply_rx).await {
-            Ok(Ok(reply)) => Ok(reply),
-            Ok(Err(_)) => Err(ProtocolError::Transport(format!(
-                "reply channel for request {request_id} was closed by peer"
-            ))),
-            Err(_) => {
-                self.cancel_reply(request_id).await;
-                Err(ProtocolError::RequestTimeout(timeout.as_millis() as u64))
-            }
-        }
+        let _registration = Registration {
+            mailbox: &self.core,
+            request,
+        };
+        tokio::time::timeout(timeout, async {
+            dispatch(envelope).await?;
+            receiver.await.map_err(|_| {
+                ProtocolError::Transport(format!("reply channel for request {request} closed"))
+            })
+        })
+        .await
+        .map_err(|_| ProtocolError::RequestTimeout(timeout.as_millis() as u64))?
     }
 
-    /// Registers interest in the reply to `request_id`.
-    ///
-    /// Register *before* dispatching the request to avoid racing the response.
-    pub async fn register_reply(&self, request_id: Uuid) -> oneshot::Receiver<AgentEnvelope> {
-        self.core.register_reply(request_id).await
-    }
-
-    /// Abandons interest in a reply, used when a request times out.
-    pub async fn cancel_reply(&self, request_id: Uuid) {
-        self.core.cancel_reply(request_id).await
-    }
-
-    /// Number of in-flight requests currently awaiting replies.
     pub async fn pending_reply_count(&self) -> usize {
-        self.core.pending_reply_count().await
+        self.core
+            .replies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     /// Shared delivery core, for routers and transports.

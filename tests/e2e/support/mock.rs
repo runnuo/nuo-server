@@ -5,11 +5,11 @@
 //! title-generation call. It records every request so E2E tests can assert on
 //! the wire body and headers without reaching a live vendor.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -39,9 +39,51 @@ pub struct MockProvider {
     thread: Option<JoinHandle<()>>,
 }
 
+/// Dropping a held reply closes the connection without sending its remaining bytes.
+pub struct PendingResponse {
+    stream: TcpStream,
+    bytes: Vec<u8>,
+}
+
+impl PendingResponse {
+    /// The host must drop the upstream body on cancellation, without waiting
+    /// for the provider to send another token or a completion frame.
+    pub fn wait_for_close(mut self) -> std::io::Result<()> {
+        match self.stream.read(&mut [0]) {
+            Ok(0) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+            Err(err) => Err(err),
+            Ok(_) => Err(std::io::Error::other(
+                "unexpected bytes after stream cancellation",
+            )),
+        }
+    }
+
+    pub fn send(mut self) -> std::io::Result<()> {
+        self.stream.write_all(&self.bytes)?;
+        self.stream.flush()
+    }
+
+    /// A 307 would replay the original method and body at the destination.
+    pub fn redirect(mut self, location: &str) -> std::io::Result<()> {
+        write!(
+            self.stream,
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )?;
+        self.stream.flush()
+    }
+}
+
+type StreamRouter = Arc<dyn Fn(&str) -> Option<serde_json::Value> + Send + Sync>;
+
 struct State {
     requests: Mutex<Vec<RecordedRequest>>,
     stop: AtomicBool,
+    rate_limited: AtomicBool,
+    stream_deltas: Mutex<VecDeque<serde_json::Value>>,
+    stream_router: Mutex<Option<StreamRouter>>,
+    hold: Mutex<Option<(String, mpsc::Sender<PendingResponse>)>>,
+    pause_stream: Mutex<Option<(String, mpsc::Sender<PendingResponse>)>>,
 }
 
 impl MockProvider {
@@ -53,6 +95,11 @@ impl MockProvider {
         let state = Arc::new(State {
             requests: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
+            rate_limited: AtomicBool::new(false),
+            stream_deltas: Mutex::new(VecDeque::new()),
+            stream_router: Mutex::new(None),
+            hold: Mutex::new(None),
+            pause_stream: Mutex::new(None),
         });
         let thread_state = state.clone();
         let thread = thread::Builder::new()
@@ -68,6 +115,75 @@ impl MockProvider {
     /// `http://127.0.0.1:<port>`.
     pub fn base_url(&self) -> String {
         format!("http://{}", self.address)
+    }
+
+    /// Record chat requests normally, but refuse them before any generation.
+    pub fn rate_limit(&self) {
+        self.state.rate_limited.store(true, Ordering::SeqCst);
+    }
+
+    pub fn tool_delta(name: &str, arguments: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "role":"assistant","tool_calls":[{"index":0,"type":"function","id":"mock-call",
+            "function":{"name":name,"arguments":arguments.to_string()}}]
+        })
+    }
+
+    /// Route streaming turns by request body when concurrent children make
+    /// FIFO queueing order non-deterministic.
+    pub fn set_stream_router(
+        &self,
+        router: impl Fn(&str) -> Option<serde_json::Value> + Send + Sync + 'static,
+    ) {
+        *self.state.stream_router.lock().unwrap() = Some(Arc::new(router));
+    }
+
+    /// Ask for a tool exactly once, on the first streaming turn.
+    pub fn first_tool_call(&self, name: &str, arguments: serde_json::Value) {
+        self.state
+            .stream_deltas
+            .lock()
+            .unwrap()
+            .push_front(Self::tool_delta(name, arguments));
+    }
+
+    /// Schedule a tool call after all currently scripted streaming turns.
+    pub fn queue_tool_call(&self, name: &str, arguments: serde_json::Value) {
+        self.state
+            .stream_deltas
+            .lock()
+            .unwrap()
+            .push_back(Self::tool_delta(name, arguments));
+    }
+
+    /// Script successive streaming replies. Title generation and model
+    /// discovery never consume a reply. The usual response resumes afterward.
+    pub fn queue_json_replies(&self, replies: impl IntoIterator<Item = serde_json::Value>) {
+        self.state.stream_deltas.lock().unwrap().extend(
+            replies
+                .into_iter()
+                .map(|value| serde_json::json!({"role":"assistant","content":value.to_string()})),
+        );
+    }
+
+    /// Assign the next matching request its scripted reply in arrival order.
+    /// The test controls delivery while other requests can proceed.
+    pub fn hold_request(&self, marker: &str) -> mpsc::Receiver<PendingResponse> {
+        let (send, receive) = mpsc::channel();
+        *self.state.hold.lock().unwrap() = Some((marker.into(), send));
+        receive
+    }
+
+    /// Emit one extra SSE delta, then let the test release the normal reply.
+    /// Title requests cannot consume this barrier.
+    pub fn pause_after_delta(&self, text: &str) -> mpsc::Receiver<PendingResponse> {
+        let (send, receive) = mpsc::channel();
+        let first = serde_json::json!({
+            "id": "chatcmpl-nuo-test", "object": "chat.completion.chunk",
+            "choices": [{"index":0,"delta":{"role":"assistant","content":text}}]
+        });
+        *self.state.pause_stream.lock().unwrap() = Some((format!("data: {first}\n\n"), send));
+        receive
     }
 
     /// A copy of every request received so far, in arrival order.
@@ -168,7 +284,12 @@ fn handle_connection(stream: TcpStream, state: &State, response_text: &str) -> s
         });
     }
 
-    let (status, content_type, payload) = response_for(&method, &path, &body, response_text);
+    let (status, content_type, payload) = response_for(&method, &path, &body, response_text, state);
+    let pause = if content_type == "text/event-stream" {
+        state.pause_stream.lock().unwrap().take()
+    } else {
+        None
+    };
     let mut response = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
@@ -176,14 +297,37 @@ fn handle_connection(stream: TcpStream, state: &State, response_text: &str) -> s
          Cache-Control: no-store\r\n\
          Connection: close\r\n\
          \r\n",
-        payload.len()
+        payload.len() + pause.as_ref().map_or(0, |(first, _)| first.len())
     )
     .into_bytes();
+    if let Some((first, send)) = pause {
+        let mut stream = stream;
+        stream.write_all(&response)?;
+        stream.write_all(first.as_bytes())?;
+        stream.flush()?;
+        let _ = send.send(PendingResponse {
+            stream,
+            bytes: payload.into_bytes(),
+        });
+        return Ok(());
+    }
     response.extend_from_slice(payload.as_bytes());
 
-    let mut stream = stream;
-    stream.write_all(&response)?;
-    stream.flush()
+    let reply = PendingResponse {
+        stream,
+        bytes: response,
+    };
+    let held = state
+        .hold
+        .lock()
+        .unwrap()
+        .take_if(|(marker, _)| body.contains(marker.as_str()));
+    if let Some((_, send)) = held {
+        let _ = send.send(reply);
+        Ok(())
+    } else {
+        reply.send()
+    }
 }
 
 fn response_for(
@@ -191,6 +335,7 @@ fn response_for(
     path: &str,
     body: &str,
     response_text: &str,
+    state: &State,
 ) -> (&'static str, &'static str, String) {
     if method == "GET" && path.ends_with("/models") {
         let payload = serde_json::json!({
@@ -208,6 +353,13 @@ fn response_for(
     if !path.ends_with("/chat/completions") {
         return ("404 Not Found", "application/json", "{}".to_string());
     }
+    if state.rate_limited.load(Ordering::SeqCst) {
+        return (
+            "429 Too Many Requests",
+            "application/json",
+            r#"{"error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}"#.into(),
+        );
+    }
 
     let streaming = serde_json::from_str::<serde_json::Value>(body)
         .ok()
@@ -215,12 +367,26 @@ fn response_for(
         .unwrap_or(false);
 
     if streaming {
+        let routed = state
+            .stream_router
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|router| router(body));
+        let delta = routed
+            .or_else(|| state.stream_deltas.lock().unwrap().pop_front())
+            .unwrap_or_else(|| serde_json::json!({"role":"assistant","content":response_text}));
+        let reason = if delta.get("tool_calls").is_some() {
+            "tool_calls"
+        } else {
+            "stop"
+        };
         let first = serde_json::json!({
             "id": "chatcmpl-nuo-test",
             "object": "chat.completion.chunk",
             "choices": [{
                 "index": 0,
-                "delta": {"role": "assistant", "content": response_text},
+                "delta": delta,
             }],
         })
         .to_string();
@@ -230,7 +396,7 @@ fn response_for(
             "choices": [{
                 "index": 0,
                 "delta": {},
-                "finish_reason": "stop",
+                "finish_reason": reason,
             }],
             "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
         })

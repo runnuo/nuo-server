@@ -1,17 +1,7 @@
 //! Scoped current facts and the archive entries that support them.
 use super::MemoryTransaction;
+pub use nuo_protocol::knowledge::memory::Fact as Item;
 use rusqlite::{Result, params};
-use serde::Serialize;
-
-#[derive(Serialize, Debug)]
-pub struct Item {
-    pub slot: String,
-    pub kind: String,
-    pub value: String,
-    pub updated: i64,
-    pub expires: Option<i64>,
-    pub source_id: Option<String>,
-}
 
 impl MemoryTransaction<'_> {
     pub fn profile(&self, scope: &str, now: i64) -> Result<Vec<Item>> {
@@ -38,6 +28,13 @@ impl MemoryTransaction<'_> {
     /// Explicit values always win. A conflicting observation must also be
     /// hidden from archive searches, including lookups by its exact ID.
     pub fn put_profile(&self, scope: &str, item: &Item) -> Result<bool> {
+        let expires = match self.retention(scope)? {
+            Some(seconds) => {
+                let bound = item.updated.saturating_add(i64::from(seconds));
+                Some(item.expires.map_or(bound, |expiry| expiry.min(bound)))
+            }
+            None => item.expires,
+        };
         let changed = self.0.execute(
             "INSERT INTO profile(scope, slot, kind, value, updated, expires, source_id)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -51,7 +48,7 @@ impl MemoryTransaction<'_> {
                 item.kind,
                 item.value,
                 item.updated,
-                item.expires,
+                expires,
                 item.source_id
             ],
         )?;
@@ -63,8 +60,11 @@ impl MemoryTransaction<'_> {
         }
         if let Some(id) = &item.source_id {
             self.0.execute(
-                "UPDATE role_memories SET profile_slot=?1,retired=?2 WHERE role=?3 AND id=?4",
-                params![item.slot, changed == 0, scope, id],
+                "UPDATE role_memories SET profile_slot=?1,retired=?2,
+                     expires_at_s=CASE WHEN expires_at_s IS NULL OR expires_at_s > ?5
+                                       THEN ?5 ELSE expires_at_s END
+                 WHERE role=?3 AND id=?4",
+                params![item.slot, changed == 0, scope, id, expires],
             )?;
         }
         Ok(changed != 0)
@@ -80,14 +80,6 @@ impl MemoryTransaction<'_> {
             params![scope, slot],
         )
     }
-    pub fn erase_scope(&self, scope: &str) -> Result<()> {
-        self.0
-            .execute("DELETE FROM role_memories WHERE role=?1", [scope])?;
-        self.0
-            .execute("DELETE FROM profile WHERE scope=?1", [scope])?;
-        Ok(())
-    }
-
     pub fn vector_inputs(&self, scope: &str) -> Result<Vec<(String, String)>> {
         let mut statement = self.0.prepare_cached(
             "SELECT id, substr(user_prompt, 1, 512) FROM current_memories

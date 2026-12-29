@@ -51,7 +51,10 @@ fn redirected_nuo_directory_is_neither_scanned_nor_watched() {
         project_root: Some(project.path().to_path_buf()),
         ..Default::default()
     };
-    assert_eq!(project_roots(&config).count(), 0);
+    assert_eq!(
+        project_roots(&config).collect::<Vec<_>>(),
+        [project.path().join(".agents/skills")]
+    );
     assert!(!discoverable_skill_directories(&config).contains(&project.path().join(".nuo/skills")));
     let store = super::super::WorkspaceSecurityStore::load_from(project.path().join("trust.db"));
     assert!(
@@ -68,7 +71,7 @@ fn redirected_nuo_directory_is_neither_scanned_nor_watched() {
 async fn quarantined_skills_discovered_as_disabled_and_quarantined() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    for dir in [".nuo/skills/evil", ".agents/skills/legacy", "skills/bare"] {
+    for dir in [".nuo/skills/evil", ".agents/skills/shared", "skills/bare"] {
         let skill_dir = root.join(dir);
         std::fs::create_dir_all(&skill_dir).unwrap();
         let name = skill_dir.file_name().unwrap().to_string_lossy().to_string();
@@ -85,16 +88,19 @@ async fn quarantined_skills_discovered_as_disabled_and_quarantined() {
     };
 
     let result = discover_all_with_trust_state(&config, WorkspaceTrustState::Quarantined).await;
-    for old in [".agents/skills", "skills"] {
-        let path = root.join(old);
-        assert!(!discoverable_skill_directories(&config).contains(&path));
-        assert!(
-            !result
-                .skills
-                .iter()
-                .any(|skill| skill.source.starts_with(&path))
-        );
-    }
+    let shared = root.join(".agents/skills");
+    assert!(discoverable_skill_directories(&config).contains(&shared));
+    assert!(result.skills.iter().any(|s| s.source.starts_with(&shared)
+        && s.quarantined
+        && !s.enabled
+        && s.scope == SkillScope::Repo));
+    assert!(!discoverable_skill_directories(&config).contains(&root.join("skills")));
+    assert!(
+        !result
+            .skills
+            .iter()
+            .any(|s| s.source.starts_with(root.join("skills")))
+    );
     let evil = result
         .skills
         .iter()
@@ -356,4 +362,43 @@ fn same_scope_or_lower_scope_overrides_are_not_shadow_records() {
 
     let _ = std::fs::remove_dir_all(&low);
     let _ = std::fs::remove_dir_all(&high);
+}
+
+#[tokio::test]
+async fn shared_project_skills_are_attested_and_nuo_overrides_win() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let store = super::super::WorkspaceSecurityStore::load_from(root.join("trust.db"));
+    let extra = root.join("extra");
+    std::fs::create_dir_all(extra.join("demo")).unwrap();
+    std::fs::write(extra.join("demo/SKILL.md"), "# Extra").unwrap();
+    let config = SkillsConfig {
+        paths: vec![extra.display().to_string()],
+        project_root: Some(root.to_owned()),
+        ..Default::default()
+    };
+    for path in [".agents/skills/demo", ".nuo/skills/demo"] {
+        let skill = root.join(path);
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "# Demo").unwrap();
+        assert!(
+            store
+                .trust_domain(root, nuo_protocol::TrustDomain::Skills)
+                .unwrap()
+        );
+        let result = discover_all_with_trust_state(&config, store.snapshot(root).skills).await;
+        assert_eq!(result.shadowed.len(), 1);
+        assert_eq!(
+            result.shadowed[0].winner_source,
+            skill.canonicalize().unwrap().join("SKILL.md")
+        );
+        assert!(
+            result
+                .skills
+                .iter()
+                .any(|s| s.name == "demo" && s.enabled && s.root == skill.canonicalize().unwrap())
+        );
+    }
+    std::fs::write(root.join(".agents/skills/demo/SKILL.md"), "changed").unwrap();
+    assert_eq!(store.snapshot(root).skills, WorkspaceTrustState::Changed);
 }
