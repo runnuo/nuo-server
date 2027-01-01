@@ -276,3 +276,12 @@ NUO_TEST_WEB_PACKAGE="$PWD/../nuo-ext-web/dist/web" \
 ```
 
 Run the Web repository's `cargo test --locked --test extensions` separately to verify the companion artifacts against the search projection. Install them from the Web checkout with the client commands documented there.
+
+## Linked development checkout
+
+Keep machine-specific paths in `.cargo/config.toml` in the linked
+worktree. The shared `.cargo/local.toml.example` is a setup template.
+When upgrading, preserve any edits to the old template in the ignored
+copy before pulling. Check `git check-ignore -v .cargo/config.toml`
+and review `git diff --cached -- .cargo Cargo.lock` before promoting changes
+to `main`.

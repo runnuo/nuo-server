@@ -22,7 +22,7 @@ class SourcePolicy(unittest.TestCase):
             f'netune = {{ git = "{policy.NETUNE}", tag = "v0.2.1" }}\n'
         )
         (self.lib / "Cargo.toml").write_text(self.manifest.read_text())
-        (self.root / ".cargo/nuo-local.toml").write_text(
+        (self.root / ".cargo/local.toml.example").write_text(
             f'[patch."{policy.LIB}"]\nnuo-host = {{ path = "../nuo-lib/crates/nuo-host" }}\n'
             f'[patch."{policy.AGENT}"]\n'
         )

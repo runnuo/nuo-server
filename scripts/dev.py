@@ -54,7 +54,7 @@ def verify(root, graph, local):
     require(Path(graph["workspace_root"]).resolve() == root, "wrong Cargo workspace")
     require(Path(graph["target_directory"]).resolve() == root / "target",
             "use an independent target directory in each checkout")
-    template = read(root / ".cargo/nuo-local.toml")
+    template = read(root / ".cargo/local.toml.example")
     bases = {
         LIB: root.parent / "nuo-lib",
         AGENT: root.parent / "nuo-agent",
@@ -138,7 +138,7 @@ def main():
                 git("rev-parse", "--path-format=absolute", "--git-common-dir"),
                 "local requires a linked worktree")
     config = root / ".cargo/config.toml"
-    template = root / ".cargo/nuo-local.toml"
+    template = root / ".cargo/local.toml.example"
     require(not config.with_suffix("").exists(), "remove ambiguous legacy .cargo/config")
     require(not config.is_symlink(), "use a worktree-specific .cargo/config.toml")
     require(not git("ls-files", ".cargo/config", ".cargo/config.toml"),
